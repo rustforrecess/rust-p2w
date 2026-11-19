@@ -194,6 +194,13 @@ pub fn generate(stmts: &[Stmt]) -> Result<String> {
                 name.clone(),
                 methods.iter().map(|m| m.name.clone()).collect(),
             );
+            g.method_arity.insert(
+                name.clone(),
+                methods
+                    .iter()
+                    .map(|m| (m.name.clone(), m.params.len().saturating_sub(1)))
+                    .collect(),
+            );
         }
     }
     for s in stmts {
@@ -291,6 +298,15 @@ pub fn generate(stmts: &[Stmt]) -> Result<String> {
     for n in &fn_written {
         g.ensure_global(n);
     }
+
+    // A module-wide id for every method name any class defines.
+    let all_methods: std::collections::BTreeSet<&String> =
+        g.method_arity.values().flat_map(|ms| ms.keys()).collect();
+    g.method_ids = all_methods
+        .into_iter()
+        .enumerate()
+        .map(|(i, m)| (m.clone(), i as i32))
+        .collect();
 
     // Float fields, now that every function's return repr is known. They are
     // recorded where `infer_expr_repr` looks, so a read of one is a proven
@@ -402,8 +418,11 @@ pub fn generate(stmts: &[Stmt]) -> Result<String> {
             }
             StmtKind::ClassDef { name, methods, .. } => {
                 for m in methods {
-                    user_funcs.push(g.gen_method(name, m, s.line)?);
+                    let (typed, wrapper) = g.gen_method(name, m, s.line)?;
+                    user_funcs.push(typed);
+                    user_funcs.push(wrapper);
                     method_names.push(format!("$m_{name}_{}", m.name));
+                    method_names.push(format!("$mt_{name}_{}", m.name));
                 }
             }
             _ => {}
@@ -488,11 +507,23 @@ pub fn generate(stmts: &[Stmt]) -> Result<String> {
         .push("(type $METHOD (struct (field (ref $MFUNC))))".into());
     // $SLOTMAP: a class's attribute-id -> slot table (-1 = no such slot).
     module.types.push("(type $SLOTMAP (array i32))".into());
+    // Method tables: `$VT` is a class's table, indexed by method id, of typed
+    // method entries; `$MTn` is the type of a method with n parameters
+    // besides self.
+    module
+        .types
+        .push("(type $VT (array (ref null func)))".into());
+    for n in 0..=g.max_method_arity() {
+        module.types.push(format!(
+            "(type $MT{n} (func (param (ref null any)){} (result (ref null any))))",
+            " (param (ref null any))".repeat(n)
+        ));
+    }
     // $CLASS self-references via $base, so it lives in a singleton rec group.
     // Fields: name, methods + class variables, base, slot map, slot count,
-    // float-field count.
+    // float-field count, method table.
     module.types.push(
-        "(rec (type $CLASS (struct (field (ref null any)) (field (ref null $DICT)) (field (ref null $CLASS)) (field (ref null $SLOTMAP)) (field i32) (field i32))))".into(),
+        "(rec (type $CLASS (struct (field (ref null any)) (field (ref null $DICT)) (field (ref null $CLASS)) (field (ref null $SLOTMAP)) (field i32) (field i32) (field (ref null $VT)))))".into(),
     );
     // An instance: its class, its value slots (null = not set yet) and its
     // float fields.
@@ -584,6 +615,12 @@ pub fn generate(stmts: &[Stmt]) -> Result<String> {
     for f in class_helpers() {
         module.funcs.push(f);
     }
+    for f in method_table_helpers(&g) {
+        module.funcs.push(f);
+    }
+    module
+        .globals
+        .push("(global $mnames (mut (ref null $ITEMS)) (ref.null $ITEMS))".into());
     for f in raise_helpers() {
         module.funcs.push(f);
     }
@@ -1966,6 +2003,17 @@ fn runtime_helpers(uses_math: bool) -> Vec<Func> {
     // $list_append: amortized growth (double-ish, min 8); returns None like
     // Python's append.
     let mut b = Body::new();
+    // A class may define its own `append`: an object receiver dispatches to
+    // it, as every other builtin-named method helper does. (It used to raise
+    // "no attribute 'append'" for any non-list, while native dispatched.)
+    b.push("(if (ref.test (ref $OBJECT) (local.get $l))");
+    b.push_in(
+        1,
+        format!(
+            "(then (return (call $call_method (local.get $l) {} (struct.new $LIST (i32.const 1) (array.new_fixed $ITEMS 1 (local.get $v)))))))",
+            str_lit("append")
+        ),
+    );
     b.push("(if (i32.eqz (ref.test (ref $LIST) (local.get $l)))");
     b.push_in(1, "(then (call $raise_no_append (local.get $l)))");
     b.push(")");
@@ -5966,6 +6014,87 @@ fn py_mod_helper() -> Func {
 /// The class runtime: method resolution up the inheritance chain, dynamic
 /// method dispatch via `call_ref`, instance construction, and attribute
 /// get/set (reusing `$DICT`). Always emitted (cheap; unused if no classes).
+/// The method-table call path (docs/CLASS_LAYOUT.md, step 4).
+///
+/// `$mcallN(obj, method id, a1..aN)`: when `obj` is an object whose class has
+/// a typed entry for that id taking N parameters, call it directly — one
+/// table read, no name lookup, no argument list. Anything else (not an
+/// object, no such method, a different parameter count) takes the existing
+/// `$call_method` path, which raises the right error.
+///
+/// `$mname(id)`: the method's name, for that slow path. Built on first use,
+/// so it needs no ordering against the class definitions.
+///
+/// `$new_object(class)`: a fresh instance with every slot unset, the
+/// allocation half of `$instantiate`.
+fn method_table_helpers(g: &Gen) -> Vec<Func> {
+    let mut fs = Vec::new();
+
+    let mut b = Body::new();
+    b.push(
+        "(struct.new $OBJECT (ref.cast (ref $CLASS) (local.get $class)) (array.new $ITEMS (ref.null any) (struct.get $CLASS 4 (local.get $class))) (array.new $FITEMS (f64.reinterpret_i64 (i64.const 0x7ff8dead00000000)) (struct.get $CLASS 5 (local.get $class))))",
+    );
+    fs.push(Func {
+        signature: "(func $new_object (param $class (ref null $CLASS)) (result (ref null any))"
+            .into(),
+        locals: vec![],
+        body: b,
+    });
+
+    let names: String = g
+        .method_ids
+        .keys()
+        .map(|m| format!(" {}", str_lit(m)))
+        .collect();
+    let mut b = Body::new();
+    b.push("(if (ref.is_null (global.get $mnames))");
+    b.push_in(
+        1,
+        format!(
+            "(then (global.set $mnames (array.new_fixed $ITEMS {}{names}))))",
+            g.method_ids.len()
+        ),
+    );
+    b.push("(array.get $ITEMS (global.get $mnames) (local.get $mid))");
+    fs.push(Func {
+        signature: "(func $mname (param $mid i32) (result (ref null any))".into(),
+        locals: vec![],
+        body: b,
+    });
+
+    for n in 0..=g.max_method_arity() {
+        let params: String = (1..=n)
+            .map(|i| format!(" (param $a{i} (ref null any))"))
+            .collect();
+        let args: String = (1..=n).map(|i| format!(" (local.get $a{i})")).collect();
+        let mut b = Body::new();
+        b.push("(if (ref.test (ref $OBJECT) (local.get $o))");
+        b.push_in(1, "(then");
+        b.push_in(
+            2,
+            "(local.set $f (array.get $VT (struct.get $CLASS 6 (struct.get $OBJECT 0 (ref.cast (ref $OBJECT) (local.get $o)))) (local.get $mid)))",
+        );
+        b.push_in(2, format!("(if (ref.test (ref $MT{n}) (local.get $f))"));
+        b.push_in(
+            3,
+            format!(
+                "(then (return (call_ref $MT{n} (local.get $o){args} (ref.cast (ref $MT{n}) (local.get $f))))))))"
+            ),
+        );
+        b.push(format!(
+            "(call $call_method (local.get $o) (call $mname (local.get $mid)) (struct.new $LIST (i32.const {n}) (array.new_fixed $ITEMS {n}{args})))"
+        ));
+        fs.push(Func {
+            signature: format!(
+                "(func $mcall{n} (param $o (ref null any)) (param $mid i32){params} (result (ref null any))"
+            ),
+            locals: vec!["(local $f (ref null func))".into()],
+            body: b,
+        });
+    }
+    fs
+}
+
 fn class_helpers() -> Vec<Func> {
     let mut fs = Vec::new();
 
@@ -6060,7 +6189,13 @@ fn class_helpers() -> Vec<Func> {
     b.push("(if (ref.test (ref $METHOD) (local.get $init))");
     b.push_in(
         1,
-        "(then (drop (call_ref $MFUNC (local.get $obj) (local.get $args) (struct.get $METHOD 0 (ref.cast (ref $METHOD) (local.get $init)))))))",
+        "(then (drop (call_ref $MFUNC (local.get $obj) (local.get $args) (struct.get $METHOD 0 (ref.cast (ref $METHOD) (local.get $init))))))",
+    );
+    // No `__init__` anywhere in the chain: the class takes no arguments
+    // (CPython: "TypeError: E() takes no arguments"). It used to ignore them.
+    b.push_in(
+        1,
+        "(else (if (i32.ne (call $py_len (local.get $args)) (i32.const 0)) (then (call $raise_arity)))))",
     );
     b.push("(local.get $obj)");
     fs.push(Func {
@@ -6478,6 +6613,11 @@ struct Gen {
     /// resolves at compile time (classes aren't runtime values).
     class_var_names: HashMap<String, Vec<String>>,
     class_method_names: HashMap<String, Vec<String>>,
+    /// Method tables (docs/CLASS_LAYOUT.md, step 4). Per class, each method it
+    /// defines with its parameter count NOT counting self; and a module-wide
+    /// id per method name, the index into every class's method table.
+    method_arity: HashMap<String, HashMap<String, usize>>,
+    method_ids: std::collections::BTreeMap<String, i32>,
     /// Each class's attribute slots (`attrs::slot_layouts`), and a
     /// module-wide id per attribute name, used when an object's class isn't
     /// known at compile time.
@@ -7623,7 +7763,12 @@ impl Gen {
     /// instance comes in as the first WASM param (named after the Python
     /// `self`-parameter); the remaining declared params are unpacked from the
     /// `$.args` list in the prologue. Dispatched via `call_ref`.
-    fn gen_method(&mut self, class: &str, m: &crate::ast::Method, line: usize) -> Result<Func> {
+    fn gen_method(
+        &mut self,
+        class: &str,
+        m: &crate::ast::Method,
+        line: usize,
+    ) -> Result<(Func, Func)> {
         if m.params.is_empty() {
             return Err(CompileError::at(
                 line,
@@ -7646,10 +7791,6 @@ impl Gen {
         for p in &m.params {
             cx.vars.insert(p.clone(), Ty::Value);
         }
-        // Non-self params are locals unpacked from the args list.
-        for p in rest {
-            cx.locals.push((p.clone(), VAL.to_string()));
-        }
         let assigned = function_assigned(&m.body);
         cx.globals = crate::hoist::declared_globals(&m.body)
             .into_iter()
@@ -7662,24 +7803,21 @@ impl Gen {
             }
         }
 
+        // The TYPED entry: the body, with self and every parameter as a real
+        // WASM parameter. Method-table calls, `super().m(...)` and
+        // construction call this directly, so no argument list is built.
         let mut b = Body::new();
-        // Arity check: the args list must hold exactly the non-self params.
-        b.push(format!(
-            "(if (i32.ne (call $py_len (local.get $.args)) (i32.const {})) (then (call $raise_arity)))",
-            rest.len()
-        ));
-        for (i, p) in rest.iter().enumerate() {
-            b.push(format!(
-                "(local.set ${p} (call $py_index (local.get $.args) (i32.const {i})))"
-            ));
-        }
         self.stmts(&mut cx, &m.body, &mut b)?;
         b.push("(global.get $NONE)");
-
-        Ok(Func {
+        let params: String = rest
+            .iter()
+            .map(|p| format!(" (param ${p} (ref null any))"))
+            .collect();
+        let typed = Func {
             signature: format!(
-                "(func $m_{class}_{} (type $MFUNC) (param ${self_name} (ref null any)) (param $.args (ref null any)) (result (ref null any))",
-                m.name
+                "(func $mt_{class}_{} (type $MT{}) (param ${self_name} (ref null any)){params} (result (ref null any))",
+                m.name,
+                rest.len()
             ),
             locals: cx
                 .locals
@@ -7687,7 +7825,67 @@ impl Gen {
                 .map(|(n, ty)| format!("(local ${n} {ty})"))
                 .collect(),
             body: b,
-        })
+        };
+
+        // The LIST entry, uniform `$MFUNC`: what every dynamic path uses
+        // (lookup by name, operator dunders, the builtin-name fallbacks). It
+        // checks the argument count and forwards to the typed entry.
+        let mut w = Body::new();
+        w.push(format!(
+            "(if (i32.ne (call $py_len (local.get $.args)) (i32.const {})) (then (call $raise_arity)))",
+            rest.len()
+        ));
+        let forwarded: String = (0..rest.len())
+            .map(|i| format!(" (call $py_index (local.get $.args) (i32.const {i}))"))
+            .collect();
+        w.push(format!(
+            "(call $mt_{class}_{} (local.get $.self){forwarded})",
+            m.name
+        ));
+        let wrapper = Func {
+            signature: format!(
+                "(func $m_{class}_{} (type $MFUNC) (param $.self (ref null any)) (param $.args (ref null any)) (result (ref null any))",
+                m.name
+            ),
+            locals: vec![],
+            body: w,
+        };
+        Ok((typed, wrapper))
+    }
+
+    /// Where `class.method` resolves at compile time: the class that defines
+    /// it (walking the single-inheritance chain) and its parameter count not
+    /// counting self.
+    fn resolve_method(&self, class: &str, method: &str) -> Option<(String, usize)> {
+        let mut cur = Some(class.to_string());
+        for _ in 0..=self.classes.len() {
+            let c = cur?;
+            if let Some(&n) = self.method_arity.get(&c).and_then(|ms| ms.get(method)) {
+                return Some((c, n));
+            }
+            cur = self.classes.get(&c).cloned().flatten();
+        }
+        None
+    }
+
+    /// The largest parameter count (not counting self) of any method: the
+    /// typed method types `$MT0..=$MTn` and call helpers go up to it.
+    fn max_method_arity(&self) -> usize {
+        self.method_arity
+            .values()
+            .flat_map(|ms| ms.values().copied())
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// The arguments of a call, each evaluated once, left to right.
+    fn arg_values(&mut self, cx: &mut FuncCx, args: &[Expr]) -> Result<String> {
+        let mut out = String::new();
+        for a in args {
+            out.push(' ');
+            out.push_str(&self.value_expr(cx, a)?);
+        }
+        Ok(out)
     }
 
     /// Emit the runtime construction of one class's `$CLASS` global into the
@@ -7745,13 +7943,26 @@ impl Gen {
                 format!("(i32.const {code})")
             })
             .collect();
+        // The method table: per method id, the typed entry this class's
+        // objects run for it — its own, or the nearest base's — or null.
+        // Resolved here, at compile time, so a call never walks the chain.
+        let table: Vec<String> = self
+            .method_ids
+            .keys()
+            .map(|m| match self.resolve_method(name, m) {
+                Some((owner, _)) => format!("(ref.func $mt_{owner}_{m})"),
+                None => "(ref.null func)".to_string(),
+            })
+            .collect();
         out.push(format!(
-            "(global.set $g_class_{name} (struct.new $CLASS {} (local.get $.cd) {base_ref} (array.new_fixed $SLOTMAP {} {}) (i32.const {}) (i32.const {})))",
+            "(global.set $g_class_{name} (struct.new $CLASS {} (local.get $.cd) {base_ref} (array.new_fixed $SLOTMAP {} {}) (i32.const {}) (i32.const {}) (array.new_fixed $VT {} {})))",
             str_lit(name),
             map.len(),
             map.join(" "),
             slots.len(),
-            fslots.len()
+            fslots.len(),
+            table.len(),
+            table.join(" ")
         ));
         Ok(())
     }
@@ -8541,6 +8752,17 @@ impl Gen {
                         .with_kind(crate::error::ErrorKind::NotSupported)
                     })?;
                     let self_name = cx.self_name.clone().expect("method has self");
+                    // The base's method is known here: call its typed entry
+                    // directly. A wrong argument count or a missing method
+                    // keeps the dynamic path, which raises the right error.
+                    if let Some((owner, n)) = self.resolve_method(&base, method)
+                        && n == args.len()
+                    {
+                        let argv = self.arg_values(cx, args)?;
+                        return Ok(format!(
+                            "(call $mt_{owner}_{method} (local.get ${self_name}){argv})"
+                        ));
+                    }
                     let args_list = self.list_of(cx, args)?;
                     return Ok(format!(
                         "(call $dispatch_from (local.get ${self_name}) (global.get $g_class_{base}) {} {args_list})",
@@ -8864,6 +9086,17 @@ impl Gen {
                     let r = self.value_expr(cx, recv)?;
                     let v = self.value_expr(cx, &args[0])?;
                     Ok(format!("(call $list_append {r} {v})"))
+                } else if let Some(&mid) = self.method_ids.get(method.as_str())
+                    && args.len() <= self.max_method_arity()
+                {
+                    // A method some class defines: through the receiver's
+                    // method table (`$mcallN`), no name and no argument list.
+                    let r = self.value_expr(cx, recv)?;
+                    let argv = self.arg_values(cx, args)?;
+                    Ok(format!(
+                        "(call $mcall{} {r} (i32.const {mid}){argv})",
+                        args.len()
+                    ))
                 } else {
                     let r = self.value_expr(cx, recv)?;
                     let args_list = self.list_of(cx, args)?;
@@ -8907,9 +9140,26 @@ impl Gen {
                 // Class construction: `Cls(args)` builds an instance and runs
                 // __init__ (which validates its own arity at runtime).
                 if self.classes.contains_key(n.as_str()) {
-                    let args_list = self.list_of(cx, args)?;
+                    // The class is named, so its `__init__` is known here:
+                    // allocate, then call the typed entry directly. A wrong
+                    // argument count is a compile error, with the native
+                    // backend's words (it already refused these).
+                    let init = self.resolve_method(n, "__init__");
+                    let expect = init.as_ref().map_or(0, |(_, arity)| *arity);
+                    if args.len() != expect {
+                        return Err(CompileError::at_expr(
+                            e,
+                            format!("{n}() takes {expect} argument(s), got {}", args.len()),
+                        )
+                        .with_kind(crate::error::ErrorKind::Type));
+                    }
+                    let Some((owner, _)) = init else {
+                        return Ok(format!("(call $new_object (global.get $g_class_{n}))"));
+                    };
+                    let argv = self.arg_values(cx, args)?;
+                    let t = cx.scratch_local(VAL);
                     return Ok(format!(
-                        "(call $instantiate (global.get $g_class_{n}) {args_list})"
+                        "(block (result (ref null any)) (local.set ${t} (call $new_object (global.get $g_class_{n}))) (drop (call $mt_{owner}___init__ (local.get ${t}){argv})) (local.get ${t}))"
                     ));
                 }
                 // Builtins with custom arity/codegen (user defs shadow them).

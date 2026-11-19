@@ -288,6 +288,15 @@ An object's attributes are fixed by its class (docs/CLASS_LAYOUT.md), so each ha
 | `attributes as unpacking targets` | value | `[1] x` |
 | `__init__ calls a helper that sets attributes` | value | `1 0` |
 
+## Method calls
+
+A call `obj.m(args)` goes through the class's method table on WASM (docs/CLASS_LAYOUT.md, step 4) and a class-id switch natively; both must agree with CPython on overriding, inherited methods, `super()`, operator methods, and a class that defines a method named like a builtin one (`append`, `count`, `index`, `upper`, `keys`), which must not disturb lists and strings.
+
+| program | where | result |
+|---|---|---|
+| `overriding, super, builtin-named methods, dunders, construction in a loop` | value | `blob 0 1 ⏎ square 9 19 ⏎ tall square 4 9 ⏎ [10] 100 -1 BAG ['k'] ⏎ 2 ABC 1 ⏎ hi ⏎ Vec(3) True 3 ⏎ 16 0 ⏎ [0, 1, 4]` |
+| `one subclass takes a different number of arguments` | trap | `2 3 ⏎ 2 ⏎  ⏎ TypeError: method called with the wrong number of arguments` |
+
 ## Float text and float parsing
 
 `str(x)`, f-strings and collections give a float's CPython-exact text, and `float("...")` is correctly rounded with CPython's rules (whitespace, inf/nan, one underscore between digits). On WASM the host formats and parses (`fmt_f64`, `is_f64`, `parse_f64`); a parser in the guest made `float("0.3")` 0.30000000000000004.

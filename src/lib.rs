@@ -1010,6 +1010,36 @@ print(\"sum of evens:\", total)
             "{ir}"
         );
         assert!(!ir.contains("call double @p2w_fslot_get"), "{ir}");
+        // Method tables on WASM: a typed entry per method plus the list
+        // wrapper, a call through `$mcallN` with no name or argument list,
+        // and direct calls where the target is known at compile time
+        // (`super().m()`, construction).
+        let wat = compile_to_wat(
+            "class A:\n    def __init__(self, n):\n        self.n = n\n    def get(self):\n        return self.n\n    def plus(self, k):\n        return self.n + k\nclass B(A):\n    def get(self):\n        return super().get() + 1\nb = B(2)\nprint(b.get(), b.plus(3))\n",
+        )
+        .unwrap();
+        assert!(wat.contains("(func $mt_A_plus (type $MT1)"), "{wat}");
+        assert!(wat.contains("(func $m_A_plus (type $MFUNC)"), "{wat}");
+        assert!(wat.contains("(call $mcall0 "), "{wat}");
+        assert!(wat.contains("(call $mcall1 "), "{wat}");
+        assert!(
+            wat.contains("(call $mt_A_get (local.get $self))"),
+            "super: {wat}"
+        );
+        assert!(wat.contains("(call $mt_A___init__ "), "construction: {wat}");
+        // B's table holds its own `get` and A's `plus` and `__init__`.
+        assert!(wat.contains("(ref.func $mt_B_get)"), "{wat}");
+        // A constructor's argument count is checked at compile time, with
+        // the native backend's words.
+        for src in [
+            "class A:\n    def __init__(self, n):\n        self.n = n\na = A()\n",
+            "class E:\n    pass\ne = E(3)\n",
+        ] {
+            let w = compile_to_wat(src).unwrap_err().to_string();
+            let n = compile_to_llvm_ir(src).unwrap_err();
+            assert!(w.contains("argument(s), got"), "{w}");
+            assert!(n.contains("argument(s), got"), "{n}");
+        }
         // super() outside a method / unknown base are clean errors.
         let e3 = compile_to_llvm_ir("class B(Missing):\n    def m(self):\n        return 1\n")
             .unwrap_err();

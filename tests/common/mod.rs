@@ -588,6 +588,26 @@ pub fn groups() -> Vec<Group> {
             ],
         },
         Group {
+            title: "Method calls",
+            note: "A call `obj.m(args)` goes through the class's method table \
+                   on WASM (docs/CLASS_LAYOUT.md, step 4) and a class-id \
+                   switch natively; both must agree with CPython on \
+                   overriding, inherited methods, `super()`, operator \
+                   methods, and a class that defines a method named like a \
+                   builtin one (`append`, `count`, `index`, `upper`, `keys`), \
+                   which must not disturb lists and strings.",
+            probes: vec![
+                p(
+                    "overriding, super, builtin-named methods, dunders, construction in a loop",
+                    "class Shape:\n    def __init__(self, name):\n        self.name = name\n    def area(self):\n        return 0\n    def describe(self):\n        return self.name + \" \" + str(self.area())\n    def scaled(self, k, extra):\n        return self.area() * k + extra\n\nclass Square(Shape):\n    def __init__(self, side):\n        super().__init__(\"square\")\n        self.side = side\n    def area(self):\n        return self.side * self.side\n\nclass Tall(Square):\n    def describe(self):\n        return \"tall \" + super().describe()\n\nclass Bag:\n    def __init__(self):\n        self.items = []\n    def append(self, x):\n        self.items.append(x * 2)\n    def count(self, x):\n        return 100\n    def index(self, x):\n        return -1\n    def upper(self):\n        return \"BAG\"\n    def keys(self):\n        return [\"k\"]\n\nclass Plain:\n    def hello(self):\n        return \"hi\"\n\nclass Vec:\n    def __init__(self, x):\n        self.x = x\n    def __add__(self, other):\n        return Vec(self.x + other.x)\n    def __eq__(self, other):\n        return self.x == other.x\n    def __str__(self):\n        return \"Vec(\" + str(self.x) + \")\"\n    def __len__(self):\n        return 3\n\nshapes = [Shape(\"blob\"), Square(3), Tall(2)]\nfor s in shapes:\n    print(s.describe(), s.scaled(2, 1))\n\nb = Bag()\nb.append(5)\nprint(b.items, b.count(1), b.index(1), b.upper(), b.keys())\nprint([1, 2, 2].count(2), \"abc\".upper(), \"abc\".index(\"b\"))\nprint(Plain().hello())\nprint(Vec(1) + Vec(2), Vec(1) == Vec(1), len(Vec(0)))\n\ndef apply(o):\n    return o.area()\nprint(apply(Square(4)), apply(Shape(\"s\")))\n\nmade = [Square(n) for n in range(3)]\nprint([m.area() for m in made])\n",
+                ),
+                p(
+                    "one subclass takes a different number of arguments",
+                    "class A:\n    def add(self, k):\n        return k + 1\nclass C(A):\n    def add(self, k, j):\n        return k + j\nprint(A().add(1), C().add(1, 2))\nfor o in [A(), C()]:\n    print(o.add(1))\n",
+                ),
+            ],
+        },
+        Group {
             title: "Float text and float parsing",
             note: "`str(x)`, f-strings and collections give a float's \
                    CPython-exact text, and `float(\"...\")` is correctly \

@@ -1,7 +1,9 @@
 # Class layout — proposal
 
-**Status (2026-11-13): steps 1, 2 and 3 (float fields) BUILT on both
-backends; steps 2b, 4 and 5 PROPOSED.** Claims about
+**Status (2026-11-16): steps 1, 2 and 3 (float fields) BUILT on both
+backends; step 4 (method tables) BUILT on WASM, where it was needed (native
+already dispatched through a compile-time switch); steps 2b and 5
+PROPOSED.** Claims about
 p2w today were checked by running programs and reading the generated code
 the same day.
 
@@ -24,7 +26,7 @@ time because the compiler sees every class.
 | an instance | `$OBJECT` = class + `$ITEMS` slot array + `$FITEMS` float array (steps 2, 3) | `[tag][rc][class_id][counts][slots…][f64 fields…]` (steps 2, 3) |
 | a float field `self.x` | in a method: `array.get $FITEMS` at a constant index, a raw `f64`; elsewhere `$obj_getattr_f` by attribute id | in a method: `p2w_fslot_get(self, f)`, a raw `double`; elsewhere `p2w_getattr_f` by attribute id |
 | `self.speed` | in a method: `array.get` at a constant index; elsewhere: `$obj_getattr` by attribute id through the class's `$SLOTMAP` (since step 2) | in a method: `p2w_slot_get(self, k)`, a direct slot read; elsewhere: `p2w_getattr` by attribute id (since step 2) |
-| a method | in a `$DICT` on `$CLASS`; uniform `(self, args)` signature, so each call builds and unpacks an argument list | compile-time switch on the class id |
+| a method call | through the class's method table: `$mcallN(obj, method id, args…)` reads one table entry and calls a typed entry point (step 4); `super().m()` and `Cls(...)` are direct calls. The list-taking entry in the class `$DICT` remains for dynamic paths | compile-time switch on the class id, real parameters |
 
 Until step 1, a misspelt attribute was silent: `r.speeed = 5` created a new
 attribute and the program printed the old `speed`.
@@ -222,12 +224,54 @@ untyped parameter) boxes as for any raw float.
 Same output on CPython, WASM and native; `live=0`. What remains in that
 loop is the method call and the boxed `self.n + 1`: step 4.
 
+## Step 4, method tables — built on WASM (2026-11-16)
+
+Before this, every user-method call on WASM built a name string and an
+argument list, walked the class chain doing string lookups in a `$DICT`, and
+the method unpacked the list again. Native never did: it dispatches through
+a generated switch on the class id, with real parameters. So this step is a
+WASM change.
+
+- **Two entries per method.** `$mt_<Class>_<m>` is the typed entry: the
+  body, with self and every parameter as a real WASM parameter (type `$MTn`
+  for n parameters). `$m_<Class>_<m>` keeps the uniform `(self, args list)`
+  type `$MFUNC`: it checks the argument count and forwards. Every dynamic
+  path still uses the list entry: lookup by name, operator dunders, and the
+  builtin-name fallbacks.
+- **A table per class.** `$CLASS` gains a `$VT`, indexed by a module-wide
+  method id, holding the typed entry that class's objects run for each
+  method: its own or the nearest base's, resolved at compile time, so a
+  call never walks the chain.
+- **Calls.** `obj.m(a, b)` compiles to `$mcall2(obj, id, a, b)`: if `obj` is
+  an object whose table entry has that parameter count, one `call_ref`.
+  Anything else — not an object, no such method, a different parameter
+  count — takes the old `$call_method` path, so every error message is
+  unchanged (a before/after sweep of 15 error cases printed the same text).
+- **Known targets are direct calls.** `super().m(...)` calls the base's
+  typed entry; `Cls(args)` allocates (`$new_object`) and calls the typed
+  `__init__`.
+- **Still on the slow path:** a method named like a builtin one (`add`,
+  `count`, `index`, `upper`, `keys`, …). Those call sites go to the builtin
+  helper first, which falls back to dynamic dispatch for an object. Correct,
+  just not fast.
+
+Fixed on the way, both WASM-only and both uncovered by probes: a class
+defining `append` got "no attribute 'append'" (the list fast path didn't
+fall back); and `E(3)` on a class with no `__init__` was silently accepted.
+A constructor's argument count is now a compile error on WASM with the
+native backend's words ("`A() takes 1 argument(s), got 0`"), as native
+already had it.
+
+**Measured** on the same step program (3 million calls, wasmtime 50, seven
+runs each): median 3,402 ms before, 920 ms after, about 3.7× faster, same
+output; fuel used 1.23 billion → 0.70 billion.
+
 ## Plan for the rest
 
 | Step | Work | Gate |
 |---|---|---|
 | 2b | The checker types objects, so attribute assignments outside methods check against the object's own class rather than "some class has it" | a typo through a typed variable (`r.speeed = 5` after `r = Robot()`) refused naming `Robot`; the class probes and oracle programs unchanged; zero backend divergence |
-| 4 | Method tables with typed parameters; direct calls when the class is known | as above; a microbenchmark of method calls before and after |
+| 4b | Method-table calls for methods named like builtins, and direct calls when the checker knows the receiver's class | as above |
 | 5 | Mixins | when a lesson asks for them |
 
 Steps 2–4 are a representation rework comparable to the value-model work,
