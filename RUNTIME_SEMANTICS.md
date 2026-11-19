@@ -295,6 +295,7 @@ A call `obj.m(args)` goes through the class's method table on WASM (docs/CLASS_L
 | program | where | result |
 |---|---|---|
 | `overriding, super, builtin-named methods, dunders, construction in a loop` | value | `blob 0 1 ⏎ square 9 19 ⏎ tall square 4 9 ⏎ [10] 100 -1 BAG ['k'] ⏎ 2 ABC 1 ⏎ hi ⏎ Vec(3) True 3 ⏎ 16 0 ⏎ [0, 1, 4]` |
+| `a class variable set through a subclass's name` | value | `20 20 20 ⏎ 20 7 7 ⏎ 20 7 7 ⏎ 30 7 7 ⏎ 30 7 8` |
 | `one subclass takes a different number of arguments` | trap | `2 3 ⏎ 2 ⏎  ⏎ TypeError: method called with the wrong number of arguments` |
 
 ## Float text and float parsing

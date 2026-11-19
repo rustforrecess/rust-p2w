@@ -2549,12 +2549,16 @@ impl Vm {
                         }
                         cur = c.base.clone();
                     }
-                    let Some(owner) = owner else {
+                    if owner.is_none() {
                         return Err(format!(
                             "'{attr}' isn't a class variable of '{cn}' — declare it in the class body first"
                         ));
-                    };
-                    self.push_task(Task::StoreClassVar(owner, attr.clone()));
+                    }
+                    // CPython sets the attribute on the class NAMED, even when
+                    // a base defines it: `K.count = 7` gives K its own
+                    // `count` and leaves the base's alone. Reads walk the
+                    // chain nearest-first, so K and its subclasses see 7.
+                    self.push_task(Task::StoreClassVar(cn.clone(), attr.clone()));
                     self.push_task(Task::Eval(Rc::new(value.clone())));
                     return Ok(());
                 }
@@ -6485,5 +6489,16 @@ mod tests {
         // Reading without assigning still reaches the module variable.
         let (out, _) = run_vm_to_end("score = 4\ndef show():\n    print(score)\nshow()\n");
         assert_eq!(out, "4\n");
+    }
+
+    /// `K.count = 7` where only a base declares `count`: CPython gives K its
+    /// own and leaves the base's alone, as the compiled backends now do.
+    #[test]
+    fn vm_class_variable_set_through_a_subclass_stays_on_it() {
+        let (out, status) = run_vm_to_end(
+            "class G:\n    count = 20\n    def bump(self):\n        return self.count\nclass K(G):\n    pass\nclass L(K):\n    pass\nprint(G.count, K.count, L.count)\nK.count = 7\nprint(G.count, K.count, L.count)\nprint(G().bump(), K().bump(), L().bump())\nG.count = 30\nprint(G.count, K.count, L.count)\nL.count = L.count + 1\nprint(G.count, K.count, L.count)\n",
+        );
+        assert_eq!(status, Status::Finished, "{out}");
+        assert_eq!(out, "20 20 20\n20 7 7\n20 7 7\n30 7 7\n30 7 8\n");
     }
 }

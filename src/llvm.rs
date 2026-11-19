@@ -310,7 +310,24 @@ pub fn emit_llvm_ir(stmts: &[Stmt]) -> Result<String, String> {
                 class_vars: class_vars.clone(),
                 slots: Vec::new(),
                 fslots: Vec::new(),
+                shadow_vars: Vec::new(),
             });
+        }
+    }
+    // `Cls.var = v` writes anywhere in the program: where `var` is a base's
+    // class variable, Cls gets its own storage for it.
+    let mut writes = Vec::new();
+    class_name_writes(stmts, &classes, &mut writes);
+    for (cn, attr) in writes {
+        let id = classes.ids[&cn] as usize;
+        let own = classes.decls[id].class_vars.iter().any(|(v, _)| *v == attr);
+        let inherited = classes
+            .chain(&cn)
+            .iter()
+            .skip(1)
+            .any(|d| d.class_vars.iter().any(|(v, _)| *v == attr));
+        if !own && inherited && !classes.decls[id].shadow_vars.contains(&attr) {
+            classes.decls[id].shadow_vars.push(attr);
         }
     }
     let layouts = crate::attrs::slot_layouts(stmts);
@@ -632,6 +649,9 @@ fn emit_class_glue(classes: &ClassTable, dispatchers: &[(String, usize)]) -> (St
             for (vname, _) in &d.class_vars {
                 globals.push_str(&format!("@cv_{}_{vname} = internal global i32 0\n", d.name));
             }
+            for vname in &d.shadow_vars {
+                globals.push_str(&format!("@cv_{}_{vname} = internal global i32 0\n", d.name));
+            }
         }
         let mut b = String::from("define i32 @p2w_classvar(i32 %v, i32 %n) {\nentry:\n");
         if classes.decls.is_empty() {
@@ -649,23 +669,30 @@ fn emit_class_glue(classes: &ClassTable, dispatchers: &[(String, usize)]) -> (St
                 b.push_str(&format!("k{i}:\n  br label %k{i}_0\n"));
                 // Chain vars nearest-first (subclass shadows base), then the
                 // chain's method names (a friendly not-a-value trap).
-                let mut checks: Vec<(String, String)> = Vec::new(); // (name, action)
+                // (name, global, may be unset). A class's own storage for a
+                // base's variable comes first and is skipped while unset.
+                let mut checks: Vec<(String, String, bool)> = Vec::new();
                 let mut seen: HashSet<String> = HashSet::new();
                 for cd in classes.chain(&d.name) {
+                    for vname in &cd.shadow_vars {
+                        if !seen.contains(vname) {
+                            checks.push((vname.clone(), format!("cv_{}_{vname}", cd.name), true));
+                        }
+                    }
                     for (vname, _) in &cd.class_vars {
                         if seen.insert(vname.clone()) {
-                            checks.push((vname.clone(), format!("cv_{}_{vname}", cd.name)));
+                            checks.push((vname.clone(), format!("cv_{}_{vname}", cd.name), false));
                         }
                     }
                 }
                 for cd in classes.chain(&d.name) {
                     for m in cd.methods.keys() {
                         if seen.insert(m.clone()) {
-                            checks.push((m.clone(), String::new())); // method
+                            checks.push((m.clone(), String::new(), false)); // method
                         }
                     }
                 }
-                for (j, (name, action)) in checks.iter().enumerate() {
+                for (j, (name, action, may_be_unset)) in checks.iter().enumerate() {
                     let g = ng(name, &mut globals);
                     b.push_str(&format!(
                         "k{i}_{j}:\n  %e{i}_{j} = call i1 @p2w_str_eq_lit(i32 %n, ptr @{g}, i32 {})\n  br i1 %e{i}_{j}, label %h{i}_{j}, label %k{i}_{}\n",
@@ -675,6 +702,11 @@ fn emit_class_glue(classes: &ClassTable, dispatchers: &[(String, usize)]) -> (St
                     if action.is_empty() {
                         b.push_str(&format!(
                             "h{i}_{j}:\n  %m{i}_{j} = call i32 @p2w_method_not_value()\n  ret i32 %m{i}_{j}\n"
+                        ));
+                    } else if *may_be_unset {
+                        b.push_str(&format!(
+                            "h{i}_{j}:\n  %g{i}_{j} = load i32, ptr @{action}\n  %z{i}_{j} = icmp eq i32 %g{i}_{j}, 0\n  br i1 %z{i}_{j}, label %k{i}_{}, label %r{i}_{j}\nr{i}_{j}:\n  call void @p2w_retain(i32 %g{i}_{j})\n  ret i32 %g{i}_{j}\n",
+                            j + 1
                         ));
                     } else {
                         b.push_str(&format!(
@@ -866,6 +898,11 @@ struct ClassDecl {
     /// fallback (an attr miss); values live in per-class module globals
     /// initialized in main's prologue.
     class_vars: Vec<(String, Expr)>,
+    /// Class variables of a BASE this class's name is assigned
+    /// (`K.count = 7` where only G declares `count`): CPython gives K its own
+    /// then, so K gets its own storage, `@cv_K_count`, unset (0) until the
+    /// assignment runs. Reads walk the chain and skip an unset one.
+    shadow_vars: Vec<String>,
     /// The instance's value slots (`attrs::slot_layouts`, minus float
     /// fields): the base's first, so an inherited attribute has the same
     /// index in subclasses.
@@ -873,6 +910,20 @@ struct ClassDecl {
     /// The instance's float fields, stored raw after the value slots, in
     /// the same base-first order.
     fslots: Vec<String>,
+}
+
+/// Every `Cls.attr = …` in the program, as (class, attribute), wherever it
+/// sits (module level, functions, methods, nested blocks).
+fn class_name_writes(stmts: &[Stmt], classes: &ClassTable, out: &mut Vec<(String, String)>) {
+    for s in stmts {
+        if let StmtKind::SetAttr { obj, attr, .. } = &s.kind
+            && let ExprKind::Name(cn) = &obj.kind
+            && classes.ids.contains_key(cn)
+        {
+            out.push((cn.clone(), attr.clone()));
+        }
+        crate::lint::for_each_child_block(s, |b, _| class_name_writes(b, classes, out));
+    }
 }
 
 /// All classes in the module, id-ordered (the id is what `p2w_class_id`
@@ -2403,12 +2454,16 @@ impl<'a> FuncEmitter<'a> {
                             ));
                         }
                     }
-                    let Some(owner) = owner else {
+                    if owner.is_none() {
                         return Err(format!(
                             "line {}: '{attr}' isn't a class variable of '{cn}' — declare it in the class body first",
                             s.line
                         ));
-                    };
+                    }
+                    // CPython sets the attribute on the class NAMED: a base's
+                    // variable gets the named class's own storage (registered
+                    // as a shadow var when the program was scanned).
+                    let owner = cn.clone();
                     let v = self.expr(value)?; // owned -> stored
                     let old = self.call_value(&format!("load i32, ptr @cv_{owner}_{attr}"));
                     self.release(&old);
@@ -3847,6 +3902,44 @@ impl<'a> FuncEmitter<'a> {
                     && self.classes.ids.contains_key(cn)
                     && !self.vars.iter().any(|v| v == cn)
                 {
+                    // Nearest first. A class's own storage for a base's
+                    // variable (`K.count = 7`) is used once set, else skipped.
+                    let unset_first: Vec<String> = self
+                        .classes
+                        .chain(cn)
+                        .iter()
+                        .take_while(|cd| !cd.class_vars.iter().any(|(v, _)| v == attr))
+                        .filter(|cd| cd.shadow_vars.iter().any(|v| v == attr))
+                        .map(|cd| cd.name.clone())
+                        .collect();
+                    if let Some(own) = self
+                        .classes
+                        .chain(cn)
+                        .iter()
+                        .find(|cd| cd.class_vars.iter().any(|(v, _)| v == attr))
+                        .map(|cd| cd.name.clone())
+                        && !unset_first.is_empty()
+                    {
+                        let tmp = format!("%cvt{}", self.next_label);
+                        self.next_label += 1;
+                        self.allocas.push_str(&format!("  {tmp} = alloca i32\n"));
+                        let done = self.fresh_label("cvdone");
+                        for c in unset_first {
+                            let g = self.call_value(&format!("load i32, ptr @cv_{c}_{attr}"));
+                            self.line(&format!("store i32 {g}, ptr {tmp}"));
+                            let set = self.call_value(&format!("icmp ne i32 {g}, 0"));
+                            let next = self.fresh_label("cvnext");
+                            self.terminator(&format!("br i1 {set}, label %{done}, label %{next}"));
+                            self.place_label(&next);
+                        }
+                        let g = self.call_value(&format!("load i32, ptr @cv_{own}_{attr}"));
+                        self.line(&format!("store i32 {g}, ptr {tmp}"));
+                        self.br_to(&done);
+                        self.place_label(&done);
+                        let r = self.call_value(&format!("load i32, ptr {tmp}"));
+                        self.line(&format!("call void @p2w_retain(i32 {r})"));
+                        return Ok((r, Repr::Boxed));
+                    }
                     for cd in self.classes.chain(cn) {
                         if cd.class_vars.iter().any(|(v, _)| v == attr) {
                             let r =

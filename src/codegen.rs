@@ -6899,17 +6899,21 @@ impl Gen {
                         }
                         cur = self.classes.get(&c).cloned().flatten();
                     }
-                    let Some(owner) = owner else {
+                    if owner.is_none() {
                         return Err(CompileError::at(
                             s.line,
                             format!(
                                 "'{attr}' isn't a class variable of '{cn}' — declare it in the class body first"
                             ),
                         ).with_kind(crate::error::ErrorKind::Attribute));
-                    };
+                    }
+                    // CPython sets the attribute on the class NAMED, even when
+                    // a base defines it: `K.count = 7` gives K its own `count`
+                    // and leaves the base's alone. Reads walk the chain at run
+                    // time, nearest first.
                     let v = self.value_expr(cx, value)?;
                     out.push(format!(
-                        "(call $dict_set (struct.get $CLASS 1 (global.get $g_class_{owner})) {} {v})",
+                        "(call $dict_set (struct.get $CLASS 1 (global.get $g_class_{cn})) {} {v})",
                         str_lit(attr)
                     ));
                     return Ok(());
@@ -8602,8 +8606,11 @@ impl Gen {
                             .get(&c)
                             .is_some_and(|vs| vs.contains(name))
                         {
+                            // Through the chain at run time, from the class
+                            // named: a subclass may have been given its own
+                            // value (`K.count = 7`) since.
                             return Ok(format!(
-                                "(call $dict_get (struct.get $CLASS 1 (global.get $g_class_{c})) {})",
+                                "(call $class_lookup_method (global.get $g_class_{cn}) {})",
                                 str_lit(name)
                             ));
                         }
