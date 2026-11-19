@@ -143,6 +143,59 @@ and it threatens it differently per device.
 bit for bit. NPU use comes later as an explicit opt-in with declared
 precision, when a lesson needs it.
 
+## Waiting for results: async, one module, and errors
+
+Recorded 2026-11-16 as the direction this proposal leans, not a decision.
+Accelerator work is asynchronous by nature: the CPU submits a job and the
+result arrives later (WebGPU's buffer read-back and WebNN's tensor reads
+return promises; native runtimes return fences or futures). A browser tab
+cannot simply block. Three forms, not mutually exclusive:
+
+1. **Blocking: `out = compute.map(f, xs)`.** The program reads exactly as
+   plain Python, and CPython runs it unchanged. Natively the host just
+   waits. In the browser it needs WebAssembly to pause on a promise:
+   **JSPI** (JavaScript Promise Integration), shipped in Chrome and Edge
+   since Chrome 137 (May 2025), planned for Firefox 153, Safari unclear
+   (checked 2026-11-15). Where JSPI is missing, the program runs in a
+   Worker, or uses form 2.
+2. **Observer: `compute.map(f, xs, on_done=show)`.** The host calls `show`
+   when the job finishes, exactly as it calls `on_tilt` when the tilt state
+   changes (`docs/ROBOT.md`): sensors, timers and accelerator jobs are all
+   device events the host's scheduler delivers. No language change. It
+   needs handlers that take arguments, which `__dispatch` cannot pass today;
+   the same feature would give ROS-style message handlers. A long job with
+   a result is what ROS calls an *action*.
+3. **`async`/`await`, later if ever.** Underneath, `await` is "run the rest
+   of my code when the result is ready", which is a callback. So async
+   syntax could be sugar over the same host events, and nothing built on
+   form 2 would need redoing.
+
+**One module for every host.** With JSPI the compiled `.wasm` does not
+change: the program calls an ordinary import; the browser host wraps that
+import with `WebAssembly.Suspending` and the entry point with
+`WebAssembly.promising`, while wasmtime hosts implement the same import as
+a plain blocking function. The same bytes run everywhere. The alternative,
+Asyncify, rewrites the module per host (bigger, slower, and no longer the
+same bytes), so it is avoided. A reproducibility test is worth adding:
+compile the same source twice and compare hashes.
+
+**Delivery order.** Two jobs can finish in either order on real hardware.
+To keep "prints what the CPU loop prints", the host delivers completions
+in submission order, buffering early finishers — the rule robot
+subscriptions already follow (registration order).
+
+**Errors.** With JSPI, a rejected promise surfaces as an exception at the
+paused call. If p2w gains exceptions (see `TS2PY.md`'s open questions),
+lowered to WebAssembly's native exceptions (`try_table`/`throw`/`exnref`,
+WebAssembly 3.0; shipped in Chrome 137, Firefox 131 and Safari 18.4 per
+web-features data; wasmtime 50 has `Config::wasm_exceptions`), then an
+accelerator failure is an ordinary exception at `out = compute.map(...)`,
+catchable with `try`/`except`, exactly as CPython's loop would raise it.
+Form 2 instead needs its own error channel (an `on_error` handler, or an
+error passed to the callback). That is the main argument for form 1 as the
+default for request-and-answer work (accelerator jobs, later files and
+network), with form 2 kept for genuine events (sensors, timers).
+
 ## Plan
 
 | Step | Work | Gate |
@@ -181,6 +234,8 @@ decision and on browsers respectively.
    but it makes "why was this slow" lessons harder to read.
 4. How does the step debugger show accelerated work? Probably as the CPU
    loop it is, stepping one element.
+5. Blocking (JSPI) as the default and observer callbacks for events, or
+   observer only until JSPI is in every browser? See § Waiting for results.
 
 ## Sources (WebNN)
 

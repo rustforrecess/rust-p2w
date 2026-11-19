@@ -112,10 +112,23 @@ the documentation from drifting from the behaviour.
    lists them as rejected). TypeScript code uses `try`/`catch`/`throw`
    heavily. Whether and how p2w gains exceptions decides what the converter
    can do; until then they are refused. Left open on purpose.
+
+   *Leaning (2026-11-16, not decided):* Python's own `try`/`except`/`raise`
+   as the surface (valid Python, and `catch` maps onto it), lowered to
+   WebAssembly's native exceptions on WASM and to error returns checked
+   after each call on native, avoiding unwinding tables on the Pico. Then
+   `try`/`catch`/`throw` would convert by rule. `docs/COMPUTE.md` (§ Waiting
+   for results) has the reasoning, including how this meets async errors.
 2. **Async.** TypeScript's `async`/`await` and promises have no p2w
    counterpart, and p2w's robot programs use callbacks instead. Whether p2w
    gains async, keeps callbacks, or maps one to the other is undecided.
    Left open on purpose.
+
+   *Leaning (2026-11-16, not decided):* host events delivered to callbacks
+   are the base layer, and `await` could later be sugar over them. Until
+   p2w has `async`, `promise.then(cb)` would convert to the callback form
+   and `await` would be refused. See `docs/COMPUTE.md`, § Waiting for
+   results.
 3. Does the converter infer `int` vs `float`, or require TypeScript code
    written for it to say (`// int` comments, branded types)?
 4. Where printing would differ (`3` vs `3.0`), refuse, or convert and show
