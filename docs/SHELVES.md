@@ -128,8 +128,8 @@ measurements found GC winning on allocation-heavy code).
 Flat values are what make message passing cheap: a value on a shelf, or
 stored inline, is one contiguous pointer-free block, so sending it to
 another worker, the Pico's other core or another device is one `memcpy`
-or buffer transfer. `docs/COMPUTE.md` § Parallelism (for review) builds the
-parallelism proposal on that.
+or buffer transfer. `docs/COMPUTE.md` § Parallelism (for review) builds on
+that, including child shelves merged at a join and monotonic shared shelves.
 
 ## Order of work
 

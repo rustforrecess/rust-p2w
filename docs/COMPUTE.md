@@ -211,10 +211,45 @@ threads at all. The proposal that would allow it,
 is still in development (Chromium prototyping; Wasmtime not implemented);
 the older `wasi-threads` is legacy, WASI 0.1 only.
 
-### The proposal
+### One pattern for students: `compute.map`, wherever it runs
 
-**Isolated workers that share nothing and exchange copies of values
-through queues**, the model Python itself standardised in 3.14:
+Students learn **one pattern** for "do this work somewhere else, faster":
+`compute.map(f, xs)` (and `compute.sum`, `compute.matmul`), from the top of
+this document. The program never names a device. The host picks where it
+runs, and CPU workers and other computers are simply two more places, beside
+the GPU and NPU:
+
+| Where it runs | What `f` must be | Lowering |
+|---|---|---|
+| NPU | graph tier: straight-line element-wise arithmetic, whole-array operations | ONNX / WebNN |
+| GPU | kernel tier: the graph tier plus bounded loops and branches | WGSL |
+| **CPU workers** (Web Workers, the Pico's second core) | **worker tier**: any pure function with sendable inputs and outputs | the same program in each worker, values sent as copies |
+| **Another computer** (a classroom laptop, a phone, the class server) | worker tier | the same program on each device, values over iroh |
+| This CPU, one loop | anything | the reference: defines the right answer |
+
+One rule runs through every row: **`f` is pure, and what goes in and out is
+sendable** (no `print`, `input`, host calls or written globals; values are
+flat). That single rule is what a GPU needs (flat numbers), what a network
+needs (bytes) and what a worker needs (no shared objects), so a student
+meets one constraint, not four. The tiers only narrow it: the worker tier
+allows strings, tuples and fixed-layout objects, which a GPU can't take.
+
+- **Where it ran is shown, never hidden** (glass box): "ran on 4 workers;
+  not the GPU because `label` is a string".
+- **The answer doesn't depend on where it ran.** The one-CPU loop is the
+  reference; ints and `f32` match bit for bit everywhere, and NPU precision
+  stays an explicit opt-in (§ The hard part).
+- **Waiting is the same everywhere**: block (with JSPI in the browser) or
+  `on_done=`, as § Waiting for results describes.
+- **In CPython** (the subset rule), `compute` is a small module whose
+  `map` runs the loop, or an `InterpreterPoolExecutor` on 3.14, so every
+  program stays valid Python.
+
+### Underneath: workers that share nothing
+
+The worker and other-computer rows rest on **isolated workers that share
+nothing and exchange copies of values through queues**, the model Python
+itself standardised in 3.14:
 
 - **`concurrent.interpreters`** (PEP 734): isolated interpreters in one
   process, each with its own objects, communicating through queues. Most
@@ -233,13 +268,17 @@ with InterpreterPoolExecutor() as pool:
 p2w borrows the **spelling and the copy semantics**, not CPython's
 implementation: p2w is the runtime, and the subset rule only needs the
 program to be valid Python that CPython 3.14 would run the same way.
-`compute.map` becomes `pool.map`, which the compiler lowers to whatever
-the host has.
+Students write `compute.map`; the explicit pool and its queues are the
+advanced form, for long-running workers that talk to each other.
 
 **Sendable types, checked at compile time.** Because p2w implements the
 queue itself, there is no pickle and no "anything goes": a message must be
 a sendable type (ints, floats, strings, tuples of sendables, packed arrays,
-fixed-layout objects whose fields are sendable). The compiler rejects
+fixed-layout objects whose fields are sendable). **Copy is the meaning;
+move is how it's done when it can be:** if the compiler proves the sender
+never uses a value again (the uniqueness reasoning `src/reuse.rs` already
+does), the value is moved instead of copied, with no copy at all, as Inko
+moves unique values between processes. The compiler rejects
 anything else with a kid message naming the value ("`enemy` can't be sent:
 it holds a list of other objects"). Every program that passes is still
 valid Python, since CPython accepts a superset of what the subset sends.
@@ -284,6 +323,40 @@ from COOP/COEP or, in Chrome 137+ on desktop,
 alone). Every kernel must also have a sequential build that is fast enough
 on its own.
 
+### A layered memory model
+
+Each layer's safety comes from proven research:
+
+| Layer | Safe because | From |
+|---|---|---|
+| Private heaps and shelves | isolation | Erlang, Pony, Python's interpreters |
+| Child shelves, merged at the join | disentanglement | MaPLe (below) |
+| Messages, copied, or moved when unique | sendable types, uniqueness | Swift, Inko, `src/reuse.rs` |
+| Immutable shared shelves | nobody writes | PEP 795, Erlang's shared binaries |
+| **Monotonic shared shelves** | values only grow, so the result is deterministic | **LVars** (below), Datalog, CRDTs |
+| Other mutable sharing, opt-in | `when` blocks or atomics | Verona |
+
+**Child shelves (in one process).** MaPLe, CMU's parallel ML compiler
+(Westrick, Acar et al.), gives each parallel task its own heap, arranged as
+a tree that mirrors the program's fork/join structure; at the join a task's
+heap is merged into its parent's. They proved that race-free programs never
+point from one sibling's heap into another's ("disentanglement", POPL 2020),
+with space bounds (POPL 2021) and mutation (2023) following, at small
+overhead over sequential runs. For `compute.map` inside one process (native,
+the Pico's two cores), each task gets a child shelf: it reads its parent's
+immutable data in place, writes into its own shelf, and at the join that
+shelf becomes part of the parent's, so **results are not copied**. Browser
+workers stay separate instances that copy; the meaning is the same.
+
+**Monotonic shared shelves.** LVars (Kuper et al.) showed that shared state
+which only grows (a set you add to, bits you turn on, a running maximum),
+read only as "has it reached at least this?", gives **deterministic**
+parallel programs: the same answer every run. A breadth-first search's
+visited bitset that is only ever OR-ed into is exactly this, so graph search
+can share one mutable visited set and stay deterministic. The same idea is
+Datalog's monotonicity (sequent) and, across devices, CRDTs (replicated data
+that merges), a natural fit for iroh: one idea from cores to a classroom.
+
 ### Shared shelves: a limited shared heap
 
 Between "share the whole heap" (data races, and impossible on WasmGC) and
@@ -306,7 +379,10 @@ region for flat data**.
   read are indistinguishable, so students keep the rule "a sent value is a
   copy" and the program's meaning doesn't change. This is the same kind of
   proof `src/reuse.rs` already makes for reusing values nobody else holds.
-- **Mutable shared shelves, by opt-in only**, inside kernels or at an
+- **Monotonic shared shelves**, safe and deterministic by construction (a
+  bitset only OR-ed into, a maximum only raised); see § A layered memory
+  model.
+- **Other mutable shared shelves, by opt-in only**, inside kernels or at an
   advanced level, since that is where races live. Two ways to make them
   safe, for the review to choose between: atomics (a visited bitset updated
   with atomic OR), or **behaviour-oriented concurrency** from Microsoft's
@@ -349,8 +425,9 @@ what makes it work.
    to this bottom-up bitmap step when the frontier grows. Multi-source BFS
    (Then et al., VLDB 2015) turns it around: each node holds a word whose
    bit `i` means "search `i` has reached it", advancing 64 searches in one
-   pass; useful for "distance from every robot to everything". Underneath,
-   both are GraphBLAS: a step is a sparse matrix times a vector with "or"
+   pass; useful for "distance from every robot to everything". With one shared visited bitset that is only
+   OR-ed into (a monotonic shelf), no ownership split is needed and the
+   result is still deterministic. Underneath, both are GraphBLAS: a step is a sparse matrix times a vector with "or"
    and "and" for "+" and "×", the same semiring algebra as sequent's
    weighted reasoning.
 
@@ -406,6 +483,18 @@ split into private, transferred and shared-immutable, plus PEP 795's
 sharing of what is frozen, but **inferred rather than annotated**, with copy
 semantics as the rule students see.
 
+### What we don't know: teaching it
+
+There is little evidence about teaching concurrency before university: a
+recent survey chapter notes the lack of empirical evidence for realistic
+pre-university goals; misconception studies are old (a 2001 high-school
+study) or about undergraduates. Scratch already runs scripts concurrently (a
+broadcast starts several at once), so students meet concurrency without the
+word. Leading with events, then `compute.map`, then shared shelves is a
+reasonable order that nobody has measured; the evidence instrumentation
+(`acornstem/EVIDENCE_LOG.md`) could produce that data, a research gap like
+the type-error one.
+
 ### Costs, for the review
 
 1. **Big shared read-only data costs memory without isolation.** With
@@ -431,7 +520,9 @@ semantics as the rule students see.
    in one contiguous block, a send copies field by field.
 8. **Message order can vary between runs**, which breaks "same seed, same
    output" unless the simulator and step debugger schedule
-   deterministically. (Also the prize: a deterministic distributed-systems
+   deterministically. `compute.map` itself is deterministic (results come
+   back in input order), and monotonic shelves are deterministic by
+   construction; only explicit queues between long-running workers vary. (Also the prize: a deterministic distributed-systems
    curriculum, per the capability-broker plan.)
 9. **`queue.get()` blocks**, which a browser's main thread can't: the same
    JSPI-or-callback question as § Waiting for results. **WASI 0.3**
@@ -458,6 +549,10 @@ semantics as the rule students see.
 6. A `bitset` type, or arbitrary-precision `int`, for bit-parallel work?
 7. Is inferring immutability (no annotation) enough, or should a student be
    able to say "this is shared, read-only" (PEP 795's explicit freeze)?
+8. Is `compute.map` with the worker tier the right single student pattern,
+   with the explicit pool and queues kept for advanced work?
+9. Monotonic shelves: which shapes to offer first (a bitset only OR-ed, a
+   maximum, a growing set)?
 
 ## Plan
 
