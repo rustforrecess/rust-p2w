@@ -123,6 +123,14 @@ shelves there would mean placing proven-local aggregates in linear memory
 instead, a separate question measured separately (the linear-vs-GC
 measurements found GC winning on allocation-heavy code).
 
+## Shelves and parallelism
+
+Flat values are what make message passing cheap: a value on a shelf, or
+stored inline, is one contiguous pointer-free block, so sending it to
+another worker, the Pico's other core or another device is one `memcpy`
+or buffer transfer. `docs/COMPUTE.md` § Parallelism (for review) builds the
+parallelism proposal on that.
+
 ## Order of work
 
 | Step | Work | Needs |

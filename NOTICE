@@ -144,7 +144,9 @@ nothing here depends on those licenses since no code is used.
      at scope exit), roots inferred without lifetime annotations, errors that
      name a reference's root, and nested data stored inline, informed the
      shelves proposal (docs/SHELVES.md): placing proven-local values in
-     per-call regions with a reference-counted heap as the fallback. Only the
+     per-call regions with a reference-counted heap as the fallback. Its
+     threads with no shared memory, exchanging flat values through typed
+     queues by memcpy, informed the parallelism direction in docs/COMPUTE.md. Only the
      public README was consulted; the source was NOT read. The underlying
      technique is long-published region work (Tofte-Talpin, ML Kit, Cyclone,
      escape analysis), cited in docs/SHELVES.md.

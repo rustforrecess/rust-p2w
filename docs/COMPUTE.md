@@ -196,6 +196,269 @@ error passed to the callback). That is the main argument for form 1 as the
 default for request-and-answer work (accelerator jobs, later files and
 network), with form 2 kept for genuine events (sensors, timers).
 
+## Parallelism: share nothing, copy flat values
+
+**Status: likely direction, for review (2026-11-20). Not decided.** Written
+up for a Fable review of the pattern before anything is built.
+
+### The problem
+
+One standard for running work in parallel, the same for student programs on
+every backend. Shared-memory threads can't be that standard today: the
+browser backend is WasmGC, and WasmGC objects can't be shared between
+threads at all. The proposal that would allow it,
+[shared-everything-threads](https://github.com/WebAssembly/shared-everything-threads/blob/main/proposals/shared-everything-threads/Overview.md),
+is still in development (Chromium prototyping; Wasmtime not implemented);
+the older `wasi-threads` is legacy, WASI 0.1 only.
+
+### The proposal
+
+**Isolated workers that share nothing and exchange copies of values
+through queues**, the model Python itself standardised in 3.14:
+
+- **`concurrent.interpreters`** (PEP 734): isolated interpreters in one
+  process, each with its own objects, communicating through queues. Most
+  values cross by copy (pickled); immutable built-ins are cheap; only a few
+  types (`memoryview`, the queue itself) share data.
+- **`concurrent.futures.InterpreterPoolExecutor`**: a parallel map in
+  standard spelling.
+
+```python
+from concurrent.futures import InterpreterPoolExecutor
+
+with InterpreterPoolExecutor() as pool:
+    results = list(pool.map(analyse, samples))
+```
+
+p2w borrows the **spelling and the copy semantics**, not CPython's
+implementation: p2w is the runtime, and the subset rule only needs the
+program to be valid Python that CPython 3.14 would run the same way.
+`compute.map` becomes `pool.map`, which the compiler lowers to whatever
+the host has.
+
+**Sendable types, checked at compile time.** Because p2w implements the
+queue itself, there is no pickle and no "anything goes": a message must be
+a sendable type (ints, floats, strings, tuples of sendables, packed arrays,
+fixed-layout objects whose fields are sendable). The compiler rejects
+anything else with a kid message naming the value ("`enemy` can't be sent:
+it holds a list of other objects"). Every program that passes is still
+valid Python, since CPython accepts a superset of what the subset sends.
+
+**The same model at three scales:**
+
+| Scale | Workers | Queue |
+|---|---|---|
+| A page | Web Workers, each with its own instance | `postMessage`, transferring buffers (zero copy) |
+| A board | the RP2350's two cores, each with its own memory | a copy into the other core's memory, or the inter-core FIFO |
+| A classroom | phones, laptops, robots | iroh (`iroh-gossip`, the classroom server as relay, as the capability-broker plan has it) |
+
+Python's other direction, free-threading (shared objects, no GIL), is
+deliberately not taken: it is the model that needs shared GC objects, and
+the one that teaches data races.
+
+### Why it fits the rest of the stack
+
+- **Flat values make the copy cheap.** A value on a shelf (`docs/SHELVES.md`)
+  or stored inline (`list[Pose]` as one block) is contiguous and
+  pointer-free, so sending it is one `memcpy`, or a buffer transfer. Goose
+  takes the same approach (workers with no shared memory, typed queues,
+  `memcpy` between them); credited in `NOTICE`.
+- **The bytes are the wire format.** The same flat block crosses to a
+  worker, the other core, another device over iroh, or a file.
+- **No SharedArrayBuffer.** Message passing needs no cross-origin isolation,
+  so it works inside an LMS iframe or behind a district proxy.
+- **It matches the robot design.** Subscriptions and `every` are already
+  events delivered to isolated handlers.
+
+### Shared memory stays, hidden, for numeric kernels
+
+Inside a numeric kernel (the AprilTag detector, the CPU path of
+`compute.map`), shared-memory threads are a hidden, opt-in speed-up, never
+a student feature. The pattern is the one `voxtral-encoder` already uses: rayon over
+Web Workers (`wasm-bindgen-rayon`) behind a feature flag, one helper that
+runs in parallel when threads exist and sequentially otherwise, GPU objects
+kept on the main thread. It needs cross-origin isolation, which a page gets
+from COOP/COEP or, in Chrome 137+ on desktop,
+[Document-Isolation-Policy](https://developer.chrome.com/blog/document-isolation-policy)
+(per frame, no requirements on subframes, so an embedded page can opt in
+alone). Every kernel must also have a sequential build that is fast enough
+on its own.
+
+### Shared shelves: a limited shared heap
+
+Between "share the whole heap" (data races, and impossible on WasmGC) and
+"share nothing" (copy everything) sits the arrangement most safe-concurrency
+systems settle on: **each worker keeps a private heap, plus a limited shared
+region for flat data**.
+
+- **Private by default.** A worker's ordinary objects live in its own heap
+  (the WasmGC heap in the browser, its own shelves natively).
+- **Shared shelves hold flat data only**: sendable types, pointer-free, so
+  nothing in a shared region points into anyone's private heap. That rule
+  is what makes it safe and what makes it work beside WasmGC: GC objects
+  stay private, and the shared shelf is a separate linear memory, which
+  WebAssembly 3.0's multiple memories allow (one private memory, one shared,
+  in the same module; Chrome and Firefox, Safari unverified).
+- **Immutable shared shelves, automatically.** When the compiler proves that
+  nobody writes a value after the workers start (a graph during a search, a
+  lookup table, model weights), it places the value on an immutable shared
+  shelf instead of copying it. With nobody writing, a copy and a shared
+  read are indistinguishable, so students keep the rule "a sent value is a
+  copy" and the program's meaning doesn't change. This is the same kind of
+  proof `src/reuse.rs` already makes for reusing values nobody else holds.
+- **Mutable shared shelves, by opt-in only**, inside kernels or at an
+  advanced level, since that is where races live. Two ways to make them
+  safe, for the review to choose between: atomics (a visited bitset updated
+  with atomic OR), or **behaviour-oriented concurrency** from Microsoft's
+  Project Verona, which has a Python package (`bocpy`): shared data lives in
+  owners, and a `when(a, b):` block atomically acquires everything it names,
+  runs and releases. It's deadlock-free with no locks to teach.
+- **In Python spelling**, a shared shelf is a `memoryview` over a buffer,
+  which is what `concurrent.interpreters` shares between interpreters; Python
+  itself is moving the same way (PEP 795, deep immutability for sharing,
+  pending).
+- **Hosts.** On the Pico both cores see the same RAM, so a shared shelf is an
+  agreed address range. In a browser a shared region needs cross-origin
+  isolation (COOP/COEP or Document-Isolation-Policy); without it, each
+  worker gets one copy of the shelf when it starts, correct and only costing
+  memory.
+
+### Worked example: fast graph search
+
+Graph search is the hard case for share-nothing, and the memory layout is
+what makes it work.
+
+1. **Store the graph flat.** The standard CSR layout is two packed int
+   arrays: where each node's neighbours start, and all neighbours in order.
+   Even on one thread this is many times faster than the usual beginner
+   graph (node objects holding lists of neighbour objects), because the
+   processor reads straight through arrays instead of chasing pointers.
+   For classroom-sized graphs, layout matters more than parallelism.
+2. **Share the graph read-only.** It doesn't change during the search, so it
+   goes on an immutable shared shelf: every worker reads the same arrays.
+3. **Own the visited state.** Node `v` belongs to worker `v % N`. Each round,
+   every worker expands the frontier nodes it owns and sends each discovered
+   node to its owner in a batch (a flat int array, one `memcpy`); the owner
+   checks its own visited bits and builds the next frontier. This
+   level-synchronous shape is how graph search runs at supercomputer scale
+   (the Graph500 benchmark) and how Google's Pregel ran graph algorithms.
+4. **Process 64 nodes at a time.** Frontier and visited sets as bit rows (node
+   `v` is bit `v`): a step is `next = neighbours(frontier) & ~visited` over
+   whole words, 64 nodes per instruction, 128 with WebAssembly SIMD.
+   Direction-optimizing BFS (Beamer, Asanović, Patterson, SC 2012) switches
+   to this bottom-up bitmap step when the frontier grows. Multi-source BFS
+   (Then et al., VLDB 2015) turns it around: each node holds a word whose
+   bit `i` means "search `i` has reached it", advancing 64 searches in one
+   pass; useful for "distance from every robot to everything". Underneath,
+   both are GraphBLAS: a step is a sparse matrix times a vector with "or"
+   and "and" for "+" and "×", the same semiring algebra as sequent's
+   weighted reasoning.
+
+Below a few hundred thousand edges, coordination costs more than it saves,
+and single-threaded CSR with bitsets wins.
+
+**A subset question this raises:** in Python an `int` is a bitset of any
+size, so `visited |= 1 << node` works in CPython for a 10,000-node graph. In
+p2w `int` is 64 bits, so the same code works to 64 nodes and then diverges.
+Either a **`bitset` type** (a packed array of words with `|`, `&`, `~` and a
+bit count; honest about the word size, and mapping straight onto SIMD and
+GPUs) or arbitrary-precision ints.
+
+### Compared with other models
+
+| Compared with | Better than this | This model's disadvantage |
+|---|---|---|
+| Shared-memory threads (Java, C++, OpenMP, rayon, Python free-threading) | many workers read one big structure in place; tiny tasks are cheap | fine-grained tasks lose to message overhead; mutable shared structures must be owned or opted into |
+| Go goroutines and channels | thousands of cheap tasks; one concept for waiting and computing; `select` | workers are heavy (about one per core); no `select`; events and workers are two concepts |
+| Erlang / Elixir (also share-nothing) | millions of tiny processes; mailboxes; supervision trees restart failures | heavyweight workers; no built-in failure handling yet |
+| async/await on one thread | waiting on I/O with no copies | none for computing, but waiting still needs the event side |
+| Data-parallel GPU / SIMD | the same maths over a big array, far faster | complementary: `compute.map` / `pool.map` lower to either |
+| Industry practice (locks, atomics) | what most professional code uses | students don't meet locks and data races, arguably good, a gap if a later course expects them |
+
+Students see three tools with clear jobs: **events** (`every`, `on_`) for
+many things happening, **workers** for making a big job faster, and
+**`compute.map`** for the same maths over a big array.
+
+### What others propose
+
+- **Python, PEP 795** (deep immutability for efficient sharing and
+  concurrency safety): freeze an object graph to share it across
+  subinterpreters. Pending and debated; prototype on 3.15. Our immutable
+  shared shelf, inferred instead of requested.
+- **Project Verona and `bocpy`** (Microsoft Research): regions, concurrent
+  owners and `when` blocks; deadlock-free. A candidate for the mutable
+  shared tier.
+- **Swift**: compile-time `Sendable`, region-based isolation (SE-0414) and
+  `sending` (SE-0430). The closest to our compile-time sendable types, and
+  a warning: its forums report soundness holes and false positives in
+  region checking, which is why our rule is flat-only.
+- **Pony**: reference capabilities `iso` (hand over whole), `val`
+  (immutable, shared), `ref` (private), the same three-way split.
+- **Rust**: `Send`/`Sync`, `Arc` for shared immutable data, through types and
+  lifetimes, which p2w avoids.
+- **Erlang**: share-nothing processes with large binaries shared by
+  reference.
+- **Goose**: workers with no shared memory exchanging flat values by
+  `memcpy` (ideas only; credited in `NOTICE`).
+
+p2w's position: Swift's compile-time sendability, plus the Pony and Verona
+split into private, transferred and shared-immutable, plus PEP 795's
+sharing of what is frozen, but **inferred rather than annotated**, with copy
+semantics as the rule students see.
+
+### Costs, for the review
+
+1. **Big shared read-only data costs memory without isolation.** With
+   cross-origin isolation (or on the Pico) it sits on an immutable shared
+   shelf; without it, each worker gets one copy at start.
+2. **Each worker is a whole instance**: its own module load and memory.
+   Fine on a laptop, noticeable on a phone, tight on the Pico (520 KB split
+   between two cores).
+3. **Shared-mutable algorithms must be restructured** ("own a piece, send
+   results") or use the opt-in mutable shared tier: a shared game board, a
+   shared counter. Graph search is the worked example of restructuring
+   well.
+4. **The spelling is Python 3.14's.** p2w is the runtime, so schools don't
+   need CPython 3.14; it matters only for checking a program against
+   CPython. `multiprocessing.Pool.map` has the same copy semantics on
+   older Pythons, if a second spelling is ever wanted.
+5. **New and rare in teaching material.** Tutorials and AI-written code use
+   `threading`, `multiprocessing` or `asyncio`.
+6. **The GC backend copies at the queue**, and identity doesn't survive a
+   copy (`is` differs), as in CPython. Sendable types keep that copy simple
+   (no object graphs), but it still costs on the GC backend.
+7. **The cheapest copies wait for shelves**: until values are proven to sit
+   in one contiguous block, a send copies field by field.
+8. **Message order can vary between runs**, which breaks "same seed, same
+   output" unless the simulator and step debugger schedule
+   deterministically. (Also the prize: a deterministic distributed-systems
+   curriculum, per the capability-broker plan.)
+9. **`queue.get()` blocks**, which a browser's main thread can't: the same
+   JSPI-or-callback question as § Waiting for results. **WASI 0.3**
+   (released 2026-06-11: native async in the component model, `future`,
+   `stream`, `async func`; Wasmtime 46+, jco) is now the standard form of
+   that question and should be checked against it.
+10. **Functions can't travel**; every worker loads the same program and
+    names functions, as CPython's pool does.
+11. **Sendable types are a restriction students will hit** ("why can't I
+    send my player object?"). The compile-time message has to explain it
+    in their terms, and lessons have to teach "send the data, not the
+    object."
+
+### Questions for the review
+
+1. One standard, `concurrent.interpreters` / `InterpreterPoolExecutor`, or
+   also accept `multiprocessing.Pool.map` for older Pythons?
+2. Is "share nothing" right for students at every level, with shared memory
+   only inside kernels?
+3. Deterministic scheduling in the simulator: required for grading, or a
+   mode?
+4. The Pico: is the second core worth it before shelves exist?
+5. The mutable shared tier: atomics, Verona-style `when` blocks, or both?
+6. A `bitset` type, or arbitrary-precision `int`, for bit-parallel work?
+7. Is inferring immutability (no annotation) enough, or should a student be
+   able to say "this is shared, read-only" (PEP 795's explicit freeze)?
+
 ## Plan
 
 | Step | Work | Gate |
