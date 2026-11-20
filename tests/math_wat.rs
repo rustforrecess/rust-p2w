@@ -19,7 +19,15 @@ fn instantiate() -> (Store<()>, Instance) {
          (export \"exp\" (func $mw_m_exp))\n\
          (export \"log\" (func $mw_m_log))\n\
          (export \"log2\" (func $mw_m_log2))\n\
-         (export \"log10\" (func $mw_m_log10)))",
+         (export \"log10\" (func $mw_m_log10))
+         (export \"sin\" (func $mw_m_sin))
+         (export \"cos\" (func $mw_m_cos))
+         (export \"tan\" (func $mw_m_tan))
+         (export \"asin\" (func $mw_m_asin))
+         (export \"acos\" (func $mw_m_acos))
+         (export \"atan\" (func $mw_m_atan))
+         (export \"atan2\" (func $mw_m_atan2))
+         (export \"hypot\" (func $mw_m_hypot)))",
         rust_p2w::MATH_MEMORY,
         rust_p2w::MATH_GLOBALS,
         rust_p2w::MATH_FUNCS,
@@ -131,6 +139,73 @@ fn pow_is_bit_identical_to_libm() {
             got.to_bits() == want.to_bits() || (got.is_nan() && want.is_nan()),
             "pow({a}, {b}): wasm {got:e} != libm {want:e}"
         );
+    }
+}
+
+/// Angles a robot program meets (whole degrees in radians, quarter turns,
+/// tiny and huge arguments that exercise argument reduction) plus the
+/// [-1, 1] domain of asin/acos and values outside it (NaN on both sides).
+#[allow(clippy::approx_constant)] // pi/2, pi, 2pi as inputs, not constants
+const ANGLES: &[f64] = &[
+    0.0,
+    -0.0,
+    1e-9,
+    0.017453292519943295,
+    0.5,
+    0.7853981633974483,
+    1.0,
+    1.5707963267948966,
+    2.0,
+    3.141592653589793,
+    -2.5,
+    6.283185307179586,
+    100.0,
+    1e6,
+    1e22,
+    0.99,
+    -1.0,
+    1.5,
+];
+
+fn same(got: f64, want: f64) -> bool {
+    got.to_bits() == want.to_bits() || (got.is_nan() && want.is_nan())
+}
+
+#[test]
+fn trig_is_bit_identical_to_libm() {
+    let (mut store, instance) = instantiate();
+    #[allow(clippy::type_complexity)] // (name, oracle) pairs — the shape is the point
+    let one: &[(&str, fn(f64) -> f64)] = &[
+        ("sin", libm::sin),
+        ("cos", libm::cos),
+        ("tan", libm::tan),
+        ("asin", libm::asin),
+        ("acos", libm::acos),
+        ("atan", libm::atan),
+    ];
+    for (name, oracle) in one {
+        let f: TypedFunc<f64, f64> = instance.get_typed_func(&mut store, name).unwrap();
+        for &x in ANGLES.iter().chain(&[-7.5, f64::INFINITY]) {
+            let (got, want) = (f.call(&mut store, x).unwrap(), oracle(x));
+            assert!(
+                same(got, want),
+                "{name}({x:e}): wasm {got:e} != libm {want:e}"
+            );
+        }
+    }
+    #[allow(clippy::type_complexity)]
+    let two: &[(&str, fn(f64, f64) -> f64)] = &[("atan2", libm::atan2), ("hypot", libm::hypot)];
+    for (name, oracle) in two {
+        let f: TypedFunc<(f64, f64), f64> = instance.get_typed_func(&mut store, name).unwrap();
+        for &a in ANGLES {
+            for &b in [3.0, -4.0, 0.0, -0.0, 1e-300, 1e300, 0.5].iter() {
+                let (got, want) = (f.call(&mut store, (a, b)).unwrap(), oracle(a, b));
+                assert!(
+                    same(got, want),
+                    "{name}({a:e}, {b:e}): wasm {got:e} != libm {want:e}"
+                );
+            }
+        }
     }
 }
 

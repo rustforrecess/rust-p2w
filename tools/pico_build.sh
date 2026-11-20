@@ -87,6 +87,8 @@ build ticks      'def fast():\n    print("fast")\ndef slow():\n    print("slow")
 # Subscriptions: the scheduler classifies tilt every 10 ms; a change of state
 # runs the on_tilt handlers.
 build robot_events 'import robot\ndef tilt_changed():\n    if robot.tilt_state() == robot.FLIPPED:\n        print("help!")\ndef tag_changed():\n    if robot.tag_state() == robot.TAGGED:\n        print("frozen")\ndef setup():\n    robot.on_tag(tag_changed)\nrobot.on_tilt(tilt_changed)\nsetup()\nprint("waiting")\n' || fails=$((fails+1))
+# Trig on the board: odometry and the bearing to a target (libm sin/cos/atan2/hypot).
+build heading    'from math import sin, cos, atan2, hypot, radians, degrees\nh = radians(90)\nprint(round(100 * cos(h), 6), round(100 * sin(h), 6))\nprint(round(degrees(atan2(300, 400)), 3), hypot(400, 300))\n' || fails=$((fails+1))
 # Prints forever, so a serial port opened at any moment sees output.
 build uart_count  'i: int = 0\nwhile True:\n    print(i)\n    i = i + 1\n' || fails=$((fails+1))
 

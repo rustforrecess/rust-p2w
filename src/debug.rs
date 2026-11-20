@@ -4093,7 +4093,8 @@ fn host_handler_args(
 }
 
 /// `math.<func>(args)` — matching the compiled backends' `gen_math_call`:
-/// sqrt/fabs/exp/log/log2/log10/pow return floats, floor/ceil/trunc ints.
+/// sqrt/fabs/exp/log/log2/log10/pow and the trig family return floats,
+/// floor/ceil/trunc ints.
 ///
 /// Transcendentals use std's f64 methods. In the browser — where the
 /// Stepper actually runs — wasm32 std routes them to the libm crate, the
@@ -4103,13 +4104,17 @@ fn host_handler_args(
 /// the same caveat CPython itself has across platforms.
 fn math_call(func: &str, args: &[Value]) -> Result<Value, String> {
     // math.pow is the one two-argument function; always float (CPython).
-    if func == "pow" {
+    if matches!(func, "pow" | "atan2" | "hypot") {
         let [a, b] = args else {
-            return Err("math.pow() takes two arguments".to_string());
+            return Err(format!("math.{func}() takes two arguments"));
         };
-        let x = as_num(a).ok_or_else(|| "math.pow() needs numbers".to_string())?;
-        let y = as_num(b).ok_or_else(|| "math.pow() needs numbers".to_string())?;
-        return Ok(Value::Float(x.powf(y)));
+        let x = as_num(a).ok_or_else(|| format!("math.{func}() needs numbers"))?;
+        let y = as_num(b).ok_or_else(|| format!("math.{func}() needs numbers"))?;
+        return Ok(Value::Float(match func {
+            "pow" => x.powf(y),
+            "atan2" => x.atan2(y),
+            _ => x.hypot(y),
+        }));
     }
     let [arg] = args else {
         return Err(format!("math.{func}() takes one argument"));
@@ -4122,6 +4127,14 @@ fn math_call(func: &str, args: &[Value]) -> Result<Value, String> {
         "log2" => Value::Float(x.log2()),
         "log10" => Value::Float(x.log10()),
         "fabs" => Value::Float(x.abs()),
+        "sin" => Value::Float(x.sin()),
+        "cos" => Value::Float(x.cos()),
+        "tan" => Value::Float(x.tan()),
+        "asin" => Value::Float(x.asin()),
+        "acos" => Value::Float(x.acos()),
+        "atan" => Value::Float(x.atan()),
+        "radians" => Value::Float(x * crate::codegen::RAD_PER_DEG),
+        "degrees" => Value::Float(x * crate::codegen::DEG_PER_RAD),
         "floor" => Value::Int(x.floor() as i64),
         "ceil" => Value::Int(x.ceil() as i64),
         "trunc" => Value::Int(x.trunc() as i64),
@@ -4230,7 +4243,26 @@ fn builtin_extra(name: &str, args: &[Value]) -> Result<Option<Value>, String> {
     // interpreters trust programs that compile, so the name alone suffices.
     if matches!(
         name,
-        "sqrt" | "fabs" | "floor" | "ceil" | "trunc" | "exp" | "log" | "log2" | "log10" | "pow"
+        "sqrt"
+            | "fabs"
+            | "floor"
+            | "ceil"
+            | "trunc"
+            | "exp"
+            | "log"
+            | "log2"
+            | "log10"
+            | "pow"
+            | "sin"
+            | "cos"
+            | "tan"
+            | "asin"
+            | "acos"
+            | "atan"
+            | "atan2"
+            | "hypot"
+            | "radians"
+            | "degrees"
     ) {
         return math_call(name, args).map(Some);
     }

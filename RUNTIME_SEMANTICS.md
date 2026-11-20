@@ -76,6 +76,29 @@ Full fractional `**` and math.exp/log/log2/log10/pow, via libm compiled to WAT (
 | `math.ceil(-2.1)` | value | `-2` |
 | `math.trunc(-2.9)` | value | `-2` |
 
+## Trigonometry
+
+sin/cos/tan/asin/acos/atan/atan2/hypot through the same vendored libm as exp/log (bit-identical on WASM and native); radians/degrees are CPython's own one multiply by pi/180. Robots need these for heading and distance to x/y, the bearing to a target, and latitude/longitude to metres. `from math import pi` binds a float where the import runs, as in CPython. Known gap: outside a function's domain (asin(2.0), log(-1.0)) CPython raises ValueError; p2w returns nan.
+
+| program | where | result |
+|---|---|---|
+| `math.sin(math.radians(30))` | value | `0.49999999999999994` |
+| `math.cos(math.radians(60))` | value | `0.5000000000000001` |
+| `math.tan(math.radians(45))` | value | `0.9999999999999999` |
+| `math.asin(1.0)` | value | `1.5707963267948966` |
+| `math.acos(0.5)` | value | `1.0471975511965979` |
+| `math.atan(1.0)` | value | `0.7853981633974483` |
+| `math.atan2(1.0, 1.0)` | value | `0.7853981633974483` |
+| `math.degrees(math.atan2(-1, -1))` | value | `-135.0` |
+| `math.hypot(3, 4)` | value | `5.0` |
+| `math.degrees(math.pi)` | value | `180.0` |
+| `math.radians(180)` | value | `3.141592653589793` |
+| `from math import pi, e, tau` | value | `3.141592653589793 2.718281828459045 6.283185307179586` |
+| `from math import pi, inside a function` | value | `3.141592653589793` |
+| `odometry: drive 100 mm at heading 90` | value | `0.0 100.0` |
+| `bearing and distance to a target` | value | `36.87 500.0` |
+| `0.001 degrees of longitude at 41.6 N, in metres` | value | `83.006` |
+
 ## Division by zero
 
 Traps with a clear message. Proving these away needs interval analysis or an SMT solver; the message may simply be the right answer for a beginner.

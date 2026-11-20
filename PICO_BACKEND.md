@@ -266,7 +266,9 @@ Design for the front-end (lexer/parser/AST) to stay 100% shared with the WASM
 backend; only the emitter + runtime + toolchain differ.
 
 **2026-08-18: `import math` and `import random` work natively.**
-`math.exp/log/log2/log10/sqrt/pow` call the runtime's libm — the same pinned
+`math.exp/log/log2/log10/sqrt/pow` (and, since 2026-11-19, the trig family,
+`radians`/`degrees`, `math.pi`/`e`/`tau` and bare `from math import` names)
+call the runtime's libm — the same pinned
 libm the WASM backend compiled to WAT, so the targets agree to the last bit —
 and random is the same xorshift64* as the WAT and the Stepper, bit-identical
 by test (the run oracle pins the seed-42 sequence to the WASM backend's exact

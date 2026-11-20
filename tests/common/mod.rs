@@ -248,6 +248,72 @@ pub fn groups() -> Vec<Group> {
             ],
         },
         Group {
+            title: "Trigonometry",
+            note: "sin/cos/tan/asin/acos/atan/atan2/hypot through the same \
+                   vendored libm as exp/log (bit-identical on WASM and \
+                   native); radians/degrees are CPython's own one multiply \
+                   by pi/180. Robots need these for heading and distance to \
+                   x/y, the bearing to a target, and latitude/longitude to \
+                   metres. `from math import pi` binds a float where the \
+                   import runs, as in CPython. Known gap: outside a \
+                   function's domain (asin(2.0), log(-1.0)) CPython raises \
+                   ValueError; p2w returns nan.",
+            probes: vec![
+                p(
+                    "math.sin(math.radians(30))",
+                    "import math\nprint(math.sin(math.radians(30)))\n",
+                ),
+                p(
+                    "math.cos(math.radians(60))",
+                    "import math\nprint(math.cos(math.radians(60)))\n",
+                ),
+                p(
+                    "math.tan(math.radians(45))",
+                    "import math\nprint(math.tan(math.radians(45)))\n",
+                ),
+                p("math.asin(1.0)", "import math\nprint(math.asin(1.0))\n"),
+                p("math.acos(0.5)", "import math\nprint(math.acos(0.5))\n"),
+                p("math.atan(1.0)", "import math\nprint(math.atan(1.0))\n"),
+                p(
+                    "math.atan2(1.0, 1.0)",
+                    "import math\nprint(math.atan2(1.0, 1.0))\n",
+                ),
+                p(
+                    "math.degrees(math.atan2(-1, -1))",
+                    "import math\nprint(math.degrees(math.atan2(-1, -1)))\n",
+                ),
+                p("math.hypot(3, 4)", "import math\nprint(math.hypot(3, 4))\n"),
+                p(
+                    "math.degrees(math.pi)",
+                    "import math\nprint(math.degrees(math.pi))\n",
+                ),
+                p(
+                    "math.radians(180)",
+                    "import math\nprint(math.radians(180))\n",
+                ),
+                p(
+                    "from math import pi, e, tau",
+                    "from math import pi, e, tau\nprint(pi, e, tau)\n",
+                ),
+                p(
+                    "from math import pi, inside a function",
+                    "def half_turn():\n    from math import pi\n    return pi\nprint(half_turn())\n",
+                ),
+                p(
+                    "odometry: drive 100 mm at heading 90",
+                    "from math import sin, cos, radians\nh = radians(90)\nprint(round(100 * cos(h), 6), round(100 * sin(h), 6))\n",
+                ),
+                p(
+                    "bearing and distance to a target",
+                    "from math import atan2, hypot, degrees\nprint(round(degrees(atan2(300, 400)), 3), hypot(400, 300))\n",
+                ),
+                p(
+                    "0.001 degrees of longitude at 41.6 N, in metres",
+                    "import math\nprint(round(0.001 * 111000.0 * math.cos(math.radians(41.6)), 3))\n",
+                ),
+            ],
+        },
+        Group {
             title: "Division by zero",
             note: "Traps with a clear message. Proving these away needs \
                    interval analysis or an SMT solver; the message may simply \

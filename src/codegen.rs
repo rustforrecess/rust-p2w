@@ -210,6 +210,7 @@ pub fn generate(stmts: &[Stmt]) -> Result<String> {
                 // import name`; a bare entry is a plain `import module`.
                 if let Some((module, func)) = m.split_once(':') {
                     match module {
+                        // Constants (`pi`) were lowered to assignments by hoist.
                         "math" => {
                             if !MATH_FNS.contains(&func) {
                                 return Err(CompileError::at(
@@ -1601,9 +1602,16 @@ fn random_helpers() -> Vec<Func> {
     fs
 }
 
-const MATH_FNS: &[&str] = &[
-    "sqrt", "fabs", "floor", "ceil", "trunc", "exp", "log", "log2", "log10", "pow",
+pub(crate) const MATH_FNS: &[&str] = &[
+    "sqrt", "fabs", "floor", "ceil", "trunc", "exp", "log", "log2", "log10", "pow", "sin", "cos",
+    "tan", "asin", "acos", "atan", "atan2", "hypot", "radians", "degrees",
 ];
+
+/// `math.radians` / `math.degrees` multiply by these — CPython's `degToRad`
+/// (`Py_MATH_PI / 180.0`) and `radToDeg` (`180.0 / Py_MATH_PI`), so the
+/// result is bit-identical to CPython's on every input.
+pub(crate) const RAD_PER_DEG: f64 = std::f64::consts::PI / 180.0;
+pub(crate) const DEG_PER_RAD: f64 = 180.0 / std::f64::consts::PI;
 
 fn runtime_helpers(uses_math: bool) -> Vec<Func> {
     let mut fs = Vec::new();
@@ -7587,16 +7595,18 @@ impl Gen {
         // math.pow(x, y): always float, CPython's contract — unlike `**`,
         // which keeps int for int operands. Two args, so it precedes the
         // one-argument gate.
-        if method == "pow" {
+        if matches!(method, "pow" | "atan2" | "hypot") {
             if args.len() != 2 {
-                return Err(CompileError::at(line, "math.pow() takes two arguments")
-                    .with_kind(crate::error::ErrorKind::Type));
+                return Err(
+                    CompileError::at(line, format!("math.{method}() takes two arguments"))
+                        .with_kind(crate::error::ErrorKind::Type),
+                );
             }
             self.uses_math = true;
             let a0 = self.value_expr(cx, &args[0])?;
             let a1 = self.value_expr(cx, &args[1])?;
             return Ok(format!(
-                "(struct.new $FLOAT (call $mw_m_pow (call $unbox_f64 {a0}) (call $unbox_f64 {a1})))"
+                "(struct.new $FLOAT (call $mw_m_{method} (call $unbox_f64 {a0}) (call $unbox_f64 {a1})))"
             ));
         }
         if args.len() != 1 {
@@ -7611,10 +7621,13 @@ impl Gen {
             |op: &str| format!("(call $box (i32.trunc_sat_f64_s ({op} (call $unbox_f64 {x}))))");
         match method {
             "sqrt" => Ok(float("f64.sqrt")),
-            "exp" | "log" | "log2" | "log10" => {
+            "exp" | "log" | "log2" | "log10" | "sin" | "cos" | "tan" | "asin" | "acos" | "atan" => {
                 self.uses_math = true;
                 Ok(float(&format!("call $mw_m_{method}")))
             }
+            // CPython's own definitions: one multiply by pi/180 or 180/pi.
+            "radians" => Ok(float(&format!("f64.mul (f64.const {:?})", RAD_PER_DEG))),
+            "degrees" => Ok(float(&format!("f64.mul (f64.const {:?})", DEG_PER_RAD))),
             "fabs" => Ok(float("f64.abs")),
             "floor" => Ok(to_int("f64.floor")),
             "ceil" => Ok(to_int("f64.ceil")),

@@ -214,7 +214,7 @@ semantics and leak-freedom are oracle-gated). Differences:
 - **Step debugger parity:** the debugger runs slicing, `range`-as-value,
   `sum`/`min`/`max`/`sorted` (incl. `reverse=`)/`round`/`enumerate`/`zip`, tuple
   unpacking (`a, b = …`, `for k, v in …`), and `import math` (`math.pi`/`e`/
-  `tau`, `sqrt`/`fabs`/`floor`/`ceil`/`trunc`) — so `reversed`, starred unpack,
+  `tau`, every `math` function the compiled backends have) — so `reversed`, starred unpack,
   and `list(range(n))` step cleanly. **Classes and functions** run in the
   step-into / call-stack mode (the mode the IDE uses). The simpler step-over
   interpreter still leaves classes to that mode.
@@ -237,12 +237,22 @@ semantics and leak-freedom are oracle-gated). Differences:
     repo) is expected to behave like the step debugger — mutable,
     read-after-write — since that's an interactive practice surface, not
     a grading oracle.
-- **`import`** is `math` and `random`: `math.pi`/`e`/`tau` and
-  `sqrt`/`fabs`/`floor`/`ceil`/`trunc`; `random.random`/`randint`/`choice`/
-  `shuffle`/`seed` (seeded, deterministic per attempt, bit-for-bit identical
-  across all three surfaces). Both work on the browser backend, native, and
-  the debugger. A variable named `math` or `random` shadows the module, like
-  CPython.
+- **`import`** is `math` and `random`: `math.pi`/`e`/`tau`;
+  `sqrt`/`fabs`/`floor`/`ceil`/`trunc`/`exp`/`log`/`log2`/`log10`/`pow`;
+  the trig family `sin`/`cos`/`tan`/`asin`/`acos`/`atan`/`atan2`/`hypot`
+  (two-argument `hypot` only) and `radians`/`degrees`;
+  `random.random`/`randint`/`choice`/`shuffle`/`seed` (seeded, deterministic
+  per attempt, bit-for-bit identical across all three surfaces). Both work on
+  the browser backend, native, and the debugger, as does `from math import
+  ...` for functions and constants (`from math import pi` binds a float
+  where the import runs, as in CPython). A variable named `math` or `random`
+  shadows the module, like CPython.
+  **Known gap:** outside a function's domain (`math.asin(2.0)`,
+  `math.log(-1.0)`, `math.sqrt(-1.0)`) CPython raises `ValueError: math
+  domain error`; p2w returns `nan`. The transcendentals come from the same
+  pinned libm on WASM and native (bit-identical); the debugger uses Rust's
+  std maths, which can differ in the last digit on some inputs, as two
+  CPythons on different platforms can.
 - **Nested functions and closures** work on both backends and in the debugger.
   A nested `def` is **lifted to module level**, and any variable it captures
   from the enclosing function becomes a leading parameter passed at each call

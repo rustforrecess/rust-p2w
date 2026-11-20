@@ -93,6 +93,16 @@ declare i32 @p2w_math_floor(i32)
 declare i32 @p2w_math_ceil(i32)
 declare i32 @p2w_math_trunc(i32)
 declare i32 @p2w_math_pow(i32, i32)
+declare i32 @p2w_math_sin(i32)
+declare i32 @p2w_math_cos(i32)
+declare i32 @p2w_math_tan(i32)
+declare i32 @p2w_math_asin(i32)
+declare i32 @p2w_math_acos(i32)
+declare i32 @p2w_math_atan(i32)
+declare i32 @p2w_math_radians(i32)
+declare i32 @p2w_math_degrees(i32)
+declare i32 @p2w_math_atan2(i32, i32)
+declare i32 @p2w_math_hypot(i32, i32)
 declare void @p2w_rnd_init()
 declare void @p2w_rnd_seed(i32)
 declare i32 @p2w_random()
@@ -2333,8 +2343,11 @@ impl<'a> FuncEmitter<'a> {
             StmtKind::Import(names) => {
                 for n in names {
                     match n.as_str() {
-                        // Compile-time only: math.* lowers to direct runtime calls.
+                        // Compile-time only: math.* lowers to direct runtime calls,
+                        // and so does a bare `from math import sqrt` name (its
+                        // constants were lowered to assignments by hoist).
                         "math" => {}
+                        m if m.starts_with("math:") => {}
                         // Seed from the host where the import appears (before
                         // any use; a repeat import just re-seeds identically).
                         "random" => self.line("call void @p2w_rnd_init()"),
@@ -3676,6 +3689,13 @@ impl<'a> FuncEmitter<'a> {
                     }
                     return Ok((o, Repr::Boxed));
                 }
+                // A bare name from `from math import sqrt` — your own function
+                // of the same name wins (later binding), and the WASM pass that
+                // runs first has already required the import.
+                if !self.funcs.contains(name) && crate::codegen::MATH_FNS.contains(&name.as_str()) {
+                    let r = self.module_call("math", name, args, e.line)?;
+                    return Ok((r, Repr::Boxed));
+                }
                 if !self.funcs.contains(name) {
                     return nope(
                         "calling this function (only your own functions, len, str, set, + print)",
@@ -3878,6 +3898,21 @@ impl<'a> FuncEmitter<'a> {
                 Ok((r, Repr::Boxed))
             }
             ExprKind::Attr(obj, attr) => {
+                // `math.pi` / `math.e` / `math.tau`, unless shadowed.
+                if let ExprKind::Name(m) = &obj.kind
+                    && m == "math"
+                    && !self.vars.iter().any(|v| v == m)
+                {
+                    let Some(&(_, v)) =
+                        crate::hoist::MATH_CONSTANTS.iter().find(|(k, _)| k == attr)
+                    else {
+                        return Err(format!("line {}: math has no attribute '{attr}'", e.line));
+                    };
+                    return Ok((
+                        self.call_value(&format!("call i32 @p2w_float(double {})", fmt_double(v))),
+                        Repr::Boxed,
+                    ));
+                }
                 // `robot.FLIPPED` — a host-module constant, unless shadowed.
                 // States are ints, thresholds floats.
                 if let ExprKind::Name(m) = &obj.kind
@@ -4243,11 +4278,20 @@ impl<'a> FuncEmitter<'a> {
                 "floor" => "p2w_math_floor",
                 "ceil" => "p2w_math_ceil",
                 "trunc" => "p2w_math_trunc",
-                "pow" => {
+                "sin" => "p2w_math_sin",
+                "cos" => "p2w_math_cos",
+                "tan" => "p2w_math_tan",
+                "asin" => "p2w_math_asin",
+                "acos" => "p2w_math_acos",
+                "atan" => "p2w_math_atan",
+                "radians" => "p2w_math_radians",
+                "degrees" => "p2w_math_degrees",
+                "pow" | "atan2" | "hypot" => {
                     one(2)?;
                     let a = self.expr(&args[0])?;
                     let b = self.expr(&args[1])?;
-                    let r = self.call_value(&format!("call i32 @p2w_math_pow(i32 {a}, i32 {b})"));
+                    let r =
+                        self.call_value(&format!("call i32 @p2w_math_{method}(i32 {a}, i32 {b})"));
                     self.release(&a);
                     self.release(&b);
                     return Ok(r);

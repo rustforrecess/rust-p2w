@@ -721,11 +721,90 @@ fn lift_in_function(
     Ok(())
 }
 
+/// The constants `from math import ...` can bind, with CPython's exact values
+/// (the same ones `math.pi` / `math.e` / `math.tau` compile to).
+pub(crate) const MATH_CONSTANTS: &[(&str, f64)] = &[
+    ("pi", std::f64::consts::PI),
+    ("e", std::f64::consts::E),
+    ("tau", std::f64::consts::TAU),
+];
+
+/// `from math import pi` binds the name `pi` to a float where the import
+/// runs, exactly as CPython does — so it lowers to `pi = 3.141592653589793`
+/// at that spot (a local inside a function, a module variable at top level),
+/// and every backend handles it as the ordinary assignment it is. Function
+/// imports (`from math import sqrt`) stay in the `Import`, as before.
+fn bind_math_constants(stmts: &mut Vec<Stmt>) {
+    let mut out = Vec::with_capacity(stmts.len());
+    for mut s in std::mem::take(stmts) {
+        match &mut s.kind {
+            StmtKind::Import(names) => {
+                let mut binds = Vec::new();
+                names.retain(|n| match n.split_once(':') {
+                    Some(("math", c)) => match MATH_CONSTANTS.iter().find(|(k, _)| *k == c) {
+                        Some(&(_, v)) => {
+                            binds.push((c.to_string(), v));
+                            false
+                        }
+                        None => true,
+                    },
+                    _ => true,
+                });
+                let (line, span) = (s.line, s.span);
+                if !names.is_empty() {
+                    out.push(s);
+                }
+                for (name, v) in binds {
+                    let value = Expr {
+                        kind: ExprKind::Float(v),
+                        line,
+                        span: (0, 0),
+                        full_span: (0, 0),
+                    };
+                    out.push(Stmt {
+                        kind: StmtKind::Assign(name, value),
+                        line,
+                        span,
+                    });
+                }
+                continue;
+            }
+            StmtKind::If {
+                body,
+                elifs,
+                else_body,
+                ..
+            } => {
+                bind_math_constants(body);
+                for (_, b) in elifs {
+                    bind_math_constants(b);
+                }
+                if let Some(b) = else_body {
+                    bind_math_constants(b);
+                }
+            }
+            StmtKind::For { body, .. }
+            | StmtKind::ForEach { body, .. }
+            | StmtKind::While { body, .. }
+            | StmtKind::Def { body, .. } => bind_math_constants(body),
+            StmtKind::ClassDef { methods, .. } => {
+                for m in methods {
+                    bind_math_constants(&mut m.body);
+                }
+            }
+            _ => {}
+        }
+        out.push(s);
+    }
+    *stmts = out;
+}
+
 /// Lift every nested function to module level (converting captures to leading
 /// parameters). Statement order is preserved: each lifted function is inserted
 /// just before the function it came out of, so the step debugger — which
 /// registers a `def` when it executes it — still sees definitions before use.
 pub fn hoist_nested_functions(mut program: Vec<Stmt>) -> Result<Vec<Stmt>, CompileError> {
+    bind_math_constants(&mut program);
     check_global_decls(&program)?;
     crate::attrs::check_attribute_sets(&program)?;
     scope_comprehensions(&mut program);

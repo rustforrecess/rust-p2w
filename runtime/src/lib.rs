@@ -4167,6 +4167,44 @@ pub extern "C" fn p2w_math_fabs(v: Value) -> Value {
     math1(v, libm::fabs)
 }
 
+#[unsafe(no_mangle)]
+pub extern "C" fn p2w_math_sin(v: Value) -> Value {
+    math1(v, libm::sin)
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn p2w_math_cos(v: Value) -> Value {
+    math1(v, libm::cos)
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn p2w_math_tan(v: Value) -> Value {
+    math1(v, libm::tan)
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn p2w_math_asin(v: Value) -> Value {
+    math1(v, libm::asin)
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn p2w_math_acos(v: Value) -> Value {
+    math1(v, libm::acos)
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn p2w_math_atan(v: Value) -> Value {
+    math1(v, libm::atan)
+}
+
+/// CPython's `degToRad` / `radToDeg`: one multiply by `pi / 180` or
+/// `180 / pi`, bit-identical to CPython and to the compiler's constants.
+const RAD_PER_DEG: f64 = core::f64::consts::PI / 180.0;
+const DEG_PER_RAD: f64 = 180.0 / core::f64::consts::PI;
+#[unsafe(no_mangle)]
+pub extern "C" fn p2w_math_radians(v: Value) -> Value {
+    math1(v, |x| x * RAD_PER_DEG)
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn p2w_math_degrees(v: Value) -> Value {
+    math1(v, |x| x * DEG_PER_RAD)
+}
+
 /// `math.floor`/`.ceil`/`.trunc` — CPython returns an `int`, not a float
 /// (unlike `fabs`/`sqrt`/etc). `f(x) as i32` is a direct, SATURATING f64->i32
 /// cast (Rust's defined `as` semantics: out-of-range clamps to i32::MIN/MAX,
@@ -4198,6 +4236,23 @@ pub extern "C" fn p2w_math_trunc(v: Value) -> Value {
 pub extern "C" fn p2w_math_pow(a: Value, b: Value) -> Value {
     match (fnum(a), fnum(b)) {
         (Some(x), Some(y)) => float_alloc(libm::pow(x, y)),
+        _ => trap_num2(a, b),
+    }
+}
+
+/// `math.atan2(y, x)` — the angle of the point (x, y), in radians.
+#[unsafe(no_mangle)]
+pub extern "C" fn p2w_math_atan2(a: Value, b: Value) -> Value {
+    match (fnum(a), fnum(b)) {
+        (Some(y), Some(x)) => float_alloc(libm::atan2(y, x)),
+        _ => trap_num2(a, b),
+    }
+}
+/// `math.hypot(x, y)` — the distance from the origin to (x, y).
+#[unsafe(no_mangle)]
+pub extern "C" fn p2w_math_hypot(a: Value, b: Value) -> Value {
+    match (fnum(a), fnum(b)) {
+        (Some(x), Some(y)) => float_alloc(libm::hypot(x, y)),
         _ => trap_num2(a, b),
     }
 }
