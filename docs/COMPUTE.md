@@ -14,7 +14,8 @@ no accelerator exists (CPython, the Pico, a test host). The compiler checks
 that the work is eligible and turns it into a small **device-neutral compute
 graph**; separate lowerings take that graph to a GPU (WGSL) or an NPU (ONNX
 or WebNN). The program never names a device: the host picks one, as it
-grants every other capability. No new syntax, so every program stays valid
+grants every other capability, and the same call can also run on CPU
+workers or another computer (§ Parallelism). No new syntax, so every program stays valid
 Python, and the CPU loop defines the right answer.
 
 ```python
@@ -196,7 +197,7 @@ error passed to the callback). That is the main argument for form 1 as the
 default for request-and-answer work (accelerator jobs, later files and
 network), with form 2 kept for genuine events (sensors, timers).
 
-## Parallelism: share nothing, copy flat values
+## Parallelism: one pattern, share nothing underneath
 
 **Status: likely direction, for review (2026-11-20). Not decided.** Written
 up for a Fable review of the pattern before anything is built.
@@ -223,7 +224,7 @@ the GPU and NPU:
 |---|---|---|
 | NPU | graph tier: straight-line element-wise arithmetic, whole-array operations | ONNX / WebNN |
 | GPU | kernel tier: the graph tier plus bounded loops and branches | WGSL |
-| **CPU workers** (Web Workers, the Pico's second core) | **worker tier**: any pure function with sendable inputs and outputs | the same program in each worker, values sent as copies |
+| **CPU workers** (Web Workers; the Pico's second core; the four cores of a Pi Zero 2 W, 4 or 5) | **worker tier**: any pure function with sendable inputs and outputs | the same program in each worker, values sent as copies |
 | **Another computer** (a classroom laptop, a phone, the class server) | worker tier | the same program on each device, values over iroh |
 | This CPU, one loop | anything | the reference: defines the right answer |
 
@@ -289,6 +290,7 @@ valid Python, since CPython accepts a superset of what the subset sends.
 |---|---|---|
 | A page | Web Workers, each with its own instance | `postMessage`, transferring buffers (zero copy) |
 | A board | the RP2350's two cores, each with its own memory | a copy into the other core's memory, or the inter-core FIFO |
+| A Linux Pi | the four cores of a Pi Zero 2 W, 4 or 5, as threads in one process | none needed for `compute.map`: child shelves on shared RAM, results merged at the join |
 | A classroom | phones, laptops, robots | iroh (`iroh-gossip`, the classroom server as relay, as the capability-broker plan has it) |
 
 Python's other direction, free-threading (shared objects, no GIL), is
@@ -342,8 +344,9 @@ a tree that mirrors the program's fork/join structure; at the join a task's
 heap is merged into its parent's. They proved that race-free programs never
 point from one sibling's heap into another's ("disentanglement", POPL 2020),
 with space bounds (POPL 2021) and mutation (2023) following, at small
-overhead over sequential runs. For `compute.map` inside one process (native,
-the Pico's two cores), each task gets a child shelf: it reads its parent's
+overhead over sequential runs. For `compute.map` inside one process (native:
+a Linux Pi's four cores, a laptop, the Pico's two cores), each task gets a
+child shelf: it reads its parent's
 immutable data in place, writes into its own shelf, and at the join that
 shelf becomes part of the parent's, so **results are not copied**. Browser
 workers stay separate instances that copy; the meaning is the same.
@@ -574,8 +577,8 @@ decision and on browsers respectively.
 
 - **The Pico.** No accelerator; `compute.*` stays a loop. Some newer
   microcontrollers have small NPUs (Arm Ethos-U), a possible later target
-  through the same graph. Heterogeneous computing on the RP2350 would mean
-  its second CPU core, a separate and smaller project.
+  through the same graph. The RP2350's second CPU core is a place
+  `compute.map` can run as a worker (§ Parallelism), not an accelerator.
 - **Arbitrary accelerator programming** by students: threads, barriers,
   shared memory. Map, reduce and whole-array operations first.
 - **Existing Python accelerator libraries** (CuPy, Numba, PyTorch).
