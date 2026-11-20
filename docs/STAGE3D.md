@@ -20,7 +20,14 @@ everything in the kit that has a position and a facing:
 
 One frame, one set of names and one scene model means a lesson learned in
 one of these carries to the others: "forward 200, left 90" means the same
-thing to a turtle, a simulated robot, a voxel piece and a real robot.
+thing to a turtle, a simulated robot, a voxel piece and a real robot. The
+target is what school maths teaches and what industry uses, simple enough
+for a beginner and never something to unlearn later.
+
+Scope: "websites" here means anything with a canvas or a scene (games,
+simulations, data drawings). Page content (text, buttons) stays with the
+existing web commands (`set_text`, `on(...)`, `docs/INTERACTIVE_WEB.md`); a
+paragraph is not a thing with a position and a facing.
 
 ## One frame for everything
 
@@ -43,6 +50,46 @@ Why this frame and not a graphics one:
   Godot and glTF are y-up; that is a rendering detail, so it never reaches
   student code. One conversion in each host beats every student learning two
   frames.
+
+### 2D is the floor seen from above
+
+A 2D stage (a game, a turtle drawing, a robot's map, a canvas on a web
+page) is the stage's x–y plane seen from above: **x right, y up, heading 0
+facing right, anticlockwise positive**. That one choice is at once the
+coordinate plane of school maths, Python's `turtle` in its standard mode,
+and a robot's map in ROS, so a turtle lesson, a 2D game and a robot map
+share every number, and a 2D program becomes a 3D one by adding `z`.
+
+Screens count y downward from the top-left corner (CSS, canvas); the host
+converts, as the y-up engines do. Students never meet screen coordinates.
+
+The same unit holds in 2D: millimetres, with the host's zoom deciding how
+big a millimetre looks (default on a 2D stage: one pixel). A game written
+in millimetres moves onto a robot or into AR without changing a number.
+
+### Two angle conventions: maths and compass
+
+| Convention | 0° points | Positive turns | Used by |
+|---|---|---|---|
+| **Maths** (the stage's) | +x: right on a graph, east on a map | anticlockwise | Common Core (5.G.A.1, the coordinate plane; HSF-TF.A.2, angles counterclockwise around the unit circle), trigonometry, physics, ROS, every engine's maths |
+| **Compass bearing** | north, up | clockwise | maps, ships, aviation, phone compasses, and Scratch's `direction` |
+
+The stage uses the maths convention, because the goal is the maths
+students are taught and the tools industry uses; every `sin`/`cos` a
+student writes then works without adjustment. The compass convention is
+real too, so it appears where it is genuinely used (GPS and maps,
+`docs/LOCALIZATION.md`) as its own reading, `bearing()`, never as a second
+meaning of `heading`:
+
+    bearing = (90 − heading) mod 360
+
+Students arriving from Scratch get that as a bridge, not a contradiction:
+Scratch's direction is a compass bearing.
+
+One word overlaps: on ships and aircraft "heading" means the compass
+value. Here it means what ROS means, yaw in the maths convention, and the
+compass value is always called `bearing`. A lesson that meets a pilot's
+heading converts it with the formula above.
 
 ## Names for orientation
 
@@ -99,6 +146,17 @@ object faces, wherever that is.
 | `roll_left(deg)` / `roll_right(deg)` | roll about its own x |
 | `move_to(x, y, z)` | jump to a stage position, keeping its facing |
 | `look_at(thing)` | turn to face another object, keeping its top as level as possible |
+
+**Each kind of thing does the verbs it physically can.** The names are
+universal; the abilities aren't. A ground robot can't `nose_up`, and a real
+robot can't `move_to` (that would be teleporting). Calling one is a
+compile-time error that names the reason ("a ground robot can't pitch its
+nose: it has wheels, not wings"), never a silent no-op, in the same spirit
+as a capability the host doesn't grant.
+
+**Every object shows its front** by default, a small marker on its forward
+face, as the turtle showed its arrowhead, so `forward` and `nose_up` mean
+something on a cube. A student turns it off once they know (`b.front = False`).
 
 `up` and `down` are deliberately not verbs: `up(100)` could mean "raise the
 nose" or "rise 100 mm". They stay free for vertical movement if drones ever
