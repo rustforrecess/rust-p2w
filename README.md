@@ -130,6 +130,9 @@ definition.
   fixed layouts, unboxed fields and method tables.
 - `docs/TS2PY.md` — proposal: deterministic TypeScript-subset to Python
   conversion, checked by running both; exceptions and async left open.
+- `docs/STAGE3D.md` — proposal: one 3D stage for scenes, robots, blocks and
+  phone AR; REP 103 frame in mm, turtle verbs, grid/smooth rotation, a glTF
+  subset, scalar-first host commands.
 - `docs/SHELVES.md` — proposal: the compiler places proven-local values in
   per-call regions ("shelves") freed in one store, heap as the fallback;
   IDE shows where values live; opt-in strict level for the Pico.
