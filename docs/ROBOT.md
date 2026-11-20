@@ -130,7 +130,7 @@ States are plain ints, as in a C enum: `robot.FLIPPED` is 2 and so is
 `robot.IMMUNE`, so comparing a tilt state with a tag state is a mistake
 Python won't catch. A lint for it waits until a lesson shows the need.
 
-Later slices: `robot.position(id)` and `robot.heading()` from the overhead
+Later slices (designed in `docs/LOCALIZATION.md`): `robot.position(id)` and `robot.heading()` from the overhead
 camera, `robot.mode()` for handover, a servo for flippers.
 
 ### Subscriptions: when an `on_` handler runs
