@@ -81,7 +81,9 @@ real too, so it appears where it is genuinely used (GPS and maps,
 `docs/LOCALIZATION.md`) as its own reading, `bearing()`, never as a second
 meaning of `heading`:
 
-    bearing = (90 − heading) mod 360
+```text
+bearing = (90 − heading) mod 360
+```
 
 Students arriving from Scratch get that as a bridge, not a contradiction:
 Scratch's direction is a compass bearing.
@@ -102,7 +104,8 @@ as in `robot.heading()`.
 (`robot.tilt()`, derived from roll and pitch). It is never a name for
 pitch. If stage objects later get a `tilt()`, it means the same thing.
 
-Signs follow the right-hand rule, which gives two results worth teaching
+In the frame, signs follow the right-hand rule (thumb along the axis,
+fingers curl the positive way), which gives two results worth teaching
 rather than hiding:
 
 | Turn | Positive means |
@@ -111,9 +114,19 @@ rather than hiding:
 | pitch | **nose down** (rotating about +y, the left axis, takes +x toward −z) |
 | roll | **right side down** (rotating about +x takes the left side up) |
 
-The action verbs below name their direction (`nose_up(10)` raises the nose),
-so a student only meets these signs when reading angles back. See open
-question 3.
+**The minus sign is geometry, not a choice.** With z up, a right-handed
+frame and heading anticlockwise (school maths), x forward forces y to point
+left, and the right-hand rule about a left-pointing axis makes positive
+pitch nose-down. No frame gets all of those and nose-up positive; someone
+always carries a minus sign. Aircraft move it into the frame itself (z
+down, so altitude is negative and heading turns clockwise); a left-handed
+frame breaks every engine's maths. Here it goes in **one named, visible
+reading** (§ Readings), with a formula and the reason, so the frame stays
+the one robots, maths class and engines share.
+
+Beginners therefore read the facing as `heading()`, `nose()` and `lean()`,
+each positive the way its verbs say; ROS's `pitch()` and `roll()` are the
+same two measures in the frame's convention, reached as a lesson.
 
 ## Verbs and readings
 
@@ -143,7 +156,11 @@ object faces, wherever that is.
 | `forward(mm)` / `back(mm)` | move along its own x |
 | `left(deg)` / `right(deg)` | yaw about its own z |
 | `nose_up(deg)` / `nose_down(deg)` | pitch about its own y |
-| `roll_left(deg)` / `roll_right(deg)` | roll about its own x |
+| `lean_left(deg)` / `lean_right(deg)` | roll about its own x |
+
+**Verbs name the motion you see**: the front turns, the nose rises, the
+body leans. They make no claim about which way a number goes; the readings
+below do that, one per pair.
 | `move_to(x, y, z)` | jump to a stage position, keeping its facing |
 | `look_at(thing)` | turn to face another object, keeping its top as level as possible |
 
@@ -163,16 +180,48 @@ nose" or "rise 100 mm". They stay free for vertical movement if drones ever
 need it. A negative argument (`nose_up(-10)`) works, and a lint can suggest
 the opposite verb (`nose_down(10)`).
 
-### Accessors
+### Readings (accessors)
 
-| Accessor | Reads | Sets |
-|---|---|---|
-| `heading()` / `heading(deg)` | yaw, degrees anticlockwise from +x | yes: face that way, keeping pitch and roll |
-| `pitch()` | pitch, degrees | no: change it with `nose_up` / `nose_down` |
-| `roll()` | roll, degrees | no: change it with `roll_left` / `roll_right` |
-| `x`, `y`, `z` | position, mm | yes (`b.z = 300`), as `move_to` does |
+**Each pair of verbs has one reading, named for the same thing the verbs
+move, and positive in the direction of the pair's first verb.** So
+`nose_up(30)` makes `nose()` 30 more, and nothing contradicts.
 
-`heading()` and `robot.heading()` are the same reading.
+| Verbs | Reading | Positive when | Sets? | In the frame (ROS) |
+|---|---|---|---|---|
+| `forward` / `back`, `move_to` | `x`, `y`, `z` (mm) | — | yes (`b.z = 300`), as `move_to` | the same |
+| `left` / `right` | `heading()` / `heading(deg)` | turned left | yes: face that way, keeping nose and lean | yaw, the same |
+| `nose_up` / `nose_down` | `nose()`: degrees the nose points above level | nose up | no | `pitch = −nose` |
+| `lean_left` / `lean_right` | `lean()`: degrees leaning left | leaning left | no | `roll = −lean` |
+
+**Six measures**, the six degrees of freedom: `x`, `y`, `z`, `heading`,
+`nose`, `lean`. Everything else is one of them written another way, or
+computed from them:
+
+- `pitch()` and `roll()`: the nose and lean in the frame's (ROS) convention,
+  available for robotics lessons, which meet them with the right-hand rule
+  as the reason for the minus sign. That lesson pays twice: the same rule
+  gives the direction of torque and angular velocity, the magnetic force on
+  a current, and the vector cross product in physics and maths, so
+  `pitch = −nose` is a student's first, hands-on meeting with an idea they
+  keep using;
+- `bearing()`: the heading as a compass bearing (§ Two angle conventions);
+- `robot.tilt()`: how far from upright, from nose and lean;
+- latitude, longitude, altitude: where on the globe, through the base point
+  (`LOCALIZATION.md`).
+
+This is the same structure as `heading` and `bearing`: one measure, two
+conventions, one formula between them.
+
+**i, j, k are display, not names.** In physics a vector is written
+`3i + 4j + 5k`, and Hamilton's quaternion, the facing stored inside, is
+`w + xi + yj + zk`. When vectors arrive, they print that way, and the glass
+box shows a quaternion that way, so the letters match the physics book. They
+are never names a student types: `i`, `j` and `k` are the loop variables of
+beginner code, and Python already uses `j` for complex numbers (`3 + 4j`).
+A typed direction is `vec(3, 4, 5)` or uses the axis constants `X`, `Y`, `Z`
+(`b.move_by(3 * X + 4 * Y)`). Nor are they names for the three angles,
+which would clash with both meanings. `heading()` and `robot.heading()`
+are the same reading.
 
 ### Why beginners don't set three Euler angles
 
@@ -221,8 +270,8 @@ p = plane(size=(2000, 2000, 0), color="green")   # the floor
   along their own z.
 - **Appearance:** `color` (a name such as `"gold"`, or hex `"#ff8800"`),
   `opacity` from 0.0 to 1.0, `label` (text shown on the object).
-- **Reading back:** the accessors above: `b.x`, `b.heading()`, `b.pitch()`,
-  `b.roll()`.
+- **Reading back:** the readings above: `b.x`, `b.heading()`, `b.nose()`,
+  `b.lean()`.
 - **Changing:** the action verbs and `heading(deg)` above, plus
   `b.color = "red"`, `b.opacity = 0.3`, `b.label = "done"`,
   `b.visible = False`.
@@ -291,7 +340,7 @@ block), not a different set of verbs. A grid object:
 - accepts `heading(deg)` only at 0, 90, 180 or 270.
 
 A falling-block board standing up, facing the camera, turns its pieces with
-`roll_left` / `roll_right` (a piece's forward points into the board, along
+`lean_left` / `lean_right` (a piece's forward points into the board, along
 the camera's line of sight); a board lying flat uses `left` / `right`. A lesson can pick
 whichever reads better.
 
@@ -322,8 +371,8 @@ real block in their hand.
 
 For scenes, simulated robots, drones and AR. Turns of any size, stored
 inside as a **unit quaternion**, shown outside as degrees. Students never see
-the quaternion. They see verbs going in and `heading()`, `pitch()` and
-`roll()` coming out. A quaternion is what every engine, glTF and the IMU fusion in
+the quaternion. They see verbs going in and `heading()`, `nose()` and
+`lean()` coming out. A quaternion is what every engine, glTF and the IMU fusion in
 `LOCALIZATION.md` use, so the stage hands it on without conversion, and
 it never suffers gimbal lock. It is also a later lesson in its own right
 for students who want to look inside.
@@ -493,16 +542,12 @@ written and tested before any of it: probes print the command log.
    bit-identical.
 2. **The module's name.** `stage3d` is a working name; it should sit beside
    whatever the 2D stage is called.
-3. **Pitch and roll signs when read back.** The frame's rule makes positive
-   pitch nose-down and positive roll right-side-down, so `nose_up(30)` reads
-   back as `pitch()` −30. Lean: keep the frame's signs (consistent with ROS
-   and with the maths); the verbs already name their direction, and the IDE
-   shows each reading with an arrow and, on hover, the change a verb made
-   ("`nose_up(30)`: pitch −10 → −40"). The alternative, flipping signs for
-   display, makes the readings disagree with every robot tool students meet
-   later.
-4. **Setters for pitch and roll.** This proposal has none (`pitch()` and
-   `roll()` only read), keeping Euler-angle traps out of beginner code. A
+3. **Settled: signs when reading back.** Beginners read `nose()` and `lean()`,
+   positive the way their verbs say; ROS's `pitch()` and `roll()` keep the
+   frame's signs and are reached as a right-hand-rule lesson (§ Names for
+   orientation, § Readings). The frame itself is unchanged.
+4. **Setters for nose and lean.** This proposal has none (`nose()` and
+   `lean()` only read), keeping Euler-angle traps out of beginner code. A
    later level adds `set_yaw_pitch_roll` with its order in the name. Is
    `heading(deg)` alone enough for every early lesson?
 5. **Grid units.** Do grid objects take positions in cells (`x=3`) or in
