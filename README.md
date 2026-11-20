@@ -130,6 +130,9 @@ definition.
   fixed layouts, unboxed fields and method tables.
 - `docs/TS2PY.md` — proposal: deterministic TypeScript-subset to Python
   conversion, checked by running both; exceptions and async left open.
+- `docs/SHELVES.md` — proposal: the compiler places proven-local values in
+  per-call regions ("shelves") freed in one store, heap as the fallback;
+  IDE shows where values live; opt-in strict level for the Pico.
 - `docs/LOCALIZATION.md` — proposal: where the robot is; base-plus-offset
   coordinates, ROS conventions, sources and sensor fusion, phones as sensors.
 - `docs/COMPUTE.md` — proposal: heterogeneous compute (CPU, GPU, NPU) through

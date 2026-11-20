@@ -49,6 +49,10 @@ Allocate less the more the program tells us; reclaim mid-run when it must run lo
 | 5 | **Cycle handling** — weak refs or a small cycle collector | `Weak<T>` | cycles |
 | 6 | *(fallback)* small tracing GC | (Rust has none) | everything |
 
+Tier 2's concrete design is `docs/SHELVES.md` (proposal, 2026-11-19): per-call
+regions with bump allocation, freed in one store, reference counting as the
+fallback, decisions shown in the IDE, and an opt-in strict level for the Pico.
+
 Run-to-completion programs lean on tiers 1–3; long-running ones (a game loop, a
 sensor logger) need tier 4 (+5 for cyclic object graphs).
 
