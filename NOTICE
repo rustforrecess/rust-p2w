@@ -161,8 +161,10 @@ nothing here depends on those licenses since no code is used.
      to lookup tables (docs/DYNAMISM.md, closed-world resolution); a runtime
      choice among string literals stored as a small interned id; fixed-
      capacity containers as a heap-free option (docs/SHELVES.md, strict
-     level); scalar tagged unions with a fixed member limit; and specializing
-     a function at its call sites. Documentation only; the source was NOT
+     level); scalar tagged unions with a fixed member limit; specializing
+     a function at its call sites; and carrying a runtime exception's code in
+     a register rather than unwinding, which informs the native lowering of
+     try/except in docs/AUTOMATION.md. Documentation only; the source was NOT
      read.
 
 11. Monty (Pydantic) — https://github.com/pydantic/monty — MIT

@@ -132,6 +132,9 @@ definition.
   conversion, checked by running both; exceptions and async left open.
 - `ERROR_CODES.md` — generated: every diagnostic code with its stable number
   and how it relates to CPython (from `src/codes.rs`).
+- `docs/AUTOMATION.md` — proposal: programs that react to data and time;
+  PXC's sandbox API, one event model, `json` and dates, `try`/`except`,
+  WASI 0.3, Pico networking and display, a stable embedding API.
 - `docs/DYNAMISM.md` — proposal: dynamism at no speed cost; specialization
   (overloads the compiler writes), blue code via the interpreter or sequent,
   closed-world resolution, tags only where values vary.
