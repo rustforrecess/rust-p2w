@@ -249,9 +249,68 @@ summary, clocks, timers, all of which are "wait for a result".
   futures. That glue is async, which is *harder* to hand-write than
   resources, so the sequencing finding moves: **`wit-bindgen` is adopted
   together with the first 0.3 interface**, whichever it is.
-- **To verify first (a spike, before any interface work):** that
-  `wit-bindgen`'s C generator, which `component.rs` would use, supports
-  component-model async at the level 0.3 needs. Unverified here.
+- **Verified 2026-11-21 (spike, below):** `wit-bindgen`'s C generator
+  supports component-model async at the level 0.3 needs, and p2w's
+  synchronous code fits it without any change to how programs are compiled.
+
+### The `wit-bindgen` async spike (2026-11-21)
+
+`wit-bindgen-cli` 0.63.0 (`c` generator), clang/wasm-ld with `-nostdlib`
+as `tools/componentize.sh` builds, `wasm-tools` 1.251. The world imports
+`get: async func(url: string) -> result<string, u32>` (shaped like
+`http.get`) and `body: async func() -> stream<u8>` (as `wasi:http` 0.3
+delivers a body). The host functions really wait (a timer standing in for
+the network). Each export was run under **wasmtime 50.0.1** (the crate's
+version, `func_wrap_concurrent`) and **jco 1.42.0** on Node 24. Rerun it
+with `bash tools/spikes/wit_async/run.sh`:
+
+| Guest shape | wasmtime 50 | jco 1.42 |
+|---|---|---|
+| sync export → import lowered sync (`--sync`) | trap: *cannot block a synchronous task before returning* | error: *non async exports cannot synchronously call async functions* |
+| sync export → async import + `waitable_set_wait` | same trap | same trap |
+| **`async` export → import lowered sync**, straight-line C | **OK**, 153 ms | **OK**, 171 ms |
+| `async` export → async import + `waitable_set_wait` | OK, 172 ms | OK, 173 ms |
+| `async` export, callback ABI, async import then a `stream<u8>` read in 64-byte chunks | OK, all bytes | OK, all bytes |
+
+What follows from it:
+
+- **The rule is the component model's, not a tool's:** only a task whose
+  export is declared `async` may block. Both hosts enforce it.
+- **So p2w keeps its synchronous programs.** The shape that works
+  everywhere is: the export is `async`, and the body is ordinary
+  straight-line code calling the import lowered **sync**, whose generated C
+  signature (`bool get(string *url, string *ret, uint32_t *err)`) is the
+  same kind `shim_c` writes today. No continuation-passing transform, no
+  state machine in the compiler.
+- **What the compiler has to decide is which exports are `async`:**
+  exactly those whose call graph reaches an async import. That is the
+  reachability `capabilities()` already computes, so it is a flag on an
+  analysis that exists.
+- **The callback ABI** (several requests in flight, streams) works from C
+  too, but needs a hand-held state machine. It is the later concurrency
+  question (`docs/COMPUTE.md`), not something the first interface needs.
+- **The generated C needs a small libc**: `<stdlib.h>` and `<string.h>`
+  for `malloc`, `realloc`, `free`, `abort`, `strlen` and `memcpy`. The
+  chain is `-nostdlib`, so `p2w-rt` supplies them (or the shim does). The
+  generated `cabi_realloc` is weak, so the shim's own still wins.
+- **The browser path depends on JSPI.** jco implements async with
+  `WebAssembly.Suspending`: Node 22.13 fails (pre-standard API), Node 24
+  runs it. Browser support (checked 2026-11-21): Chrome/Edge 137+ (May
+  2025); Firefox 153 (July 2026, Mozilla bug 2044809 "Ship WebAssembly
+  JS-Promise-Integration"); Safari 27 (Apple's Safari 27 release notes:
+  "Added support for WebAssembly JavaScript Promise Integration"). iPadOS
+  27 Safari is inferred from MDN's mirroring, not tested: **run the spike
+  on a real iPad before relying on it.** Safari 26.x has no JSPI, so a
+  school iPad held at iPadOS 26 cannot run a program that reaches an async
+  import. The IDE detects `'Suspending' in WebAssembly` and, without it,
+  refuses such programs with a message saying why; synchronous programs
+  are unaffected.
+- **A trap poisons a jco instance** (*cannot enter component instance*
+  afterwards): a host re-instantiates after `trapped`, which the embedding
+  API's `Outcome` (`docs/AUTOMATION.md` piece 7) should state.
+- Not tested: real `wasi:clocks` / `wasi:http` 0.3 WIT (no 0.3 WIT package
+  was on this machine), stackful lifting (the C generator emits the callback
+  form only), cancellation.
 - **Order:** `wasi:clocks` (the wall clock is a plain call; monotonic waits
   are async), then a **narrow, allow-listed outgoing `wasi:http` client**
   (a capability `capabilities()` lists, with the hosts it may reach), then

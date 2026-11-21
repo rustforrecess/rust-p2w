@@ -1,0 +1,11 @@
+[package]
+name = "spike-host"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+wasmtime = { version = "=50.0.1", default-features = false, features = ["cranelift", "runtime", "component-model", "component-model-async", "async"] }
+tokio = { version = "1", features = ["rt", "time", "macros"] }
+
+[workspace]

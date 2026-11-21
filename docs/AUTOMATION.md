@@ -140,8 +140,11 @@ Python):
 ## 5. Component glue and WASI 0.3
 
 Per `HOST_INTERFACE.md`: `wit-bindgen` is adopted with the first 0.3
-interface, after a **spike confirming its C generator supports
-component-model async** (unverified). Then, in order:
+interface. **The spike is done (2026-11-21):** its C generator supports
+component-model async under wasmtime 50 and jco. Student code stays
+synchronous: an export whose call graph reaches an async import is
+declared `async` and calls the import as a blocking call. The browser path
+needs JSPI (open: which classroom browsers ship it). Then, in order:
 
 1. **`wasi:clocks`** for date and time (the wall clock is a plain call;
    monotonic waits are async).
@@ -196,7 +199,7 @@ Outcome = finished(output) | trapped(code) | out_of_fuel | out_of_time | out_of_
 
 | Step | Work | Why here |
 |---|---|---|
-| 0 | The `wit-bindgen` async spike | gates piece 5 |
+| 0 | ~~The `wit-bindgen` async spike~~ done 2026-11-21 (`HOST_INTERFACE.md`) | gated piece 5 |
 | 1 | Error handling (4) and `json` (3) | failures are normal for a hub |
 | 2 | Events with durations (2) and `minutes` / `hours` in `units` | schedules |
 | 3 | The embedding API with both limits (7) | what hosts call |

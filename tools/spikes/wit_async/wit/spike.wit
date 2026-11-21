@@ -1,0 +1,16 @@
+package p2w:spike;
+
+interface net {
+  /// shaped like http.get: waits on the network
+  get: async func(url: string) -> result<string, u32>;
+  /// a body as a stream, as wasi:http 0.3 delivers it
+  body: async func() -> stream<u8>;
+}
+
+world hub {
+  import net;
+  export run: func() -> string;
+  export run-async: async func() -> string;
+  /// async export whose body is straight-line code that BLOCKS
+  export run-blocking: async func() -> string;
+}
