@@ -130,6 +130,9 @@ definition.
   fixed layouts, unboxed fields and method tables.
 - `docs/TS2PY.md` — proposal: deterministic TypeScript-subset to Python
   conversion, checked by running both; exceptions and async left open.
+- `docs/DYNAMISM.md` — proposal: dynamism at no speed cost; specialization
+  (overloads the compiler writes), blue code via the interpreter or sequent,
+  closed-world resolution, tags only where values vary.
 - `docs/STAGE3D.md` — proposal: one 3D stage for scenes, robots, blocks and
   phone AR; REP 103 frame in mm, turtle verbs, grid/smooth rotation, a glTF
   subset, scalar-first host commands.
