@@ -231,6 +231,39 @@ developed (pushed the same day this was written), and ships a maintained **`c`**
 generator alongside rust/cpp/csharp/go/moonbit. It is **not currently
 installed** here — `wasm-tools` is.
 
+## WASI 0.3 (P3) for new standard interfaces — decided 2026-11-21
+
+New standard interfaces target **WASI 0.3**, not 0.2. Driven by the
+automation work (`docs/DYNAMISM.md`, the hub list): an HTTP GET for a JSON
+summary, clocks, timers, all of which are "wait for a result".
+
+- **Why 0.3:** released 2026-06-11 and declared stable. It rebases WASI on
+  the component model's **native async** (`future<T>`, `stream<T>`,
+  `async func`) and removes the whole `wasi:io` package. Waiting on the
+  network is exactly what it is built for, and it is the standard form of
+  the "waiting for results" question `docs/COMPUTE.md` worked out by hand.
+  Wasmtime ships it on by default from 46 (this crate uses 50.0.1); jco
+  supports it in the browser. Adopting 0.2 now would mean migrating later.
+- **What it changes above:** the `wasi:io` resources that made
+  `wasi:cli/stdout` expensive are gone, replaced by built-in streams and
+  futures. That glue is async, which is *harder* to hand-write than
+  resources, so the sequencing finding moves: **`wit-bindgen` is adopted
+  together with the first 0.3 interface**, whichever it is.
+- **To verify first (a spike, before any interface work):** that
+  `wit-bindgen`'s C generator, which `component.rs` would use, supports
+  component-model async at the level 0.3 needs. Unverified here.
+- **Order:** `wasi:clocks` (the wall clock is a plain call; monotonic waits
+  are async), then a **narrow, allow-listed outgoing `wasi:http` client**
+  (a capability `capabilities()` lists, with the hosts it may reach), then
+  stdout if a foreign host needs it.
+- **The expiry this document predicted has arrived:** "the first time a
+  component has to run somewhere we do not control" is the PXC demo server
+  and the automation hub. That is the forcing reason the summary below
+  waited for.
+- **The Pico has no WASI.** Its host modules (Wi-Fi, HTTP GET, display)
+  are bespoke `hostmod` modules with the same WIT shapes, so a program
+  means the same thing on both targets.
+
 ## Where that leaves each capability
 
 - **Domain caps** (`seed`, `get_field`, `report`, `on_frame`, DOM/stage,
