@@ -1136,6 +1136,14 @@ impl Stepper {
         name: &str,
         args: &[Expr],
     ) -> Result<Value, String> {
+        // isinstance: classes don't run in this mode, so only built-in kinds.
+        if name == "isinstance" && !funcs.contains_key(name) {
+            let kinds = crate::builtins::isinstance_kinds(args, |_| false)?;
+            let v = Self::eval_in(funcs, scope, out, &args[0])?;
+            return Ok(Value::Bool(kinds.iter().any(
+                |k| matches!(k, crate::builtins::IsKind::Builtin(b) if value_is_builtin(&v, b)),
+            )));
+        }
         // `sorted(seq, reverse=<bool>)` — the one builtin that takes a keyword.
         if let Some((seq_e, rev_e)) = sorted_reverse_args(name, args) {
             let seq = Self::eval_in(funcs, scope, out, seq_e)?;
@@ -1892,6 +1900,9 @@ enum Task {
     /// Statement iterator over a block; `idx < len` is a step boundary.
     Next(Rc<Vec<Stmt>>, usize),
     Eval(Rc<Expr>),
+    /// `isinstance(x, kinds)`: pops `x`, pushes the bool. The kinds were
+    /// resolved when the call was queued (`builtins::isinstance_kinds`).
+    IsInstance(Vec<crate::builtins::IsKind>),
     Bin(BinOp),
     Unary(UnOp),
     /// Short-circuit `and`/`or`: inspect the operand on top, maybe eval the rhs.
@@ -2712,6 +2723,11 @@ impl Vm {
                 self.pop_op()?;
             }
             Task::Call(name, argc) => self.do_call(&name, argc)?,
+            Task::IsInstance(kinds) => {
+                let v = self.pop_op()?;
+                let yes = kinds.iter().any(|k| self.isinstance_kind(&v, k));
+                self.push_op(Value::Bool(yes));
+            }
             Task::IfChain(branches, idx) => {
                 if idx < branches.len() {
                     match &branches[idx].0 {
@@ -3103,6 +3119,15 @@ impl Vm {
                     self.push_task(Task::SortedKw);
                     self.push_task(Task::Eval(Rc::new(rev_e.clone())));
                     self.push_task(Task::Eval(Rc::new(seq_e.clone())));
+                    return Ok(());
+                }
+                // isinstance's kinds are names resolved now, never evaluated;
+                // only `x` runs.
+                if name == "isinstance" && !self.funcs.contains_key(name.as_str()) {
+                    let kinds =
+                        crate::builtins::isinstance_kinds(args, |c| self.classes.contains_key(c))?;
+                    self.push_task(Task::IsInstance(kinds));
+                    self.push_task(Task::Eval(Rc::new(args[0].clone())));
                     return Ok(());
                 }
                 self.push_task(Task::Call(name.clone(), args.len()));
@@ -3606,6 +3631,26 @@ impl Vm {
     /// Where `class.method` resolves: the OWNING class and its function,
     /// walking the single-inheritance chain (hop-capped, so a registration
     /// cycle can't loop).
+    /// One `isinstance` kind: a class matches its subclasses through the
+    /// base chain (hop-capped, like `resolve_method`).
+    fn isinstance_kind(&self, v: &Value, k: &crate::builtins::IsKind) -> bool {
+        match k {
+            crate::builtins::IsKind::Builtin(b) => value_is_builtin(v, b),
+            crate::builtins::IsKind::Class(want) => {
+                let Value::Object(o) = v else { return false };
+                let mut cur = Some(o.class.clone());
+                for _ in 0..=self.classes.len() {
+                    let Some(c) = cur else { return false };
+                    if &c == want {
+                        return true;
+                    }
+                    cur = self.classes.get(&c).and_then(|vc| vc.base.clone());
+                }
+                false
+            }
+        }
+    }
+
     fn resolve_method(&self, class: &str, method: &str) -> Option<(String, VmFunc)> {
         let mut cur = class.to_string();
         for _ in 0..=self.classes.len() {
@@ -4857,6 +4902,22 @@ fn eval_const(e: &Expr) -> Result<Value, String> {
     }
 }
 
+/// `isinstance(v, b)` for a built-in type name from
+/// `builtins::ISINSTANCE_BUILTINS`. As in CPython, a bool is an int.
+fn value_is_builtin(v: &Value, b: &str) -> bool {
+    match b {
+        "int" => matches!(v, Value::Int(_) | Value::Bool(_)),
+        "bool" => matches!(v, Value::Bool(_)),
+        "float" => matches!(v, Value::Float(_)),
+        "str" => matches!(v, Value::Str(_)),
+        "list" => matches!(v, Value::List(_)),
+        "tuple" => matches!(v, Value::Tuple(_)),
+        "set" => matches!(v, Value::Set(_)),
+        "dict" => matches!(v, Value::Dict(_)),
+        _ => false,
+    }
+}
+
 /// The VM's builtin functions (a curated K-12 subset).
 fn call_builtin(name: &str, args: &[Value]) -> Result<Value, String> {
     match (name, args) {
@@ -5729,6 +5790,47 @@ mod tests {
         assert_eq!(back, n.id);
 
         assert!(vm.watch_object_fields("n.key").is_err());
+    }
+
+    /// isinstance in the call-stack VM: classes match their subclasses,
+    /// bool is an int, tuples of kinds, and the kinds are never evaluated.
+    /// Expected output is CPython's.
+    #[test]
+    fn vm_isinstance_matches_cpython() {
+        assert_eq!(
+            vm_run(
+                "class Shape:\n    def __init__(self):\n        self.n = 0\n\nclass Wheel(Shape):\n    def __init__(self):\n        self.n = 1\n\nclass Tag:\n    def __init__(self):\n        self.n = 2\n\nw = Wheel()\ns = Shape()\nprint(isinstance(w, Wheel), isinstance(w, Shape), isinstance(s, Wheel), isinstance(w, Tag))\nprint(isinstance(3, int), isinstance(True, int), isinstance(True, bool), isinstance(3, bool))\nprint(isinstance(2.5, float), isinstance(3, float), isinstance(\"a\", str), isinstance(3, str))\nprint(isinstance([1], list), isinstance((1, 2), tuple), isinstance({1}, set), isinstance({\"a\": 1}, dict))\nprint(isinstance(3, (str, float)), isinstance(3.0, (str, float)), isinstance(w, (int, Tag, Shape)))\nprint(isinstance(None, int), isinstance(w, int), isinstance(3, Shape))\ndef f(x):\n    if isinstance(x, (int, float)):\n        return x * 2\n    return 0\nprint(f(4), f(1.5), f(\"s\"))\nxs: list[int] = [1, 2]\nprint(isinstance(xs, list))\n"
+            ),
+            "True True False False\nTrue True True False\nTrue False True False\nTrue True True True\nFalse True True\nFalse False False\n8 3.0 0\nTrue\n"
+        );
+    }
+
+    /// The statement stepper has no classes, but built-in kinds work.
+    #[test]
+    fn stepper_isinstance_on_builtin_kinds() {
+        assert_eq!(
+            run_to_end(
+                "print(isinstance(3, int), isinstance(True, int), isinstance(3, (str, float)), isinstance([1], list))\n"
+            ),
+            "True True False True\n"
+        );
+    }
+
+    /// A kind that isn't a class or built-in type is refused with the
+    /// shared message (builtins::isinstance_kinds).
+    #[test]
+    fn isinstance_refuses_an_unknown_kind() {
+        let mut vm = Vm::new("print(isinstance(3, Robot))\n").expect("parse");
+        while vm.is_paused() {
+            vm.step();
+        }
+        let Status::Error { message, .. } = vm.status().clone() else {
+            panic!("expected an error, got {:?}", vm.status());
+        };
+        assert!(
+            message.contains("`Robot` isn't a kind of value"),
+            "{message}"
+        );
     }
 
     #[test]

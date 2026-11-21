@@ -1672,6 +1672,28 @@ fn runtime_helpers(uses_math: bool) -> Vec<Func> {
         body: b,
     });
 
+    // $isinstance_class: is $x an instance of $want or one of its subclasses?
+    // Walks the instance's class chain through each $CLASS's base (field 2).
+    let mut b = Body::new();
+    b.push("(if (i32.eqz (ref.test (ref $OBJECT) (local.get $x))) (then (return (i32.const 0))))");
+    b.push("(local.set $c (struct.get $OBJECT 0 (ref.cast (ref $OBJECT) (local.get $x))))");
+    b.push("(block $done (loop $up");
+    b.push_in(1, "(br_if $done (ref.is_null (local.get $c)))");
+    b.push_in(
+        1,
+        "(if (ref.eq (local.get $c) (local.get $want)) (then (return (i32.const 1))))",
+    );
+    b.push_in(1, "(local.set $c (struct.get $CLASS 2 (local.get $c)))");
+    b.push_in(1, "(br $up)))");
+    b.push("(i32.const 0)");
+    fs.push(Func {
+        signature:
+            "(func $isinstance_class (param $x (ref null any)) (param $want (ref null $CLASS)) (result i32)"
+                .into(),
+        locals: vec!["(local $c (ref null $CLASS))".into()],
+        body: b,
+    });
+
     // $unbox_f64: any numeric value as f64 (ints/bools convert exactly).
     let mut b = Body::new();
     b.push("(if (result f64) (ref.test (ref $FLOAT) (local.get $r))");
@@ -9185,6 +9207,50 @@ impl Gen {
                 // Builtins with custom arity/codegen (user defs shadow them).
                 if !self.funcs.contains_key(n.as_str()) {
                     match n.as_str() {
+                        // isinstance(x, kind): the kinds are resolved here, at
+                        // compile time; only the test on `x` runs.
+                        "isinstance" => {
+                            let kinds = crate::builtins::isinstance_kinds(args, |c| {
+                                self.classes.contains_key(c)
+                            })
+                            .map_err(|m| {
+                                CompileError::at_expr(e, m).with_kind(crate::error::ErrorKind::Type)
+                            })?;
+                            let x = self.value_expr(cx, &args[0])?;
+                            let t = cx.scratch_local(VAL);
+                            let v = format!("(local.get ${t})");
+                            let test = |k: &crate::builtins::IsKind| -> String {
+                                use crate::builtins::IsKind;
+                                let rt = |ty: &str| format!("(ref.test (ref {ty}) {v})");
+                                match k {
+                                    IsKind::Class(c) => format!(
+                                        "(call $isinstance_class {v} (global.get $g_class_{c}))"
+                                    ),
+                                    // bool is a subclass of int, as in CPython.
+                                    IsKind::Builtin("int") => format!(
+                                        "(i32.or (i32.or {} {}) {})",
+                                        rt("i31"),
+                                        rt("$INT"),
+                                        rt("$BOOL")
+                                    ),
+                                    IsKind::Builtin("bool") => rt("$BOOL"),
+                                    IsKind::Builtin("float") => rt("$FLOAT"),
+                                    IsKind::Builtin("str") => format!("(call $is_str {v})"),
+                                    IsKind::Builtin("list") => rt("$LIST"),
+                                    IsKind::Builtin("tuple") => rt("$TUPLE"),
+                                    IsKind::Builtin("set") => rt("$SET"),
+                                    IsKind::Builtin(_) => rt("$DICT"),
+                                }
+                            };
+                            let any = kinds
+                                .iter()
+                                .map(test)
+                                .reduce(|a, b| format!("(i32.or {a} {b})"))
+                                .unwrap_or_else(|| "(i32.const 0)".into());
+                            return Ok(format!(
+                                "(block (result (ref null any)) (local.set ${t} {x}) (call $bool {any}))"
+                            ));
+                        }
                         // `range(...)` as a value materializes a list (the for
                         // statement and comprehensions use a counted loop).
                         "range" => {
@@ -10870,7 +10936,12 @@ impl Gen {
                 }
             }
             ExprKind::Call(name, args) => {
-                for a in args {
+                for (i, a) in args.iter().enumerate() {
+                    // isinstance's kinds are names resolved at compile time
+                    // (builtins::isinstance_kinds), never values.
+                    if name == "isinstance" && i == 1 && !self.funcs.contains_key(name.as_str()) {
+                        continue;
+                    }
                     // `sorted(..., key=name)`'s key is a name REFERENCE
                     // resolved at the call site, not a value to type-check
                     // here — skip it so a builtin key like `len` (never a

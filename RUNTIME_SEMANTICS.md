@@ -76,6 +76,32 @@ Full fractional `**` and math.exp/log/log2/log10/pow, via libm compiled to WAT (
 | `math.ceil(-2.1)` | value | `-2` |
 | `math.trunc(-2.9)` | value | `-2` |
 
+## isinstance
+
+The kinds are resolved at compile time (a built-in type, a class the program defines, or a tuple of them); only the test on the value runs, so no name is looked up at runtime. As in CPython, a bool is an int, a class matches its subclasses, and a typed list is a list. Any other kind is refused before running.
+
+| program | where | result |
+|---|---|---|
+| `isinstance(3, int)` | value | `True` |
+| `isinstance(True, int)` | value | `True` |
+| `isinstance(3, bool)` | value | `False` |
+| `isinstance(2.5, float)` | value | `True` |
+| `isinstance(3, float)` | value | `False` |
+| `isinstance('a', str)` | value | `True` |
+| `isinstance([1], list)` | value | `True` |
+| `isinstance((1, 2), tuple)` | value | `True` |
+| `isinstance({1}, set)` | value | `True` |
+| `isinstance({'a': 1}, dict)` | value | `True` |
+| `isinstance(None, int)` | value | `False` |
+| `isinstance(3, (str, float))` | value | `False` |
+| `isinstance(3.0, (str, float))` | value | `True` |
+| `isinstance(Wheel(), Part)` | value | `True` |
+| `isinstance(Part(), Wheel)` | value | `False` |
+| `isinstance(Wheel(), (int, Tag, Part))` | value | `True` |
+| `isinstance(3, Part)` | value | `False` |
+| `xs: list[int] = [1, 2]; isinstance(xs, list)` | value | `True` |
+| `isinstance(3, Robot)` | compile error | `line 1: isinstance(..., Robot): `Robot` isn't a kind of value. Use a class you wrote, or one of int, float, str, bool, list, tuple, set, dict` |
+
 ## Trigonometry
 
 sin/cos/tan/asin/acos/atan/atan2/hypot through the same vendored libm as exp/log (bit-identical on WASM and native); radians/degrees are CPython's own one multiply by pi/180. Robots need these for heading and distance to x/y, the bearing to a target, and latitude/longitude to metres. `from math import pi` binds a float where the import runs, as in CPython. Known gap: outside a function's domain (asin(2.0), log(-1.0)) CPython raises ValueError; p2w returns nan.

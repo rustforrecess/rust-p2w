@@ -248,6 +248,51 @@ pub fn groups() -> Vec<Group> {
             ],
         },
         Group {
+            title: "isinstance",
+            note: "The kinds are resolved at compile time (a built-in type, a \
+                   class the program defines, or a tuple of them); only the \
+                   test on the value runs, so no name is looked up at \
+                   runtime. As in CPython, a bool is an int, a class matches \
+                   its subclasses, and a typed list is a list. Any other kind \
+                   is refused before running.",
+            probes: vec![
+                e!("isinstance(3, int)"),
+                e!("isinstance(True, int)"),
+                e!("isinstance(3, bool)"),
+                e!("isinstance(2.5, float)"),
+                e!("isinstance(3, float)"),
+                e!("isinstance('a', str)"),
+                e!("isinstance([1], list)"),
+                e!("isinstance((1, 2), tuple)"),
+                e!("isinstance({1}, set)"),
+                e!("isinstance({'a': 1}, dict)"),
+                e!("isinstance(None, int)"),
+                e!("isinstance(3, (str, float))"),
+                e!("isinstance(3.0, (str, float))"),
+                p(
+                    "isinstance(Wheel(), Part)",
+                    "class Part:\n    def __init__(self):\n        self.n = 0\nclass Wheel(Part):\n    def __init__(self):\n        self.n = 1\nclass Tag:\n    def __init__(self):\n        self.n = 2\nprint(isinstance(Wheel(), Part))\n",
+                ),
+                p(
+                    "isinstance(Part(), Wheel)",
+                    "class Part:\n    def __init__(self):\n        self.n = 0\nclass Wheel(Part):\n    def __init__(self):\n        self.n = 1\nclass Tag:\n    def __init__(self):\n        self.n = 2\nprint(isinstance(Part(), Wheel))\n",
+                ),
+                p(
+                    "isinstance(Wheel(), (int, Tag, Part))",
+                    "class Part:\n    def __init__(self):\n        self.n = 0\nclass Wheel(Part):\n    def __init__(self):\n        self.n = 1\nclass Tag:\n    def __init__(self):\n        self.n = 2\nprint(isinstance(Wheel(), (int, Tag, Part)))\n",
+                ),
+                p(
+                    "isinstance(3, Part)",
+                    "class Part:\n    def __init__(self):\n        self.n = 0\nclass Wheel(Part):\n    def __init__(self):\n        self.n = 1\nclass Tag:\n    def __init__(self):\n        self.n = 2\nprint(isinstance(3, Part))\n",
+                ),
+                p(
+                    "xs: list[int] = [1, 2]; isinstance(xs, list)",
+                    "xs: list[int] = [1, 2]\nprint(isinstance(xs, list))\n",
+                ),
+                e!("isinstance(3, Robot)"),
+            ],
+        },
+        Group {
             title: "Trigonometry",
             note: "sin/cos/tan/asin/acos/atan/atan2/hypot through the same \
                    vendored libm as exp/log (bit-identical on WASM and \

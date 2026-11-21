@@ -108,7 +108,8 @@ step. See `SUBSET_POLICY.md`'s worked example for the full account.
 
 ### Also absent, unrelated
 
-`divmod`, `type()`, `isinstance()`.
+`divmod`, `type()`. (`isinstance()` shipped 2026-11-21: built-in types,
+user classes and tuples of them, kinds resolved at compile time.)
 
 ## Upstream designs worth taking rather than inventing
 

@@ -871,6 +871,13 @@ impl Checker {
                 }
                 return (Ty::Int, None);
             }
+            // The kinds are names resolved at compile time, not values.
+            "isinstance" => {
+                if let Some(x) = args.first() {
+                    self.expr(x, env);
+                }
+                return (Ty::Bool, None);
+            }
             "range" => Ty::Dyn,
             "abs" | "round" | "sum" | "min" | "max" => Ty::Dyn,
             "sorted" | "list" => Ty::List(Box::new(Ty::Dyn)),

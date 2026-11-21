@@ -6,7 +6,7 @@ Regenerate with `P2W_BLESS=1 cargo test --test upstream_gap`. **A row moving is 
 
 See `UPSTREAM_GAP.md` for what these gaps mean and which of upstream p2w's designs are worth taking.
 
-## Rejected (24)
+## Rejected (23)
 
 | feature | message |
 |---|---|
@@ -33,9 +33,8 @@ See `UPSTREAM_GAP.md` for what these gaps mean and which of upstream p2w's desig
 | `percent formatting` | `%` after text is Python's old way of filling in values, which this subset doesn… |
 | `divmod` | unknown function 'divmod' |
 | `type()` | unknown function 'type' |
-| `isinstance()` | unknown name 'int' (define it with `int = ...` first) |
 
-## Compiles (18)
+## Compiles (19)
 
 - `with / context manager`
 - `global`
@@ -45,6 +44,7 @@ See `UPSTREAM_GAP.md` for what these gaps mean and which of upstream p2w's desig
 - `bind a function to a name`
 - `pass a function as an argument`
 - `sorted(key=...)`
+- `isinstance()`
 - `inheritance`
 - `super()`
 - `lambda`

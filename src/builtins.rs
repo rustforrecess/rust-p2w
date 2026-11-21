@@ -61,6 +61,7 @@ pub const BUILTINS: &[Builtin] = &[
     v("all", "sequence", &["items"]),
     v("repr", "sequence", &["x"]),
     v("type", "sequence", &["x"]),
+    v("isinstance", "sequence", &["x", "kind"]),
     // --- web (interactive pages; see docs/INTERACTIVE_WEB.md) ---
     b("on_click", "web", &["handler"]),
     b("on", "web", &["selector", "event", "handler"]),
@@ -119,6 +120,62 @@ const fn v(name: &'static str, category: &'static str, params: &'static [&'stati
         category,
         params,
         returns_value: true,
+    }
+}
+
+/// The built-in types `isinstance` can test against. `NoneType` is left out:
+/// Python spells that test `x is None`, and so do lessons.
+pub const ISINSTANCE_BUILTINS: &[&str] = &[
+    "int", "float", "str", "bool", "list", "tuple", "set", "dict",
+];
+
+/// One kind named in `isinstance`'s second argument.
+#[derive(Debug, Clone, PartialEq)]
+pub enum IsKind {
+    /// A built-in type, one of [`ISINSTANCE_BUILTINS`].
+    Builtin(&'static str),
+    /// A user class (matches its subclasses too).
+    Class(String),
+}
+
+/// Resolve `isinstance(x, kind)` at compile time. The kind must be a name the
+/// compiler knows (a built-in type or a user class) or a tuple of them, so the
+/// test never resolves a name at runtime (SUBSET_POLICY.md, the bright line).
+/// Shared by every backend so the refusals read the same everywhere.
+pub fn isinstance_kinds(
+    args: &[crate::ast::Expr],
+    is_class: impl Fn(&str) -> bool,
+) -> Result<Vec<IsKind>, String> {
+    use crate::ast::ExprKind;
+    if args.len() != 2 {
+        return Err(format!(
+            "isinstance() takes 2 arguments, the value and the kind to check, like `isinstance(x, int)` (this call gives {})",
+            args.len()
+        ));
+    }
+    let one = |e: &crate::ast::Expr| -> Result<IsKind, String> {
+        match &e.kind {
+            ExprKind::Name(n) => {
+                if is_class(n) {
+                    Ok(IsKind::Class(n.clone()))
+                } else if let Some(b) = ISINSTANCE_BUILTINS.iter().find(|b| **b == n.as_str()) {
+                    Ok(IsKind::Builtin(b))
+                } else {
+                    Err(format!(
+                        "isinstance(..., {n}): `{n}` isn't a kind of value. Use a class you wrote, or one of {}",
+                        ISINSTANCE_BUILTINS.join(", ")
+                    ))
+                }
+            }
+            _ => Err(
+                "isinstance's second argument names a kind of value: `int`, `str`, a class you wrote, or several in brackets like `(int, float)`"
+                    .to_string(),
+            ),
+        }
+    };
+    match &args[1].kind {
+        ExprKind::Tuple(items) if !items.is_empty() => items.iter().map(one).collect(),
+        _ => Ok(vec![one(&args[1])?]),
     }
 }
 

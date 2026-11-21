@@ -2316,6 +2316,28 @@ fn slot_of(obj: Value, attr_id: i32) -> i32 {
     unsafe { p2w_slot_of(rd(obj as usize + 8) as i32, attr_id) }
 }
 
+/// `isinstance(v, <built-in type>)`, 1 or 0. `kind` is the 1-based position in
+/// the compiler's `builtins::ISINSTANCE_BUILTINS`: 1 int, 2 float, 3 str,
+/// 4 bool, 5 list, 6 tuple, 7 set, 8 dict. As in CPython, a bool is an int,
+/// and a typed list (packed int/float array) is a list.
+#[unsafe(no_mangle)]
+pub extern "C" fn p2w_isinstance_builtin(v: Value, kind: i32) -> i32 {
+    let is_bool = v == V_TRUE || v == V_FALSE;
+    let tag = if is_heap(v) { obj_tag(v) } else { 0 };
+    let yes = match kind {
+        1 => is_int(v) || is_bool,
+        2 => tag == T_FLOAT,
+        3 => tag == T_STR,
+        4 => is_bool,
+        5 => matches!(tag, T_LIST | T_IARRAY | T_FARRAY),
+        6 => tag == T_TUPLE,
+        7 => tag == T_SET,
+        8 => tag == T_DICT,
+        _ => false,
+    };
+    yes as i32
+}
+
 /// The instance's class id, or -1 when `v` isn't an object — the generated
 /// method dispatchers switch on this (and fall back to the name-dispatched
 /// container methods for -1).
@@ -4499,6 +4521,33 @@ mod tests {
         let mut s = Vec::new();
         write_float(x, &mut |b| s.push(b));
         String::from_utf8(s).unwrap()
+    }
+
+    #[test]
+    fn isinstance_builtin_follows_cpython() {
+        // Kind codes: 1 int, 2 float, 3 str, 4 bool, 5 list, 6 tuple, 7 set, 8 dict.
+        let small = p2w_int(3);
+        let big = p2w_int(i32::MAX); // a boxed int is still an int
+        let f = p2w_float(2.5);
+        let s = unsafe { p2w_str(b"hi".as_ptr(), 2) };
+        let (l, t, st, d, ia) = (
+            p2w_list_new(),
+            p2w_tuple_new(),
+            p2w_set_new(),
+            p2w_dict_new(),
+            p2w_iarray_new(),
+        );
+        let yes = |v: Value, k: i32| p2w_isinstance_builtin(v, k) == 1;
+        assert!(yes(small, 1) && yes(big, 1) && !yes(small, 2) && !yes(small, 4));
+        assert!(yes(V_TRUE, 1) && yes(V_FALSE, 4) && !yes(V_NONE, 1));
+        assert!(yes(f, 2) && !yes(f, 1));
+        assert!(yes(s, 3) && !yes(s, 5));
+        assert!(yes(l, 5) && yes(ia, 5) && !yes(l, 6));
+        assert!(yes(t, 6) && yes(st, 7) && yes(d, 8) && !yes(d, 7));
+        assert!(!yes(small, 0) && !yes(small, 9));
+        for v in [big, f, s, l, t, st, d, ia] {
+            p2w_release(v);
+        }
     }
 
     #[test]

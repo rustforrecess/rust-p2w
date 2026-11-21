@@ -161,6 +161,7 @@ declare i32 @p2w_format(i32, i32, i32, i32, i32, i32)
 ; class instances (the object model; method dispatch is generated per module)
 declare i32 @p2w_obj_new(i32, i32, i32)
 declare i32 @p2w_class_id(i32)
+declare i32 @p2w_isinstance_builtin(i32, i32)
 declare i32 @p2w_getattr(i32, i32, i32)
 declare void @p2w_setattr(i32, i32, i32)
 declare i32 @p2w_slot_peek(i32, i32)
@@ -952,6 +953,30 @@ struct ClassTable {
 }
 
 impl ClassTable {
+    /// The ids of `class` and every class that inherits from it: what
+    /// `isinstance(x, class)` compares `p2w_class_id(x)` against.
+    fn self_and_subclass_ids(&self, class: &str) -> Vec<i32> {
+        let mut out = Vec::new();
+        for d in &self.decls {
+            let mut cur = Some(d.name.as_str());
+            for _ in 0..=self.decls.len() {
+                let Some(c) = cur else { break };
+                if c == class {
+                    if let Some(&id) = self.ids.get(&d.name) {
+                        out.push(id);
+                    }
+                    break;
+                }
+                cur = self
+                    .decls
+                    .iter()
+                    .find(|x| x.name == c)
+                    .and_then(|x| x.base.as_deref());
+            }
+        }
+        out
+    }
+
     /// Where `class.method` resolves: the OWNING class name and the method's
     /// parameter count (incl. self), walking the single-inheritance chain.
     /// Hop-capped so a base cycle can't loop (registration also rejects it).
@@ -3262,6 +3287,53 @@ impl<'a> FuncEmitter<'a> {
                 // dict() — empty mapping. dict(arg) isn't supported yet.
                 if name == "dict" && args.is_empty() {
                     return Ok((self.call_value("call i32 @p2w_dict_new()"), Repr::Boxed));
+                }
+                // isinstance(x, kind): kinds resolved here at compile time
+                // (builtins::isinstance_kinds); a class matches its subclasses
+                // by id, a built-in type by the runtime's tag test.
+                if name == "isinstance" {
+                    use crate::builtins::{ISINSTANCE_BUILTINS, IsKind};
+                    let kinds = crate::builtins::isinstance_kinds(args, |c| {
+                        self.classes.ids.contains_key(c)
+                    })
+                    .map_err(|m| format!("line {}: {m}", e.line))?;
+                    let (v, o) = self.expr_borrow(&args[0])?;
+                    let mut bits: Vec<String> = Vec::new();
+                    let mut cid: Option<String> = None;
+                    for k in &kinds {
+                        match k {
+                            IsKind::Builtin(b) => {
+                                let code =
+                                    ISINSTANCE_BUILTINS.iter().position(|x| x == b).unwrap() + 1;
+                                bits.push(self.call_value(&format!(
+                                    "call i32 @p2w_isinstance_builtin(i32 {v}, i32 {code})"
+                                )));
+                            }
+                            IsKind::Class(c) => {
+                                let id = match &cid {
+                                    Some(id) => id.clone(),
+                                    None => {
+                                        let id = self.call_value(&format!(
+                                            "call i32 @p2w_class_id(i32 {v})"
+                                        ));
+                                        cid = Some(id.clone());
+                                        id
+                                    }
+                                };
+                                for d in self.classes.self_and_subclass_ids(c) {
+                                    let eq = self.call_value(&format!("icmp eq i32 {id}, {d}"));
+                                    bits.push(self.call_value(&format!("zext i1 {eq} to i32")));
+                                }
+                            }
+                        }
+                    }
+                    let mut acc = "0".to_string();
+                    for b in bits {
+                        acc = self.call_value(&format!("or i32 {acc}, {b}"));
+                    }
+                    self.release_if_owned(&v, o);
+                    let r = self.call_value(&format!("call i32 @p2w_bool(i32 {acc})"));
+                    return Ok((r, Repr::Boxed));
                 }
                 // abs(x) / round(x[, n]) / sum(iterable) — one-argument numerics.
                 if name == "abs" && args.len() == 1 {
