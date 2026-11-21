@@ -15,17 +15,20 @@ beginner, true to school maths and industry, and never something to unlearn.
 ROS REP 103, as in `ROBOT.md` and `LOCALIZATION.md`:
 
 - **x forward, y left, z up**, right-handed;
-- **whole millimetres**;
-- **degrees, positive anticlockwise** looking down an axis from its positive
-  end (the right-hand rule: thumb along the axis, fingers curl positive).
+- **SI underneath** (metres, radians, seconds, as ROS does), with **the
+  student writing each value's unit**: `mm(600)`, `degrees(90)`, `ms(50)`
+  (`docs/UNITS.md`, decided 2026-11-21). A bare number where a distance or
+  angle is expected is a compile error ("`left(90)`: 90 what?");
+- **positive anticlockwise** looking down an axis from its positive end (the
+  right-hand rule: thumb along the axis, fingers curl positive).
 
 **2D is the floor seen from above:** x right, y up, angles anticlockwise
 from +x. That is the school coordinate plane (Common Core 5.G.A.1), the unit
 circle (HSF-TF.A.2), Python's `turtle` and a robot's map, all at once.
 
 Y-up engines (Three.js, Godot, glTF) and y-down screens convert inside the
-host; students never see another frame. Millimetres hold everywhere; a host's
-zoom decides how big one looks.
+host; students never see another frame. Units hold everywhere; a host's
+zoom decides how big a millimetre looks.
 
 **The starting pose is all zeros:** at the origin, facing +x, level. Every
 object starts there and every angle is measured from it.
@@ -37,9 +40,9 @@ each axis). Each axis has one move verb, one turn verb, and readings:
 
 | Axis | Move along it | Turn about it | Reading |
 |---|---|---|---|
-| **x** (forward) | `move_x(mm)` = `forward` / `back` | `rotate_x(deg)`: lean, right side down positive | `x`; `lean()` |
-| **y** (left) | `move_y(mm)` = `slide_left` / `slide_right` | `rotate_y(deg)`: nose **down** positive = `nose_down` / `nose_up` | `y`; `nose()` (up positive) |
-| **z** (up) | `move_z(mm)` = `up` / `down` | `rotate_z(deg)`: turn left positive = `left` / `right` | `z`; `heading()` |
+| **x** (forward) | `move_x(distance)` = `forward` / `back` | `rotate_x(angle)`: lean, right side down positive | `x`; `lean()` |
+| **y** (left) | `move_y(distance)` = `slide_left` / `slide_right` | `rotate_y(angle)`: nose **down** positive = `nose_down` / `nose_up` | `y`; `nose()` (up positive) |
+| **z** (up) | `move_z(distance)` = `up` / `down` | `rotate_z(angle)`: turn left positive = `left` / `right` | `z`; `heading()` |
 
 - **Verbs act on the object's own axes**, as a turtle's do: `move_x` goes
   the way it faces. At the starting pose its axes and the stage's coincide.
@@ -62,10 +65,10 @@ Read with no argument; some also set, as `turtle`'s `pencolor()` /
 
 | Reading | Means | Sets? |
 |---|---|---|
-| `x`, `y`, `z` | position in the stage, mm | yes, like `move_to` |
-| `heading()` / `heading(deg)` | direction, anticlockwise from +x | yes |
-| `nose()` | degrees the nose points above level | no |
-| `lean()` / `lean(deg)` | degrees leaning right | yes |
+| `x`, `y`, `z` | position in the stage, distances | yes, like `move_to` |
+| `heading()` / `heading(angle)` | direction, anticlockwise from +x | yes |
+| `nose()` | how far the nose points above level, an angle | no |
+| `lean()` / `lean(angle)` | how far it leans right, an angle | yes |
 
 **Why `nose()` is up-positive when `rotate_y` is nose-down-positive.** With z
 up, right-handed and anticlockwise heading, y must point left, and the
@@ -107,11 +110,11 @@ marker, as the turtle showed its arrowhead.
 
   ```python
   a = box(grid=True)
-  a.left(90)
-  a.nose_up(90)     # a ends facing up
+  a.left(degrees(90))
+  a.nose_up(degrees(90))     # a ends facing up
   b = box(grid=True)
-  b.nose_up(90)
-  b.left(90)        # b ends facing left, top toward the camera
+  b.nose_up(degrees(90))
+  b.left(degrees(90))        # b ends facing left, top toward the camera
   ```
 
 - **Smooth mode**, everything else: any angle, stored as a quaternion,
@@ -122,12 +125,17 @@ marker, as the turtle showed its arrowhead.
 
 ```python
 from stage3d import box, sphere, cylinder, cone, plane, label, line
+from units import mm, degrees, ms
 
-b = box(x=0, y=0, z=600, size=120, color="gold", label="1")
-s = sphere(z=300, size=80, color="#3080ff", opacity=0.5)
+b = box(z=mm(600), size=mm(120), color="gold", label="1")
+s = sphere(z=mm(300), size=mm(80), color="#3080ff", opacity=0.5)
 ```
 
-- Shapes are centred; `size` is a number or `(x, y, z)` in mm; cylinders and
+Every position, size and angle carries its unit (`docs/UNITS.md`); a
+position left out defaults to the origin. Where the casts are imported
+from (`units`, or `robot` as `UNITS.md` sketches) is open there.
+
+- Shapes are centred; `size` is a distance or `(x, y, z)` of distances; cylinders and
   cones stand along their own z.
 - `color` by name or hex, `opacity` 0.0–1.0, `label`, `visible`, `front`.
 - `line(a, b)`, `label(text, x, y, z)`, and `cylinder.between(a, b)` for
@@ -135,24 +143,26 @@ s = sphere(z=300, size=80, color="#3080ff", opacity=0.5)
 - `pos=(x, y, z)` is accepted as an alias for students arriving from VPython,
   whose friendliness (keyword arguments, defaults, a camera already set up)
   this borrows; not its `axis` or end-anchored cylinders.
-- Animation uses `every(ms, fn)`; the host redraws after each callback.
+- Animation uses `every(duration, fn)`, e.g. `every(ms(20), spin)`; the
+  host redraws after each callback.
 
 A binary tree, labelled with heap numbers. The default camera stands behind
 the origin looking along +x, so +y is on the left of the screen:
 
 ```python
 from stage3d import box, cylinder
+from units import mm, Distance
 
-def tree(n: int, y: int, z: int, spread: int, depth: int):
-    node = box(y=y, z=z, size=120, color="gold", label=str(n))
+def tree(n: int, y: Distance, z: Distance, spread: Distance, depth: int):
+    node = box(y=y, z=z, size=mm(120), color="gold", label=str(n))
     if depth > 0:
-        left = tree(2 * n, y + spread, z - 300, spread // 2, depth - 1)
-        right = tree(2 * n + 1, y - spread, z - 300, spread // 2, depth - 1)
-        cylinder.between(node, left, diameter=20, color="gray")
-        cylinder.between(node, right, diameter=20, color="gray")
+        left = tree(2 * n, y + spread, z - mm(300), spread / 2, depth - 1)
+        right = tree(2 * n + 1, y - spread, z - mm(300), spread / 2, depth - 1)
+        cylinder.between(node, left, diameter=mm(20), color="gray")
+        cylinder.between(node, right, diameter=mm(20), color="gray")
     return node
 
-tree(1, 0, 1200, 800, 3)
+tree(1, mm(0), mm(1200), mm(800), 3)
 ```
 
 ## Scene model: a glTF 2.0 subset
@@ -167,7 +177,10 @@ Look), from an IDE button, so no file capability is needed.
 ## Host commands
 
 Scalar-first (`HOST_INTERFACE.md` Rule 1), defined once in `src/hostmod.rs`
-like `robot`. The orientation maths runs on the program side; hosts only
+like `robot`. Distances cross as **integer millimetres** and angles inside
+finished rotations: an exact wire format, converted from the student's SI
+values at the boundary, so hosts never see units and students never see
+the wire format. The orientation maths runs on the program side; hosts only
 render.
 
 | Command | Arguments |
@@ -215,7 +228,7 @@ side, ideally as a p2w Python module (needs Python-written modules).
 1. Where the orientation maths lives: a p2w Python module (readable, one
    implementation) or the runtime plus WAT.
 2. The module's name, beside the 2D stage's.
-3. Does any early lesson need a `nose(deg)` setter?
+3. Does any early lesson need a `nose(angle)` setter?
 4. Grid positions in cells or snapped millimetres?
 5. Labels facing the camera, or fixed to a face?
 6. Colour names: CSS's 148, or a short list?

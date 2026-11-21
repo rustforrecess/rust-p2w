@@ -29,6 +29,35 @@ if d < inches(12):
     robot.set_motor(100, 100)
 ```
 
+## Decided 2026-11-21: SI, and the student writes the unit
+
+- **SI is the standard.** The base meaning of a distance is metres, of an
+  angle radians, of a duration seconds, as in ROS and physics. A value shown
+  with no other unit asked for displays in SI (`print(robot.distance(0))`
+  prints `0.3 m`); the student converts for display (`print(cm(d))`).
+  Storage stays exact underneath (distances in tenths of a millimetre, an
+  exact SI sub-unit, below); that is a representation, not a different
+  default.
+- **Units are required wherever a quantity is expected**: robot and stage
+  calls, `every`, `at`. A bare number there is a compile error in the
+  student's words: "`left(90)`: 90 what? Write `left(degrees(90))`." This
+  is what makes SI safe as the base: with bare numbers allowed, `left(90)`
+  would turn 90 *radians*, a silent mistake; required units turn it into a
+  message.
+- **The student writes the conversion**, one cast per quantity, the single
+  style this document already chose: `forward(mm(200))`, `left(degrees(90))`,
+  `every(ms(50), drive)`.
+- **Durations join the first units**: `seconds` and `ms`, so timers say what
+  they mean (`every(seconds(1), tick)`, `every(ms(50), drive)`).
+- **Plain numbers stay plain where nothing is measured**: counts, scores,
+  list indexes, and motor power as a percentage (`set_motor(50, 50)`), which
+  is a ratio, not a unit.
+- **A helper library for younger students** (planned): ready-made values and
+  friendlier names built on the same casts (a `QUARTER_TURN` that *is*
+  `degrees(90)`; blocks that insert the cast when a student picks "90
+  degrees" from a menu). It never gives a bare number a second meaning; it
+  only saves typing. Written in p2w Python once Python-written modules exist.
+
 ## Why
 
 - **Kids think "12 inches", not "12".** A bare `300` from a distance sensor
@@ -74,7 +103,8 @@ Two styles were considered and rejected in favour of one:
 - `print(d)` / `str(d)`: the number and the unit, `1.0 feet`.
 
 First units: `mm`, `cm`, `m`, `inches`, `feet` for distance; `degrees`,
-`radians` for angles.
+`radians` for angles; `seconds`, `ms` for durations (decided 2026-11-21,
+above).
 
 ### Exact where it can be
 

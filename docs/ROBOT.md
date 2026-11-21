@@ -72,7 +72,8 @@ ring, and say so about the student's own code.
 ## API (first slice)
 
 Units are for people, not physics: speed −100..100, distances in mm,
-angles in degrees.
+angles in degrees. (This is the built first slice; the decided direction is
+SI with units written by the student, see the planned change below.)
 
 | Call | Returns | Notes |
 |---|---|---|
@@ -90,6 +91,19 @@ angles in degrees.
 
 `read_ir` from the June draft is renamed `read_line`: "IR" now also means IR
 tag.
+
+**Planned change: units required (decided 2026-11-21, `docs/UNITS.md`).**
+The table above is what is built. The decided direction is SI underneath
+with the unit written by the student, so these calls change when the units
+work lands:
+
+| Built today | Planned |
+|---|---|
+| `robot.read_distance(n)` → `int` mm | `robot.distance(n)` → a distance (`if robot.distance(0) < mm(300):`) |
+| `robot.tilt()` → `float` degrees | an angle (`robot.tilt() >= degrees(150)`) |
+| `robot.TILTED_DEG`, `robot.FLIPPED_DEG` | gone: `robot.Tilt.FLIPPED` *is* `degrees(150)` |
+| `every(ms, fn)`, e.g. `every(50, drive)` | `every(duration, fn)`: `every(ms(50), drive)` or `every(seconds(0.05), drive)`; a bare number is a compile error |
+| speed −100..100 | unchanged: a percentage, not a unit |
 
 ### Measurements and states
 

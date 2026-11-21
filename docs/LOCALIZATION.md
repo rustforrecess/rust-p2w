@@ -78,8 +78,10 @@ ROS's REP 103 and REP 105 (from general knowledge; stable for years):
 - Orientation in messages is a quaternion; roll, pitch and yaw are for
   people.
 
-**p2w uses the same axes and directions, in millimetres and degrees**, so
-converting to ROS is unit scaling only. `sim.rs` already documents
+**p2w uses the same axes and directions, and SI units underneath** (metres,
+radians, seconds, as ROS does), with the student writing each value's unit
+(`mm(200)`, `degrees(90)`; `docs/UNITS.md`, decided 2026-11-21). So
+converting to ROS is no conversion at all. `sim.rs` already documents
 `heading_deg` as turning anticlockwise from facing +x. Students see angles,
 not quaternions (an advanced lesson later). The `odom`/`map` split is a
 ready-made lesson: "your gyro says you're here, the camera says you're
@@ -89,14 +91,14 @@ there".
 
 | Call | What | Source |
 |---|---|---|
-| `robot.position()` | offset from the base: x, y in mm | the fused estimate |
-| `robot.heading()` | yaw in degrees, counter-clockwise from +x | gyro, corrected by the camera or compass |
+| `robot.position()` | offset from the base: x, y as distances | the fused estimate |
+| `robot.heading()` | yaw as an angle, counter-clockwise from +x | gyro, corrected by the camera or compass |
 | `robot.tilt()` / `tilt_state()` | how far from upright; LEVEL/TILTED/FLIPPED | IMU (exists) |
 | `robot.roll()`, `robot.pitch()` | lean direction, for lessons that need it | IMU |
-| `robot.turn_rate()` | degrees per second | gyro |
+| `robot.turn_rate()` | an angle per second (a rate; a later unit) | gyro |
 | `robot.on_bump(fn)` | a collision: an acceleration spike | accelerometer |
 | `robot.gyro_rate()`, `robot.accel_angle()` | the raw readings, so students can write their own filter | IMU |
-| `robot.uncertainty()` | how sure `position()` is, in mm | the fused estimate |
+| `robot.uncertainty()` | how sure `position()` is, as a distance | the fused estimate |
 
 **Tilt is not a fourth angle**: it is derived from roll and pitch (how far
 from upright, whichever way). It stays the right call for games; roll and
