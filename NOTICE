@@ -151,6 +151,30 @@ nothing here depends on those licenses since no code is used.
      technique is long-published region work (Tofte-Talpin, ML Kit, Cyclone,
      escape analysis), cited in docs/SHELVES.md.
 
+10. PyMCU — https://github.com/PyMCU/PyMCU (docs: https://docs.pymcu.org) — MIT
+   - A statically typed Python subset compiled to bare-metal firmware. Its
+     public documentation (language reference, limitations, language
+     oracle) influences planned work: the oracle's probe headers (`expect:
+     match`, `expect: refuse <diagnostic>`, `expect: divergence <doc>`, and
+     strictly expected failures for tracked bugs) as a model for refusal and
+     divergence probes beside ours; read-only dict and set literals compiled
+     to lookup tables (docs/DYNAMISM.md, closed-world resolution); a runtime
+     choice among string literals stored as a small interned id; fixed-
+     capacity containers as a heap-free option (docs/SHELVES.md, strict
+     level); scalar tagged unions with a fixed member limit; and specializing
+     a function at its call sites. Documentation only; the source was NOT
+     read.
+
+11. Monty (Pydantic) — https://github.com/pydantic/monty — MIT
+   - A Rust sandbox interpreter for a Python subset, for AI-written code. Its
+     public README and subset documentation influence planned work: a host
+     reached only through functions passed in, which matches and confirms
+     the capability model (HOST_INTERFACE.md) and the compiler-as-agent-
+     sandbox decision; resource limits and snapshots as references for
+     bounded snippets (docs/DYNAMISM.md) and step-back debugging; and one
+     page per feature recording every divergence from CPython, as a format
+     for docs/PYTHON_COMPAT.md. Documentation only; the source was NOT read.
+
 ================================================================================
 libm (rust-lang) — MIT License
 ================================================================================
