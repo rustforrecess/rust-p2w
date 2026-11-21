@@ -119,6 +119,10 @@ independently first.
 **Today:** no exceptions (a known gap). For an automation, network and JSON
 failures are the normal case, so this comes before anything networked.
 
+**Status: for review.** `SUBSET_POLICY.md` recorded exceptions as blocked at
+gate 1; its section "Reopened 2026-11-21" argues this proposal through all
+four gates, with open questions. No compiler code until that is reviewed.
+
 **Proposal: `try` / `except`**, a CPython-faithful subset, not a
 result-value convention (which would teach a pattern students never see in
 Python):

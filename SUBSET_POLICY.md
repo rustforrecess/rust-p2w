@@ -144,6 +144,113 @@ Not decided — a `result` needs somewhere to put the error, and Python has no
 CPython shim. But it is the first proposal that gets past the gate that has
 been stopping this. See `PRIOR-ART-TYPES.md`.
 
+#### Reopened 2026-11-21: the case for `try` / `except` — FOR REVIEW
+
+**Status: an argument, not a decision. No compiler code until reviewed.**
+`docs/AUTOMATION.md` (piece 4) proposes CPython-faithful `try` / `except`
+and rejects a result-value convention, without engaging the verdict above.
+This is the engagement. Two things changed since that verdict: a named
+lesson now needs error handling, and there is a lowering for the board that
+uses no unwinder.
+
+**Gate 1, both targets.** The objection was unwinding on the Pico: cleanup
+paths and unwind tables on the target with least room. The proposal
+lowers differently per backend, with one meaning:
+
+- **Browser (WASM-GC):** WebAssembly's own exceptions (`throw`,
+  `try_table`, `exnref`; Wasm 3.0; Chrome 137, Firefox 131, Safari 18.4 per
+  web-features data, recorded in `docs/COMPUTE.md`; wasmtime 50 has
+  `Config::wasm_exceptions`). GC values need no cleanup, so unwinding is
+  free here, as the verdict already said. Today each `$raise_*` helper
+  prints and traps; it would `throw` instead.
+- **Native and the Pico: no unwinder, no unwind tables.** An error is a
+  *pending-error flag* plus a sentinel return, the pattern of CPython's own
+  C API (NULL plus the thread's error indicator) and of PyMCU's error
+  register. The runtime's trap calls (about 130 in `runtime/src/lib.rs`,
+  through `trap` / `trap_msg` / `trap_fmt`) set the pending error and return the sentinel
+  instead of halting; compiled code tests the flag after each call that can
+  raise and, if set, jumps to the enclosing handler or **leaves the
+  function through the same exit releases `return` already uses**
+  (`emit_exit_releases` in `src/llvm.rs`). So the cleanup the verdict
+  feared is code the native backend already emits for every early
+  `return`. The cost is a compare-and-branch after each call that can
+  raise. That is size on the Pico, and it must be **measured** (the
+  `heading` and robot programs in `tools/pico_build.sh`, before and after)
+  before this passes.
+- **The Stepper** (`src/debug.rs`) interprets the AST, so a handler is a
+  frame-unwinding loop in Rust.
+- **Rejected for the board: `setjmp` / `longjmp`.** It needs no tables but
+  skips the reference-count releases between the raise and the handler, so
+  every caught error would leak. Error returns cost size; `longjmp` costs
+  memory correctness.
+
+It is not the rejected middle option: errors **propagate** through calls,
+exactly as in CPython, on every target.
+
+**Gate 2, the capability proof.** Unaffected: no name is resolved at
+runtime. An `except` names a class the compiler knows.
+
+**Gate 3, the error message.** The verdict's pedagogy point stands: a
+`result` cannot be silently ignored, and `except: pass` exists to make
+errors vanish. So the subset **refuses** what CPython allows but students
+misuse:
+
+- a bare `except:` → "Which error do you expect here? Write `except
+  OSError:` (or the error you mean), so other mistakes still show up."
+- an `except` whose whole body is `pass` → "If this goes wrong, your
+  program will carry on as if it worked. Show a message, or retry."
+
+Both are refusals of valid Python, so the invariant holds (every p2w
+program is still valid Python).
+
+**Gate 4, a lesson impossible without it.** The verdict found this weak,
+since "failed network call mostly does not exist in this subset". The
+automation hub makes it exist: a classroom display that fetches JSON every
+ten minutes must show "offline" instead of stopping when the Wi-Fi drops,
+and must survive a broken reply. Without `try`, the only alternatives are
+a `result` convention no Python student meets again, or a host API that
+never fails (which hides the lesson).
+
+**Why `try` / `except` rather than `result<T, E>`:** it is the Python every
+student meets later, it runs unchanged in CPython with no shim, and JSON
+parsing (`json.loads` raising `json.JSONDecodeError`) is defined in those
+terms. `result` stays possible later as a Tier 3 addition; it does not
+compete with this.
+
+**The first slice** (smallest that serves the hub):
+
+- `try` / `except Name [as e]` (one or several clauses, and a tuple of
+  classes) / `else` / `finally`; `raise Name(message)` and bare `raise`
+  inside a handler.
+- Built-in exception classes only, with CPython's hierarchy so `except
+  ValueError` catches `json.JSONDecodeError` and `except OSError` catches
+  `ConnectionError` and `TimeoutError`. No user-defined exception classes.
+- Every runtime error in the **Python layer** of `ERROR_CODES.md` becomes
+  catchable as the CPython class that layer already records. Errors in the
+  p2w layer (`int-overflow`: CPython's integers do not overflow) and
+  internal errors stay uncatchable, since no CPython program could catch
+  them; see question 6.
+- An uncaught error behaves exactly as today: the kid message and code,
+  then stop.
+
+**Questions for the reviewer:**
+
+1. Is the pending-error flag right for the board, or does a cheaper scheme
+   exist (a reserved `Value` tag as the sentinel, checking only after calls
+   the compiler cannot prove infallible)?
+2. Can the type checker prove calls infallible, to remove most checks?
+   Arithmetic on proven `int`s still overflows (`int-overflow`), so few
+   calls are free.
+3. `finally` with a `return` inside it, and `return` inside `try`: CPython's
+   rules are subtle. Include `finally` in the first slice, or defer?
+4. Wasm exceptions in the GC backend: `exnref` everywhere, or only inside
+   `try` regions?
+5. The interaction with reuse analysis (`reuse.rs`) and shelves
+   (`docs/SHELVES.md`) when an error leaves a region early.
+6. Should `int-overflow` stay uncatchable (it is the subset's limit, not
+   the program's mistake), or be catchable as `OverflowError`, which
+   CPython raises for floats but never for `int`?
+
 ### First-class functions — passes, and is aligned; the monomorphic case SHIPPED
 
 Passed all four gates. More usefully, it **pulled in the same direction as the
