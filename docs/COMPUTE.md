@@ -202,6 +202,76 @@ network), with form 2 kept for genuine events (sensors, timers).
 **Status: likely direction, for review (2026-11-20). Not decided.** Written
 up for a Fable review of the pattern before anything is built.
 
+### What students see
+
+Two ideas and three rules. Everything else in this section is how the
+compiler keeps them true, and stays invisible unless a student asks (then
+§ How does this work? answers in the same words).
+
+**Idea 1: hand out the work.**
+
+```python
+results = compute.map(check_sample, samples)
+```
+
+Like handing out worksheets: each helper gets **their own copy** of one
+item, works alone, and hands back an answer; the answers come back **in the
+order you handed them out**. The student never chooses the helpers; the IDE
+says afterwards where the work went ("ran on 4 helpers").
+
+| Rule | In student words | What it is |
+|---|---|---|
+| 1 | **Helpers work quietly**: no `print`, no `input`, no changing shared things; just **return** the answer | a pure function |
+| 2 | **Hand over data, not things**: numbers, words, lists of numbers; not objects that hold other objects | sendable types |
+| 3 | **Answers come back in order** | a deterministic `map` |
+
+Errors speak the same language: "`check_sample` can't be a helper's job: it
+prints. Helpers work quietly, so return the answer and print it afterwards."
+
+**Idea 2 (a later level): shared boards**, only two kinds, both safe by
+construction:
+
+- **A read-only board**: everyone can look, nobody can write (the maze's
+  map, a lookup table).
+- **A tick-only checklist**: anyone can tick a box, nobody can untick one,
+  so it doesn't matter who got there first and the answer is always the
+  same. Robots exploring a maze together share a checklist of visited
+  squares: graph search, told as a story.
+
+**The ladder:**
+
+| Level | Idea | Students already know it from |
+|---|---|---|
+| 1 | Events: many things happening (`every`, `on_tilt`) | Scratch's "when I receive" |
+| 2 | Hand out the work: `compute.map` and the three rules | worksheets and helpers |
+| 3 | Shared boards: read-only and tick-only | a class map, a sign-up sheet |
+| 4 | Explicit helpers and messages: pools, queues, where it ran, costs | older students, robotics clubs |
+
+In one sentence: **hand out copies, helpers work quietly, answers come back
+in order; share only boards you can read or tick.**
+
+### How does this work? (for a student who asks)
+
+Every mechanism below has a short version in the same picture (helpers,
+shelves from `docs/SHELVES.md`, boards), so any part can be opened up
+without changing the story. Not all of it is easy; all of it is
+explainable.
+
+| Question | The short answer | The real thing (below) |
+|---|---|---|
+| Who are the helpers? | Whatever the computer has: other cores in the chip, a graphics chip, an AI chip, or another computer in the room. Your program is the same either way. | workers, GPU, NPU, iroh |
+| Why can't helpers print? | If four helpers printed at once, the lines would come out jumbled and in a different order every time. Returning answers keeps them tidy and in order. | pure functions, deterministic `map` |
+| Why "data, not things"? | A number fits on a worksheet. A robot object holds links to other objects (its sensors, its team), and a link means nothing on another helper's desk. | sendable types |
+| Isn't copying slow? | Not when the data sits together on one shelf: copying is one photocopy of the page. It's slow when things are scattered with notes pointing everywhere, so the compiler keeps data together. | flat values, shelves |
+| Does it always copy? | No. If you never use something again after handing it out, the computer just gives it away instead of copying. | move when unique |
+| What happens to a helper's scratch paper? | Each helper writes on their own shelf. When everyone's done, their shelves are added to yours in one go, so the answers don't need copying back. | child shelves, merged at the join |
+| Why can't everyone write on one shared board? | Two helpers writing in the same spot at the same moment would scribble over each other, and the result would change from run to run. That mistake is called a **race**, and it's one of the hardest bugs in programming. | data races |
+| Then why is the tick-only checklist allowed? | Ticking a box that's already ticked changes nothing, and nobody can untick. So whatever order helpers tick in, the finished checklist is the same. | monotonic (LVars) |
+| How does the checklist go so fast? | A computer stores 64 checkboxes in one number and can check all 64 in a single step, like reading a whole row at a glance. | bit-parallel search |
+| Why does the graph live in two lists? | Instead of every square holding notes about its neighbours, all neighbours are written in one long list, with a second list saying where each square's part starts. Reading straight down a list is much faster than following notes. | CSR layout |
+| Why does where it ran matter? | A graphics chip is fast at the same maths on lots of numbers; another computer is far away but has its own cores. The computer picks; the IDE tells you what it picked and why. | tiers, glass box |
+| Is the answer ever different on a GPU? | No. Your one-loop version is the right answer, and the others must match it exactly. (The only exception is AI chips, which round numbers, and you have to ask for them.) | reference loop, exactness |
+
 ### The problem
 
 One standard for running work in parallel, the same for student programs on
@@ -556,6 +626,9 @@ the type-error one.
    with the explicit pool and queues kept for advanced work?
 9. Monotonic shelves: which shapes to offer first (a bitset only OR-ed, a
    maximum, a growing set)?
+10. The student model (§ What students see): are two ideas and three rules
+    the right surface, and does every row of § How does this work? hold up
+    as the machinery is built?
 
 ## Plan
 
