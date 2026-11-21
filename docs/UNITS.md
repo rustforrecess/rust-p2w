@@ -17,7 +17,7 @@ measures.
 
 ```python
 import robot
-from robot import inches, feet, cm
+from units import inches, feet, cm
 
 d = robot.distance(0)        # a distance
 print(feet(d))               # 0.98 feet
@@ -47,6 +47,9 @@ if d < inches(12):
 - **The student writes the conversion**, one cast per quantity, the single
   style this document already chose: `forward(mm(200))`, `left(degrees(90))`,
   `every(ms(50), drive)`.
+- **The casts live in a `units` module** (`from units import mm, degrees,
+  ms`), shared by the robot, the stage, timers and anything else that
+  measures, rather than in `robot`, where the first sketch put them.
 - **Durations join the first units**: `seconds` and `ms`, so timers say what
   they mean (`every(seconds(1), tick)`, `every(ms(50), drive)`).
 - **Plain numbers stay plain where nothing is measured**: counts, scores,

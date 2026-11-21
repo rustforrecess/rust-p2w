@@ -131,9 +131,9 @@ b = box(z=mm(600), size=mm(120), color="gold", label="1")
 s = sphere(z=mm(300), size=mm(80), color="#3080ff", opacity=0.5)
 ```
 
-Every position, size and angle carries its unit (`docs/UNITS.md`); a
-position left out defaults to the origin. Where the casts are imported
-from (`units`, or `robot` as `UNITS.md` sketches) is open there.
+Every position, size and angle carries its unit; the casts come from the
+`units` module (`docs/UNITS.md`). A position left out defaults to the
+origin.
 
 - Shapes are centred; `size` is a distance or `(x, y, z)` of distances; cylinders and
   cones stand along their own z.
