@@ -29,6 +29,7 @@
 //! `sequent`'s `json.rs`: dependency-free emission with the contract pinned by
 //! tests. The mess lives here in the binary, not in the library.
 
+use rust_p2w::codes::{family_code, lint_code};
 use std::io::Read;
 
 fn main() {
@@ -221,14 +222,12 @@ fn check(source: &str, mojo: bool) -> Report {
     if let Err(e) = &compile {
         let mut it = String::from("{");
         push_field(&mut it, "severity", &json_str("error"), true);
+        push_field(&mut it, "source", &json_str("p2w"), false);
         // The specific key when the diagnostic has one (promoted type
         // rules), else the family code — and the ladder that goes with it.
-        push_field(
-            &mut it,
-            "code",
-            &json_str(e.code.unwrap_or(error_code(e.kind))),
-            false,
-        );
+        let code = e.code.unwrap_or(family_code(e.kind));
+        push_field(&mut it, "code", &json_str(code), false);
+        push_number(&mut it, code);
         match e.code.and_then(rust_p2w::error_scaffold) {
             Some(s) => {
                 let ladder = format!(
@@ -265,7 +264,10 @@ fn check(source: &str, mojo: bool) -> Report {
     for l in rust_p2w::lints(source) {
         let mut it = String::from("{");
         push_field(&mut it, "severity", &json_str("warning"), true);
-        push_field(&mut it, "code", &json_str(&lint_code(l.kind)), false);
+        push_field(&mut it, "source", &json_str("p2w"), false);
+        let code = lint_code(l.kind);
+        push_field(&mut it, "code", &json_str(&code), false);
+        push_number(&mut it, &code);
         push_field(&mut it, "message", &json_str(&l.message), false);
         push_field(&mut it, "line", &l.line.to_string(), false);
         let (a, b) = l.span;
@@ -299,7 +301,9 @@ fn check(source: &str, mojo: bool) -> Report {
     {
         let mut it = String::from("{");
         push_field(&mut it, "severity", &json_str("advice"), true);
+        push_field(&mut it, "source", &json_str("p2w"), false);
         push_field(&mut it, "code", &json_str(f.code), false);
+        push_number(&mut it, f.code);
         push_field(&mut it, "message", &json_str(&f.message), false);
         push_field(&mut it, "line", &f.line.to_string(), false);
         let (a, b) = f.span;
@@ -397,35 +401,14 @@ fn concept_array(source: &str) -> String {
 
 /// Stable machine codes. Deliberately not the human headline — consumers
 /// match on these, humans read `message`.
-fn error_code(k: rust_p2w::ErrorKind) -> &'static str {
-    match k {
-        rust_p2w::ErrorKind::Syntax => "syntax",
-        rust_p2w::ErrorKind::Name => "name",
-        rust_p2w::ErrorKind::Type => "type",
-        rust_p2w::ErrorKind::Attribute => "attribute",
-        rust_p2w::ErrorKind::Import => "import",
-        rust_p2w::ErrorKind::Value => "value",
-        rust_p2w::ErrorKind::Index => "index",
-        rust_p2w::ErrorKind::NotSupported => "not-supported",
+/// A diagnostic's stable number from the registry (`rust_p2w::codes`), or
+/// `null` for a code that isn't registered (the registry tests make that a
+/// bug, not a normal case).
+fn push_number(it: &mut String, code: &str) {
+    match rust_p2w::codes::number(code) {
+        Some(n) => push_field(it, "number", &n.to_string(), false),
+        None => push_field(it, "number", "null", false),
     }
-}
-
-fn lint_code(k: rust_p2w::LintKind) -> String {
-    // Derived from the debug name so a new LintKind cannot silently ship
-    // without a code: `MutableDefault` -> `mutable_default`.
-    let name = format!("{k:?}");
-    let mut out = String::with_capacity(name.len() + 4);
-    for (i, ch) in name.chars().enumerate() {
-        if ch.is_uppercase() {
-            if i > 0 {
-                out.push('_');
-            }
-            out.extend(ch.to_lowercase());
-        } else {
-            out.push(ch);
-        }
-    }
-    out
 }
 
 /// `[]` when empty, otherwise one item per line. A stable empty form matters:

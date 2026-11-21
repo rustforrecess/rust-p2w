@@ -40,6 +40,7 @@ That is deliberate: hand-written descriptions of behaviour rot.
 P2W_BLESS=1 cargo test --test semantics           # RUNTIME_SEMANTICS.md
 P2W_BLESS=1 cargo test --test upstream_gap        # UPSTREAM_GAP.md (feature probes)
 P2W_DIFF=1 P2W_BLESS=1 cargo test --test backend_diff   # BACKEND_DIVERGENCE.md (~6 min, needs clang)
+P2W_BLESS=1 cargo test --test error_codes         # ERROR_CODES.md (from src/codes.rs)
 ```
 
 A diff in any of them is a change to the language. Read it before blessing.

@@ -1,0 +1,94 @@
+# Diagnostic codes
+
+Generated from `src/codes.rs` by `P2W_BLESS=1 cargo test --test error_codes`. Do not edit by hand.
+
+Every diagnostic p2w emits has a stable string **code** (the identity: what the IDE, the kid messages, evidence and the error corpus key on) and a stable **number** (a compact form, for a microcontroller printing `E101` for the host to expand). Both are append-only: once shipped, neither changes nor is reused.
+
+The **layer** says how a diagnostic relates to CPython, which is what makes codes shareable with other Python-subset tools: a `Python` code means the exception CPython raises for the same program, a refusal is valid Python this subset doesn't run, and `p2w only` covers its own checks and teaching warnings.
+
+`p2w check` reports each diagnostic with `source`, `code` and `number`.
+
+## Error families (compile errors without a more specific code)
+
+| number | code | layer |
+|---|---|---|
+| 1 | `syntax` | `SyntaxError` (as CPython) |
+| 2 | `name` | `NameError` (as CPython) |
+| 3 | `type` | `TypeError` (as CPython) |
+| 4 | `attribute` | `AttributeError` (as CPython) |
+| 5 | `import` | `ModuleNotFoundError` (as CPython) |
+| 6 | `value` | `ValueError` (as CPython) |
+| 7 | `index` | `IndexError` (as CPython) |
+| 8 | `not-supported` | subset refusal (CPython accepts) |
+
+## Runtime messages (`src/messages.rs`)
+
+| number | code | layer | message |
+|---|---|---|---|
+| 101 | `name.use-before-assign` | `NameError` (as CPython) | `NameError: a variable was used before it was given a value` |
+| 102 | `type.expected-number` | `TypeError` (as CPython) | `TypeError: expected a number, got '{type}'` |
+| 103 | `type.no-len` | `TypeError` (as CPython) | `TypeError: object of type '{type}' has no len()` |
+| 104 | `type.not-subscriptable` | `TypeError` (as CPython) | `TypeError: '{type}' object is not subscriptable` |
+| 105 | `type.no-item-assign` | `TypeError` (as CPython) | `TypeError: '{type}' object does not support item assignment` |
+| 106 | `type.arg-not-iterable` | `TypeError` (as CPython) | `TypeError: argument of type '{type}' is not iterable` |
+| 107 | `type.in-string-left-operand` | `TypeError` (as CPython) | `TypeError: 'in <string>' requires string as left operand, not '{type}'` |
+| 108 | `type.str-unsupported` | subset refusal (CPython accepts) | `TypeError: str() of '{type}' values isn't supported yet` |
+| 109 | `type.unhashable` | `TypeError` (as CPython) | `TypeError: unhashable type: '{type}' (a set can't contain it — use a tuple)` |
+| 110 | `type.for-not-iterable` | `TypeError` (as CPython) | `TypeError: a '{type}' is one single value, so a for loop has nothing to go through. A loop needs a list, some text, a dict or a set — or use range(n) to count.` |
+| 111 | `type.method-as-value` | subset refusal (CPython accepts) | `TypeError: method '{name}' can't be used as a value yet (call it with parentheses)` |
+| 112 | `type.set-op` | `TypeError` (as CPython) | `TypeError: unsupported operand type for a set operation (both sides must be sets)` |
+| 113 | `type.method-arity` | `TypeError` (as CPython) | `TypeError: method called with the wrong number of arguments` |
+| 114 | `type.pow-fractional` | subset refusal (CPython accepts) | `TypeError: ** can raise to a whole number, or to 0.5 — a square root, which the machine does in one step. Other fractional powers need a maths library this program does not have; try math.sqrt() or a whole-number power.` |
+| 115 | `attr.missing` | `AttributeError` (as CPython) | `AttributeError: '{type}' object has no attribute '{name}'` |
+| 116 | `attr.no-append` | `AttributeError` (as CPython) | `AttributeError: '{type}' object has no attribute 'append'` |
+| 117 | `attr.not-found` | `AttributeError` (as CPython) | `AttributeError: this object has no attribute with that name` |
+| 118 | `attr.not-object` | `AttributeError` (as CPython) | `AttributeError: a '{type}' value has no attributes` |
+| 119 | `attr.no-slot` | `AttributeError` (as CPython) | `AttributeError: this object has no attribute with that name to set` |
+| 120 | `attr.slot-range` | internal (a bug, not a mistake) | `internal error: attribute slot out of range` |
+| 121 | `index.out-of-range` | `IndexError` (as CPython) | `IndexError: {seq} index out of range` |
+| 122 | `index.choice-empty` | `IndexError` (as CPython) | `IndexError: cannot choose from an empty sequence` |
+| 123 | `key.missing` | `KeyError` (as CPython) | `KeyError: {key}` |
+| 124 | `value.int-parse` | `ValueError` (as CPython) | `ValueError: invalid literal for int() with base 10: '{text}'` |
+| 125 | `value.float-parse` | `ValueError` (as CPython) | `ValueError: could not convert string to float: '{text}'` |
+| 126 | `value.not-in-sequence` | `ValueError` (as CPython) | `ValueError: value is not in the sequence` |
+| 127 | `value.empty-sequence` | `ValueError` (as CPython) | `ValueError: arg is an empty sequence` |
+| 128 | `value.unpack-count` | `ValueError` (as CPython) | `ValueError: wrong number of values to unpack` |
+| 129 | `value.slice-step-zero` | `ValueError` (as CPython) | `ValueError: slice step cannot be zero` |
+| 130 | `value.randint-order` | `ValueError` (as CPython) | `ValueError: randint(a, b) needs a <= b — the low end first` |
+| 131 | `arith.zero-division` | `ZeroDivisionError` (as CPython) | `ZeroDivisionError: division by zero` |
+| 132 | `file.not-found` | `FileNotFoundError` (as CPython) | `FileNotFoundError: can't open '{name}' — it isn't one of this program's available files` |
+| 133 | `arith.int-overflow` | p2w only | `OverflowError: this calculation went outside the range of whole numbers we can store (-2147483648 to 2147483647)` |
+
+## Type-checker codes (`src/check.rs`)
+
+| number | code | layer |
+|---|---|---|
+| 201 | `type.str-plus-number` | `TypeError` (as CPython) |
+| 202 | `type.str-in-arithmetic` | `TypeError` (as CPython) |
+| 203 | `type.calling-a-value` | `TypeError` (as CPython) |
+| 204 | `type.indexing-a-single-value` | `TypeError` (as CPython) |
+| 205 | `type.len-of-single-value` | `TypeError` (as CPython) |
+| 206 | `type.for-over-single-value` | `TypeError` (as CPython) |
+| 207 | `type.comparing-text-with-number` | `TypeError` (as CPython) |
+| 208 | `type.annotation-contradicted` | p2w only |
+| 209 | `type.return-contradicts-signature` | p2w only |
+| 210 | `type.argument-contradicts-signature` | p2w only |
+| 211 | `type.missing-return` | p2w only |
+
+## Teaching lints (warnings, never gates)
+
+| number | code | layer |
+|---|---|---|
+| 301 | `typo` | p2w only |
+| 302 | `undefined_name` | p2w only |
+| 303 | `type_churn` | p2w only |
+| 304 | `unused_local` | p2w only |
+| 305 | `mutable_default` | p2w only |
+| 306 | `unreachable_code` | p2w only |
+| 307 | `shadowed_builtin` | p2w only |
+| 308 | `self_comparison` | p2w only |
+| 309 | `string_length_meaning` | p2w only |
+| 310 | `component_unclean` | p2w only |
+| 311 | `variant_missing_method` | p2w only |
+| 312 | `implicit_declaration` | p2w only |
+| 313 | `unbound_local` | p2w only |

@@ -32,6 +32,7 @@ mod blockly;
 mod builtins;
 mod check;
 mod codegen;
+pub mod codes;
 mod component;
 mod debug;
 mod emit;

@@ -2791,6 +2791,46 @@ pub enum LintKind {
     UnboundLocal,
 }
 
+impl LintKind {
+    /// Every lint kind, so the code registry (`codes.rs`) can check each has a
+    /// stable number. `_exhaustive` stops this list going stale: adding a
+    /// variant without listing it here fails to compile.
+    pub const ALL: &[LintKind] = &[
+        LintKind::Typo,
+        LintKind::UndefinedName,
+        LintKind::TypeChurn,
+        LintKind::UnusedLocal,
+        LintKind::MutableDefault,
+        LintKind::UnreachableCode,
+        LintKind::ShadowedBuiltin,
+        LintKind::SelfComparison,
+        LintKind::StringLengthMeaning,
+        LintKind::ComponentUnclean,
+        LintKind::VariantMissingMethod,
+        LintKind::ImplicitDeclaration,
+        LintKind::UnboundLocal,
+    ];
+}
+
+#[allow(dead_code)]
+fn _exhaustive(k: LintKind) -> usize {
+    match k {
+        LintKind::Typo => 0,
+        LintKind::UndefinedName => 1,
+        LintKind::TypeChurn => 2,
+        LintKind::UnusedLocal => 3,
+        LintKind::MutableDefault => 4,
+        LintKind::UnreachableCode => 5,
+        LintKind::ShadowedBuiltin => 6,
+        LintKind::SelfComparison => 7,
+        LintKind::StringLengthMeaning => 8,
+        LintKind::ComponentUnclean => 9,
+        LintKind::VariantMissingMethod => 10,
+        LintKind::ImplicitDeclaration => 11,
+        LintKind::UnboundLocal => 12,
+    }
+}
+
 /// A fading hint ladder for a concept-bearing lint. Rungs are least-help-first;
 /// the student stops at whichever they can solve from.
 #[derive(Debug, Clone, Copy)]
