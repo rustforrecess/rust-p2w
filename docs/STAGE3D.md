@@ -171,8 +171,10 @@ Nodes with position, rotation (quaternion) and scale; children for
 `group()`; base colour and opacity (`alphaMode: BLEND` below 1.0); lines as
 `LINES` primitives. glTF has no primitive shapes, so export tessellates them
 and records the shape, label and `between` endpoints in `extras`, marked as
-ours. Exports `.gltf` (Blender, Godot, Three.js) and `.usdz` (iPhone AR Quick
-Look), from an IDE button, so no file capability is needed.
+ours. Exports `.gltf` (Blender, Godot, Three.js), `.usdz` (iPhone AR Quick
+Look) and `.3mf` / `.stl` (3D printing; lines and labels left out, since a
+printer needs closed solids), from an IDE button, so no file capability is
+needed.
 
 ## Host commands
 
@@ -200,10 +202,61 @@ render.
 The stand-in host records commands instead of drawing, so a scene is a
 command log that probes compare across backends.
 
-**Hosts convert with glTF's mapping** (y up, +Z forward, +X left, metres):
-stage x → Z, y → X, z → Y, mm ÷ 1000; quaternion (w, x, y, z) → (y, z, x, w).
-Three.js (web IDE), godot-p2w (`C:\Code\CS Club\godot-p2w`) and later Swift
-all use it.
+### One frame, every host
+
+Students see one frame everywhere: robots, games, AR, VR, 3D modelling and
+3D printing. Every engine, device and file format sits behind a host that
+converts once, with one of only two tables:
+
+| Host | Native frame | Conversion |
+|---|---|---|
+| Real and simulated robots (ROS, Gazebo, Isaac Sim), the Pico's IMU | REP 103 (z up, x forward) | none |
+| 3D printing (`.3mf`, `.stl`, slicers), Blender | z up, front toward you (−Y) | **the making table** below |
+| Three.js (web IDE), Godot (`godot-p2w`), WebXR and OpenXR (VR/AR), ARKit, `.gltf` and `.usdz` export | y up | **the glTF table** below |
+
+**The making table** (z up, front −Y, millimetres): stage x → −Y, y → X,
+z → Z, a quarter turn about the vertical. It puts a model's front toward the
+person at the printer, matches 3MF's frame (right-handed; origin at the
+bed's bottom-front-left; X right, Y back, Z up; the bed at z = 0; 3MF Core
+1.4.0 §3) and is exactly what Blender produces when it imports our glTF, so
+the two routes agree (checked: glTF table then Blender's importer equals
+this table).
+
+**3D printing export:** **`.3mf`** first, because it declares its units
+(`unit="millimeter"`, the default), so a 50 mm part prints at 50 mm.
+`.stl` stores no units at all and every slicer assumes millimetres, so STL
+export always writes millimetres. Either way the export lifts the model so
+its lowest point sits on the bed (z = 0) and it lies in the positive octant,
+as 3MF asks. Units on the stage are SI, so this is the one place
+(with the host wire format) where metres become millimetres.
+
+**The glTF table**, the only conversion any host carries (y up, +Z front,
++X left, metres): stage x → Z, y → X, z → Y; mm ÷ 1000 on the wire;
+quaternion (w, x, y, z) → glTF `[y, z, x, w]`. It is a proper rotation (no
+mirroring), so turns convert exactly. Every y-up host uses this same table,
+so the live view, an exported `.gltf` and an AR scene agree.
+
+**Godot has two "fronts".** Models face +Z (glTF's front, and this table);
+cameras and `look_at` face −Z by default. A Godot host that calls `look_at`
+passes `use_model_front = true` (Godot 4); one that sets transforms from
+the table needs nothing. (rclgd, the ROS 2 bridge for Godot, maps ROS
+forward to −Z instead: a half-turn about the vertical from this table,
+equally valid, but not ours.)
+
+**Conformance test** (for the stand-in host when it is built, and every real
+host): from the starting pose,
+`forward(mm(200))`, `left(degrees(90))`, `nose_up(degrees(30))` must give
+`heading()` 90°, `nose()` 30°, and:
+
+| Frame | Position (m) | Forward | Up |
+|---|---|---|---|
+| Stage = robot | (0.2, 0, 0) | (0, 0.866, 0.5) | (0, −0.5, 0.866) |
+| Every y-up host (glTF table) | (0, 0, 0.2) | (0.866, 0.5, 0) | (−0.5, 0.866, 0) |
+| 3D printing and Blender (making table), before lifting onto the bed | (0, −200, 0) mm | (0.866, 0, 0.5) | (−0.5, 0, 0.866) |
+
+A host that gets the table wrong fails here instead of showing a sideways
+robot. Numbers computed from the textbook `Rz`, `Ry` with own-axis turns
+(`R ← R · Rz(θ)`), as above.
 
 **Phone AR:** the stage origin sits on an AprilTag on the desk, +z up out of
 it; the tag's printed size gives true scale. Live on any phone browser via
