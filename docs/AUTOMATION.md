@@ -74,8 +74,9 @@ independently first.
 
 ## 2. One event model
 
-**Today:** `every(ms, fn)`, the robot's `on_tilt` / `on_tag`, and the web's
-`on(selector, event, fn)`.
+**Today:** `every(duration, fn)` (a duration from `units` since 2026-11-21:
+`every(minutes(10), refresh)` works), the robot's `on_tilt` / `on_tag`, and the
+web's `on(selector, event, fn)`.
 
 **Proposal**, host-neutral:
 

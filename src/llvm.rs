@@ -3491,7 +3491,7 @@ impl<'a> FuncEmitter<'a> {
                 if name == "every" && args.len() == 2 {
                     let ExprKind::Name(h) = &args[1].kind else {
                         return Err(format!(
-                            "line {}: every() needs the name of a function, like every(50, drive)",
+                            "line {}: every() needs the name of a function, like every(ms(50), drive)",
                             e.line
                         ));
                     };
@@ -5539,7 +5539,7 @@ mod tests {
         // every() hands the host an id that p2w_dispatch understands; ids
         // follow the sorted zero-parameter functions, as __dispatch does.
         let ev = crate::compile_to_llvm_ir(
-            "def zeta():\n    print(2)\ndef alpha():\n    print(1)\ndef takes(x):\n    return x\nevery(50, zeta)\n",
+            "from units import ms\ndef zeta():\n    print(2)\ndef alpha():\n    print(1)\ndef takes(x):\n    return x\nevery(ms(50), zeta)\n",
         )
         .unwrap();
         assert!(ev.contains("call void @p2w_host_every(i32 %"), "{ev}");
@@ -5573,7 +5573,7 @@ mod tests {
             "{ev}"
         );
         assert!(
-            crate::compile_to_llvm_ir("every(50, 3)\n")
+            crate::compile_to_llvm_ir("from units import ms\nevery(ms(50), 3)\n")
                 .unwrap_err()
                 .contains("name of a function")
         );

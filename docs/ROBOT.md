@@ -87,7 +87,7 @@ SI with units written by the student, see the planned change below.)
 | `robot.tag_state()` | `int` | `robot.FREE`, `robot.TAGGED` (frozen by an IR tag) or `robot.IMMUNE` |
 | `robot.on_tilt(fn)` | — | `fn` runs whenever `tilt_state()` changes |
 | `robot.on_tag(fn)` | — | `fn` runs whenever `tag_state()` changes |
-| `every(ms, fn)` | — | existing builtin; minimum interval 10 ms |
+| `every(duration, fn)` | — | e.g. `every(ms(50), drive)`; a bare number is a compile error asking for the unit (since 2026-11-21); minimum interval 10 ms |
 
 `read_ir` from the June draft is renamed `read_line`: "IR" now also means IR
 tag.
@@ -102,7 +102,7 @@ work lands:
 | `robot.read_distance(n)` → `int` mm | `robot.distance(n)` → a distance (`if robot.distance(0) < mm(300):`) |
 | `robot.tilt()` → `float` degrees | an angle (`robot.tilt() >= degrees(150)`) |
 | `robot.TILTED_DEG`, `robot.FLIPPED_DEG` | gone: `robot.Tilt.FLIPPED` *is* `degrees(150)` |
-| `every(ms, fn)`, e.g. `every(50, drive)` | `every(duration, fn)`: `every(ms(50), drive)` or `every(seconds(0.05), drive)`; a bare number is a compile error |
+| ~~`every(ms, fn)`, e.g. `every(50, drive)`~~ | **Done 2026-11-21:** `every(duration, fn)`: `every(ms(50), drive)` or `every(seconds(0.05), drive)`; a bare number is a compile error |
 | speed −100..100 | unchanged: a percentage, not a unit |
 
 ### Measurements and states

@@ -1031,6 +1031,9 @@ fn num_text(e: &Expr) -> Option<String> {
         ExprKind::Int(n) => Some(n.to_string()),
         ExprKind::Float(f) => Some(format!("{f}")),
         ExprKind::Name(n) => Some(n.clone()),
+        // every(ms(30), tick): the hat's field holds the milliseconds; the
+        // blocks generator writes the `ms(...)` back.
+        ExprKind::Call(f, args) if f == "ms" && args.len() == 1 => num_text(&args[0]),
         _ => None,
     }
 }
@@ -1246,7 +1249,10 @@ mod tests {
         assert!(key.contains("\"type\":\"python_when_key\""), "{key}");
         assert!(key.contains("\"KEY\":\"ArrowLeft\""), "{key}");
 
-        let every = to_blockly_json("def tick():\n    flash()\nevery(30, tick)\n").unwrap();
+        let every = to_blockly_json(
+            "from units import ms\ndef tick():\n    flash()\nevery(ms(30), tick)\n",
+        )
+        .unwrap();
         assert!(every.contains("\"type\":\"python_every\""), "{every}");
         assert!(every.contains("\"MS\":\"30\""), "{every}");
     }

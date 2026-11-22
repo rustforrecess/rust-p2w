@@ -731,7 +731,7 @@ print(\"sum of evens:\", total)
         assert_valid_wasm(gv);
 
         // every(ms, handler): the animation/game loop (numeric args + dispatch).
-        let ev = "def step():\n    set_attr(\"#b\", \"cx\", \"5\")\nevery(30, step)\n";
+        let ev = "from units import ms\ndef step():\n    set_attr(\"#b\", \"cx\", \"5\")\nevery(ms(30), step)\n";
         let wat = compile_to_wat(ev).unwrap();
         assert!(wat.contains(r#"(import "env" "every""#), "{wat}");
         assert!(wat.contains(r#"(export "__dispatch")"#), "{wat}");

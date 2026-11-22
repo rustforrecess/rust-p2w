@@ -826,10 +826,90 @@ fn drop_docstrings(block: &mut Vec<Stmt>) {
     }
 }
 
+/// Is `e` a number written straight into the source (`50`, `0.5`, `-2`)?
+fn is_number_literal(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::Int(_) | ExprKind::Float(_) => true,
+        ExprKind::Unary(crate::ast::UnOp::Neg, inner) => is_number_literal(inner),
+        _ => false,
+    }
+}
+
+/// `every(duration, fn)`: both backends take whole milliseconds, so the
+/// duration becomes `int(d.millis)` here, once, for every surface. A bare
+/// number is refused in the student's words, since `every(50, drive)` does
+/// not say 50 of what (docs/UNITS.md, decided 2026-11-21). A program that
+/// defines its own `every` is left alone.
+fn lower_every(program: &mut [Stmt]) -> Result<(), CompileError> {
+    let user_defined = program
+        .iter()
+        .any(|s| matches!(&s.kind, StmtKind::Def { name, .. } if name == "every"));
+    if user_defined {
+        return Ok(());
+    }
+    fn visit(e: &mut Expr, err: &mut Option<CompileError>) {
+        crate::fnval::each_child_expr_mut(e, &mut |c| visit(c, err));
+        if err.is_some() {
+            return;
+        }
+        let line = e.line;
+        if let ExprKind::Call(name, args) = &mut e.kind
+            && name == "every"
+            && args.len() == 2
+        {
+            if is_number_literal(&args[0]) {
+                let n = match &args[0].kind {
+                    ExprKind::Int(i) => i.to_string(),
+                    ExprKind::Float(x) => format!("{x}"),
+                    _ => "that number".into(),
+                };
+                let handler = match &args[1].kind {
+                    ExprKind::Name(h) => h.clone(),
+                    _ => "your_function".into(),
+                };
+                *err = Some(
+                    CompileError::at(
+                        line,
+                        format!(
+                            "every({n}, {handler}): {n} what? Say the unit: \
+                             every(ms({n}), {handler}), with `from units import ms` at the top"
+                        ),
+                    )
+                    .with_kind(crate::error::ErrorKind::Type),
+                );
+                return;
+            }
+            let d = args[0].clone();
+            let millis = Expr {
+                kind: ExprKind::Attr(Box::new(d), "millis".into()),
+                line,
+                span: args[0].span,
+                full_span: args[0].full_span,
+            };
+            args[0] = Expr {
+                kind: ExprKind::Call("int".into(), vec![millis]),
+                line,
+                span: args[0].span,
+                full_span: args[0].full_span,
+            };
+        }
+    }
+    fn walk(stmts: &mut [Stmt], err: &mut Option<CompileError>) {
+        for s in stmts.iter_mut() {
+            stmt_exprs_mut(s, &mut |e| visit(e, err));
+            child_blocks_mut(s, &mut |b| walk(b, err));
+        }
+    }
+    let mut err = None;
+    walk(program, &mut err);
+    err.map_or(Ok(()), Err)
+}
+
 pub fn hoist_nested_functions(mut program: Vec<Stmt>) -> Result<Vec<Stmt>, CompileError> {
     drop_docstrings(&mut program);
     crate::modules::lower_modules(&mut program)?;
     crate::enums::lower_enums(&mut program)?;
+    lower_every(&mut program)?;
     bind_math_constants(&mut program);
     check_global_decls(&program)?;
     crate::attrs::check_attribute_sets(&program)?;
@@ -855,6 +935,30 @@ pub fn hoist_nested_functions(mut program: Vec<Stmt>) -> Result<Vec<Stmt>, Compi
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn every_refuses_a_bare_number_in_the_students_words() {
+        let e = crate::compile_to_wat("def drive():\n    print(1)\nevery(50, drive)\n")
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("every(50, drive): 50 what?"), "{e}");
+        assert!(e.contains("every(ms(50), drive)"), "{e}");
+    }
+
+    #[test]
+    fn every_takes_a_duration_on_both_backends() {
+        let src = "from units import ms, seconds\ndef tick():\n    print(1)\nd = seconds(0.5)\nevery(ms(50), tick)\nevery(d, tick)\n";
+        let wat = crate::compile_to_wat(src).expect("wasm");
+        assert!(wat.contains("(call $every"), "{wat}");
+        let ir = crate::compile_to_llvm_ir(src).expect("native");
+        assert!(ir.contains("call void @p2w_host_every"), "{ir}");
+    }
+
+    #[test]
+    fn a_program_with_its_own_every_is_left_alone() {
+        let src = "def every(n, f):\n    return n\nprint(every(50, 3))\n";
+        crate::compile_to_wat(src).expect("its own every");
+    }
+
     use super::*;
     use crate::{lexer, parser};
 

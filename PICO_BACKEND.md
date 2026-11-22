@@ -90,7 +90,8 @@ a scheduler forever. Handlers cross as dispatch ids: the module's
 `p2w_dispatch(id)` switches to the handler, numbered like the WASM backend's
 `__dispatch`, so both backends agree on what an id means.
 
-- **`every(ms, handler)`** — up to 16 timers on TIMER0's microsecond count,
+- **`every(duration, handler)`** (the board receives whole milliseconds; the
+  front end converts the student's `ms(...)` / `seconds(...)`) — up to 16 timers on TIMER0's microsecond count,
   earliest due first, then registration order (the rule
   `rust_p2w::sim::Timers` uses). Verified on a Pico 2 W: a 100 ms and a 250 ms
   timer fired 50 and 20 times in 5 s, averaging 99.1 ms and 247.6 ms apart

@@ -61,7 +61,8 @@ browser (HTML / SVG / Audio), the WASM instance kept ALIVE after _start
   and returns the length (`gv_fetch`), WASM allocates a `$STR` and pulls each byte
   (`gv_byte`). So a kid can now read what was typed *and* update the page — full
   forms. Kids drive arbitrary elements by selector.
-- **Layer 4 — more capabilities.** *Started:* `every(ms, handler)` — the
+- **Layer 4 — more capabilities.** *Started:* `every(duration, handler)` (since 2026-11-21 the
+  first argument carries its unit, `every(ms(16), tick)`) — the
   animation/game loop (numeric args + the dispatch seam; state persists across
   ticks in module globals since the instance stays alive). Runner uses
   `setInterval`. **Keyboard done too:** `on_key(keyname, handler)` runs a handler

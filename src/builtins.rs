@@ -66,7 +66,7 @@ pub const BUILTINS: &[Builtin] = &[
     b("on_click", "web", &["handler"]),
     b("on", "web", &["selector", "event", "handler"]),
     b("on_key", "web", &["key", "handler"]),
-    b("every", "web", &["ms", "handler"]),
+    b("every", "web", &["duration", "handler"]),
     // The requestAnimationFrame game loop (once per displayed frame) — the
     // right tick for games; every(ms) drifts and fires in hidden tabs.
     b("on_frame", "web", &["handler"]),
