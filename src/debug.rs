@@ -1903,6 +1903,8 @@ enum Task {
     /// `isinstance(x, kinds)`: pops `x`, pushes the bool. The kinds were
     /// resolved when the call was queued (`builtins::isinstance_kinds`).
     IsInstance(Vec<crate::builtins::IsKind>),
+    /// After a `__float__` frame returns: its result must be a float.
+    FloatResult,
     Bin(BinOp),
     Unary(UnOp),
     /// Short-circuit `and`/`or`: inspect the operand on top, maybe eval the rhs.
@@ -2489,6 +2491,7 @@ impl Vm {
                         "__init__"
                             | "__repr__"
                             | "__str__"
+                            | "__float__"
                             | "__add__"
                             | "__sub__"
                             | "__mul__"
@@ -2723,6 +2726,16 @@ impl Vm {
                 self.pop_op()?;
             }
             Task::Call(name, argc) => self.do_call(&name, argc)?,
+            Task::FloatResult => {
+                let v = self.pop_op()?;
+                if !matches!(v, Value::Float(_)) {
+                    return Err(fill_msg(
+                        &crate::messages::TYPE_FLOAT_RETURNED_NON_FLOAT,
+                        &[("type", &type_label(&v))],
+                    ));
+                }
+                self.push_op(v);
+            }
             Task::IsInstance(kinds) => {
                 let v = self.pop_op()?;
                 let yes = kinds.iter().any(|k| self.isinstance_kind(&v, k));
@@ -3433,6 +3446,16 @@ impl Vm {
                 .resolve_method(&o.class, "__len__")
                 .ok_or_else(|| fill_msg(&crate::messages::TYPE_NO_LEN, &[("type", &o.class)]))?;
             return self.call_method_frame(&owner, "__len__", args[0].clone(), Vec::new());
+        }
+        // float() on an instance dispatches __float__; the result is
+        // checked when the frame returns (Task::FloatResult).
+        if name == "float"
+            && args.len() == 1
+            && let Value::Object(o) = &args[0]
+            && let Some((owner, _)) = self.resolve_method(&o.class, "__float__")
+        {
+            self.push_task(Task::FloatResult);
+            return self.call_method_frame(&owner, "__float__", args[0].clone(), Vec::new());
         }
         if name == "str"
             && args.len() == 1
@@ -5813,6 +5836,33 @@ mod tests {
                 "print(isinstance(3, int), isinstance(True, int), isinstance(3, (str, float)), isinstance([1], list))\n"
             ),
             "True True False True\n"
+        );
+    }
+
+    /// float(instance) runs the class's __float__ (CPython).
+    #[test]
+    fn vm_float_dispatches_dunder_float() {
+        assert_eq!(
+            vm_run(
+                "class Inches:\n    def __init__(self, n):\n        self.n = n\n    def __float__(self):\n        return self.n * 2.54\nprint(float(Inches(10)))\nprint(float(Inches(1)) + 1.0)\n"
+            ),
+            "25.4\n3.54\n"
+        );
+    }
+
+    /// A __float__ that returns a non-float is a TypeError, as in CPython.
+    #[test]
+    fn vm_float_dunder_must_return_a_float() {
+        let mut vm = Vm::new("class Count:\n    def __init__(self, n):\n        self.n = n\n    def __float__(self):\n        return self.n\nprint(float(Count(3)))\n").expect("parse");
+        while vm.is_paused() {
+            vm.step();
+        }
+        let Status::Error { message, .. } = vm.status().clone() else {
+            panic!("expected an error, got {:?}", vm.status());
+        };
+        assert_eq!(
+            message,
+            "TypeError: __float__ returned non-float (type int)"
         );
     }
 

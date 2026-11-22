@@ -196,7 +196,7 @@ state enums add two more:
 | Gap | p2w today | Needed for |
 |---|---|---|
 | ~~`isinstance(x, C)` with a user class~~ | SHIPPED 2026-11-21 on every surface (built-in types, user classes incl. subclasses, tuples; kinds resolved at compile time) | `feet(d)` telling a number from a distance |
-| `__float__` dispatch | "expected a number, got 'D'" | `float(inches(d))` |
+| ~~`__float__` dispatch~~ | SHIPPED 2026-11-21 on every surface (`float(x)` runs the class's `__float__`; a non-float result is CPython's TypeError) | `float(inches(d))` |
 | ~~`str(float)`~~ | FIXED 2026-11-14 (was "str() of 'float' values isn't supported yet" on WASM) | `__str__` printing `1.0 feet` |
 | A module written partly in Python | host modules are native function tables only | shipping the classes |
 | `class C(Enum)` | "unknown base class 'Enum'" | `robot.Tag`, and students' own state machines |

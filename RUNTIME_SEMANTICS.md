@@ -102,6 +102,17 @@ The kinds are resolved at compile time (a built-in type, a class the program def
 | `xs: list[int] = [1, 2]; isinstance(xs, list)` | value | `True` |
 | `isinstance(3, Robot)` | compile error | `line 1: isinstance(..., Robot): `Robot` isn't a kind of value. Use a class you wrote, or one of int, float, str, bool, list, tuple, set, dict` |
 
+## float() through __float__
+
+`float(x)` on an instance runs its class's `__float__`, as in CPython; a units class (`Inches`) uses this to hand back a plain number. The result must be a float: returning an int is CPython's TypeError, and a class without `__float__` is the usual 'expected a number'.
+
+| program | where | result |
+|---|---|---|
+| `float(Inches(10))` | value | `25.4` |
+| `float(Inches(1)) + 1.0` | value | `3.54` |
+| `float(Count(3))  # __float__ returns an int` | trap | `TypeError: __float__ returned non-float (type int)` |
+| `float(Plain())  # no __float__` | trap | `TypeError: expected a number, got 'Plain'` |
+
 ## Trigonometry
 
 sin/cos/tan/asin/acos/atan/atan2/hypot through the same vendored libm as exp/log (bit-identical on WASM and native); radians/degrees are CPython's own one multiply by pi/180. Robots need these for heading and distance to x/y, the bearing to a target, and latitude/longitude to metres. `from math import pi` binds a float where the import runs, as in CPython. Known gap: outside a function's domain (asin(2.0), log(-1.0)) CPython raises ValueError; p2w returns nan.

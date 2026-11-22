@@ -2740,6 +2740,17 @@ pub extern "C" fn p2w_float_of(v: Value) -> Value {
             None => trap_msg(&messages::VALUE_FLOAT_PARSE, str_as_str(v)),
         }
     }
+    // An instance converts through its class's __float__ (CPython: the
+    // result must be a float, else TypeError).
+    if is_heap(v) && obj_tag(v) == T_OBJECT {
+        let r = unsafe { p2w_obj_float(v) };
+        if r != 0 {
+            if is_float(r) {
+                return r;
+            }
+            trap_msg(&messages::TYPE_FLOAT_RETURNED_NON_FLOAT, type_label(r));
+        }
+    }
     trap_msg(&messages::TYPE_EXPECTED_NUMBER, type_label(v))
 }
 
@@ -3913,6 +3924,10 @@ unsafe extern "C" {
     /// compiler (a switch over class ids calling `__str__`/`__repr__` or
     /// building the default `<Name object>`). Returns an owned heap string.
     fn p2w_obj_repr(v: Value) -> Value;
+    /// `float(instance)` through its class's `__float__` — GENERATED per
+    /// module. BORROWS `v`; returns the method's owned result, or 0 when
+    /// the class has no `__float__`.
+    fn p2w_obj_float(v: Value) -> Value;
     /// Operator-dunder dispatch for class instances — GENERATED per module
     /// (op codes above; `__eq__` includes reflected + identity fallback).
     /// BORROWS both operands; returns an owned value.
@@ -4595,6 +4610,13 @@ mod tests {
     #[unsafe(no_mangle)]
     extern "C" fn p2w_obj_repr(_v: Value) -> Value {
         str_alloc(b"<object>")
+    }
+
+    // ...and float() of an instance references the module-generated
+    // p2w_obj_float (0 = no __float__; no instances in unit tests).
+    #[unsafe(no_mangle)]
+    extern "C" fn p2w_obj_float(_v: Value) -> Value {
+        0
     }
 
     // ...and the operator hooks reference the module-generated p2w_obj_op

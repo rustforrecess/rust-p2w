@@ -1082,6 +1082,23 @@ fn raise_helpers() -> Vec<Func> {
         body: b,
     });
 
+    // $raise_float_dunder: a __float__ method returned something not a float.
+    let mut b = Body::new();
+    b.push("(call $write_char (i32.const 10))");
+    push_msg(
+        &mut b,
+        0,
+        &crate::messages::TYPE_FLOAT_RETURNED_NON_FLOAT,
+        type_of_r,
+    );
+    b.push("(call $write_char (i32.const 10))");
+    b.push("unreachable");
+    fs.push(Func {
+        signature: "(func $raise_float_dunder (param $r (ref null any))".into(),
+        locals: vec![],
+        body: b,
+    });
+
     // $raise_index: subscript position out of range.
     let mut b = Body::new();
     b.push("(call $write_char (i32.const 10))");
@@ -5972,10 +5989,34 @@ fn runtime_helpers(uses_math: bool) -> Vec<Func> {
     let mut b = Body::new();
     b.push("(if (call $is_str (local.get $r))");
     b.push_in(1, "(then (return (call $str_to_float (local.get $r)))))");
+    // An instance converts through its class's __float__ (CPython: the
+    // result must be a float, else TypeError).
+    b.push("(if (ref.test (ref $OBJECT) (local.get $r)) (then");
+    b.push_in(
+        1,
+        format!(
+            "(local.set $m (call $class_lookup_method (struct.get $OBJECT 0 (ref.cast (ref $OBJECT) (local.get $r))) {}))",
+            str_lit("__float__")
+        ),
+    );
+    b.push_in(1, "(if (ref.test (ref $METHOD) (local.get $m)) (then");
+    b.push_in(
+        2,
+        "(local.set $x (call_ref $MFUNC (local.get $r) (struct.new $LIST (i32.const 0) (array.new_fixed $ITEMS 0)) (struct.get $METHOD 0 (ref.cast (ref $METHOD) (local.get $m)))))",
+    );
+    b.push_in(
+        2,
+        "(if (ref.test (ref $FLOAT) (local.get $x)) (then (return (local.get $x))))",
+    );
+    b.push_in(2, "(call $raise_float_dunder (local.get $x))");
+    b.push_in(2, "unreachable))))");
     b.push("(struct.new $FLOAT (call $unbox_f64 (local.get $r)))");
     fs.push(Func {
         signature: "(func $py_float (param $r (ref null any)) (result (ref null any))".into(),
-        locals: vec![],
+        locals: vec![
+            "(local $m (ref null any))".into(),
+            "(local $x (ref null any))".into(),
+        ],
         body: b,
     });
 

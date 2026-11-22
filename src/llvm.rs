@@ -279,7 +279,7 @@ pub fn emit_llvm_ir(stmts: &[Stmt]) -> Result<String, String> {
                 // is enough.
                 let allowed_dunder = matches!(
                     m.name.as_str(),
-                    "__init__" | "__repr__" | "__str__" | "__enter__" | "__exit__"
+                    "__init__" | "__repr__" | "__str__" | "__float__" | "__enter__" | "__exit__"
                 ) || expected.is_some();
                 if m.name.starts_with("__") && m.name.ends_with("__") && !allowed_dunder {
                     return Err(format!(
@@ -587,6 +587,39 @@ fn emit_class_glue(classes: &ClassTable, dispatchers: &[(String, usize)]) -> (St
             }
         }
         body.push_str("d:\n  %s = call i32 @p2w_str(ptr @or_default, i32 8)\n  ret i32 %s\n}\n");
+    }
+    defs.push_str(&body);
+    defs.push('\n');
+
+    // --- p2w_obj_float: switch class_id -> __float__, or 0 (no method) so
+    // the runtime's float() raises its usual error. ALWAYS defined — the
+    // runtime references it. BORROWS v; returns an owned value or 0.
+    let mut body = String::from("define i32 @p2w_obj_float(i32 %v) {\nentry:\n");
+    let with: Vec<(usize, String)> = classes
+        .decls
+        .iter()
+        .enumerate()
+        .filter_map(|(i, d)| classes.resolve(&d.name, "__float__").map(|(o, _)| (i, o)))
+        .collect();
+    if with.is_empty() {
+        body.push_str("  ret i32 0\n}\n");
+    } else {
+        body.push_str("  %cid = call i32 @p2w_class_id(i32 %v)\n");
+        let arms: Vec<String> = with
+            .iter()
+            .map(|(i, _)| format!("i32 {i}, label %f{i}"))
+            .collect();
+        body.push_str(&format!(
+            "  switch i32 %cid, label %none [ {} ]\n",
+            arms.join(" ")
+        ));
+        for (i, owner) in &with {
+            // The method consumes its (owned) self — retain first.
+            body.push_str(&format!(
+                "f{i}:\n  call void @p2w_retain(i32 %v)\n  %r{i} = call i32 @m_{owner}___float__(i32 %v)\n  ret i32 %r{i}\n"
+            ));
+        }
+        body.push_str("none:\n  ret i32 0\n}\n");
     }
     defs.push_str(&body);
     defs.push('\n');

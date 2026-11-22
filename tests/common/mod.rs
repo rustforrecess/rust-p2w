@@ -293,6 +293,32 @@ pub fn groups() -> Vec<Group> {
             ],
         },
         Group {
+            title: "float() through __float__",
+            note: "`float(x)` on an instance runs its class's `__float__`, \
+                   as in CPython; a units class (`Inches`) uses this to \
+                   hand back a plain number. The result must be a float: \
+                   returning an int is CPython's TypeError, and a class \
+                   without `__float__` is the usual 'expected a number'.",
+            probes: vec![
+                p(
+                    "float(Inches(10))",
+                    "class Inches:\n    def __init__(self, n):\n        self.n = n\n    def __float__(self):\n        return self.n * 2.54\nprint(float(Inches(10)))\n",
+                ),
+                p(
+                    "float(Inches(1)) + 1.0",
+                    "class Inches:\n    def __init__(self, n):\n        self.n = n\n    def __float__(self):\n        return self.n * 2.54\nprint(float(Inches(1)) + 1.0)\n",
+                ),
+                p(
+                    "float(Count(3))  # __float__ returns an int",
+                    "class Count:\n    def __init__(self, n):\n        self.n = n\n    def __float__(self):\n        return self.n\nprint(float(Count(3)))\n",
+                ),
+                p(
+                    "float(Plain())  # no __float__",
+                    "class Plain:\n    def __init__(self):\n        self.n = 0\nprint(float(Plain()))\n",
+                ),
+            ],
+        },
+        Group {
             title: "Trigonometry",
             note: "sin/cos/tan/asin/acos/atan/atan2/hypot through the same \
                    vendored libm as exp/log (bit-identical on WASM and \

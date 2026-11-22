@@ -183,6 +183,11 @@ const TABLE: &[Kid] = &[
         "This number got too big to store.",
         "Check for a loop that keeps growing it.",
     ),
+    kid(
+        &msg::TYPE_FLOAT_RETURNED_NON_FLOAT,
+        "float() asked your class for a decimal number, but its __float__ gave back {type}.",
+        "Make __float__ return a float, for example float(self.n) or self.n * 2.54.",
+    ),
 ];
 
 /// Match `line` against a `{slot}` template, returning each slot's value.

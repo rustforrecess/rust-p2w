@@ -129,6 +129,12 @@ pub const CODES: &[Code] = &[
     ),
     c("file.not-found", 132, Runtime, Python("FileNotFoundError")),
     c("arith.int-overflow", 133, Runtime, P2w),
+    c(
+        "type.float-returned-non-float",
+        134,
+        Runtime,
+        Python("TypeError"),
+    ),
     // --- type-checker codes (201-299) --------------------------------------
     c("type.str-plus-number", 201, TypeCheck, Python("TypeError")),
     c(

@@ -61,6 +61,11 @@ pub const TYPE_NOT_SUBSCRIPTABLE: Msg = m(
     "TypeError: '{type}' object is not subscriptable",
 );
 
+pub const TYPE_FLOAT_RETURNED_NON_FLOAT: Msg = m(
+    "type.float-returned-non-float",
+    "TypeError: __float__ returned non-float (type {type})",
+);
+
 pub const TYPE_NO_ITEM_ASSIGN: Msg = m(
     "type.no-item-assign",
     "TypeError: '{type}' object does not support item assignment",
@@ -250,4 +255,5 @@ pub const ALL: &[&Msg] = &[
     &ZERO_DIVISION,
     &FILE_NOT_FOUND,
     &INT_OVERFLOW,
+    &TYPE_FLOAT_RETURNED_NON_FLOAT,
 ];
