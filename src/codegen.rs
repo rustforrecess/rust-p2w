@@ -8036,7 +8036,7 @@ impl Gen {
             .collect();
         out.push(format!(
             "(global.set $g_class_{name} (struct.new $CLASS {} (local.get $.cd) {base_ref} (array.new_fixed $SLOTMAP {} {}) (i32.const {}) (i32.const {}) (array.new_fixed $VT {} {})))",
-            str_lit(name),
+            str_lit(crate::modules::display_name(name)),
             map.len(),
             map.join(" "),
             slots.len(),

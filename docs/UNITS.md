@@ -1,6 +1,6 @@
 # Units as casts — proposal
 
-**Status: PROPOSAL, not built (2026-11-08).** Nothing here is implemented.
+**Status: partly built (2026-11-21).** `stdlib/units.py` ships distances (mm, cm, m, inches, feet), angles (degrees, radians) and durations (ms, seconds, minutes, hours) on every surface. Not yet: the robot module's unit-typed readings, `every(duration)`, division, and the checker's kid messages (step 4). Was: PROPOSAL, not built (2026-11-08).
 Every "p2w today" claim below was checked by running the program on p2w and
 on CPython 3 the same day.
 

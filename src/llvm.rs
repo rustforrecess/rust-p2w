@@ -578,7 +578,7 @@ fn emit_class_glue(classes: &ClassTable, dispatchers: &[(String, usize)]) -> (St
                     ));
                 }
                 None => {
-                    let text = format!("<{} object>", d.name);
+                    let text = format!("<{} object>", crate::modules::display_name(&d.name));
                     globals.push_str(&byte_global(&format!("orn_{i}"), &text));
                     body.push_str(&format!(
                         "  %s{i} = call i32 @p2w_str(ptr @orn_{i}, i32 {})\n  ret i32 %s{i}\n",
@@ -615,7 +615,7 @@ fn emit_class_glue(classes: &ClassTable, dispatchers: &[(String, usize)]) -> (St
                     "  call void @p2w_retain(i32 %v)\n  %r{i} = call i32 @m_{owner}___repr__(i32 %v)\n  ret i32 %r{i}\n"
                 )),
                 None => {
-                    let text = format!("<{} object>", d.name);
+                    let text = format!("<{} object>", crate::modules::display_name(&d.name));
                     globals.push_str(&byte_global(&format!("orr_{i}"), &text));
                     body.push_str(&format!(
                         "  %s{i} = call i32 @p2w_str(ptr @orr_{i}, i32 {})\n  ret i32 %s{i}\n",

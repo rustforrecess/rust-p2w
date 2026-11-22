@@ -143,7 +143,7 @@ The kinds are resolved at compile time (a built-in type, a class the program def
 
 ## The units module (Python-written)
 
-`stdlib/units.py` is ordinary p2w Python, spliced into the program in the shared front end (`src/modules.rs`), and the same file CPython imports. Distances are stored in tenths of a millimetre, so whole conversions are exact; a cast scales. Distances only so far; angles and durations follow the same pattern.
+`stdlib/units.py` is ordinary p2w Python, spliced into the program in the shared front end (`src/modules.rs`), and the same file CPython imports. Distances are stored in tenths of a millimetre, so whole conversions are exact; a cast scales. Angles are stored in degrees (radians convert through pi), durations in milliseconds (ms, seconds, minutes, hours exact).
 
 | program | where | result |
 |---|---|---|
@@ -154,7 +154,13 @@ The kinds are resolved at compile time (a built-in type, a class the program def
 | `mm(250) < cm(30), mm(250) == cm(25)` | value | `True True` |
 | `float(mm(250))` | value | `250.0` |
 | `import units; units.cm(3)` | value | `3.0 cm` |
-| `from units import yards` | compile error | `line 1: units has no `yards` you can import. It has: Distance, cm, feet, inches, m, mm` |
+| `radians(degrees(90))` | value | `1.5707963267948966 radians` |
+| `degrees(radians(degrees(90)))` | value | `90.0 degrees` |
+| `degrees(45) + degrees(45) == degrees(90)` | value | `True` |
+| `ms(minutes(10))` | value | `600000.0 ms` |
+| `seconds(0.05) == ms(50)` | value | `True` |
+| `minutes(hours(1.5))` | value | `90.0 minutes` |
+| `from units import yards` | compile error | `line 1: units has no `yards` you can import. It has: Angle, Distance, Duration, cm, degrees, feet, hours, inches, m, minutes, mm, ms, radians, seconds` |
 
 ## Docstrings and multi-line text
 

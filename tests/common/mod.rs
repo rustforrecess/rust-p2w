@@ -392,8 +392,9 @@ pub fn groups() -> Vec<Group> {
                    the program in the shared front end (`src/modules.rs`), \
                    and the same file CPython imports. Distances are stored \
                    in tenths of a millimetre, so whole conversions are \
-                   exact; a cast scales. Distances only so far; angles and \
-                   durations follow the same pattern.",
+                   exact; a cast scales. Angles are stored in degrees \
+                   (radians convert through pi), durations in \
+                   milliseconds (ms, seconds, minutes, hours exact).",
             probes: vec![
                 p(
                     "feet(inches(12))",
@@ -422,6 +423,30 @@ pub fn groups() -> Vec<Group> {
                 p(
                     "import units; units.cm(3)",
                     "import units\nprint(units.cm(3))\n",
+                ),
+                p(
+                    "radians(degrees(90))",
+                    "from units import degrees, radians\nprint(radians(degrees(90)))\n",
+                ),
+                p(
+                    "degrees(radians(degrees(90)))",
+                    "from units import degrees, radians\nprint(degrees(radians(degrees(90))))\n",
+                ),
+                p(
+                    "degrees(45) + degrees(45) == degrees(90)",
+                    "from units import degrees, radians\nprint(degrees(45) + degrees(45) == degrees(90))\n",
+                ),
+                p(
+                    "ms(minutes(10))",
+                    "from units import ms, seconds, minutes, hours\nprint(ms(minutes(10)))\n",
+                ),
+                p(
+                    "seconds(0.05) == ms(50)",
+                    "from units import ms, seconds, minutes, hours\nprint(seconds(0.05) == ms(50))\n",
+                ),
+                p(
+                    "minutes(hours(1.5))",
+                    "from units import ms, seconds, minutes, hours\nprint(minutes(hours(1.5)))\n",
                 ),
                 p("from units import yards", "from units import yards\n"),
             ],

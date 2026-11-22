@@ -1,4 +1,4 @@
-"""Units for p2w programs: distances first (docs/UNITS.md).
+"""Units for p2w programs: distances, angles, durations (docs/UNITS.md).
 
 This one file is both what the p2w compiler builds into a program that says
 `from units import ...` and what CPython imports when this directory is on
@@ -75,3 +75,131 @@ def inches(n):
 
 def feet(n):
     return _distance(n, "feet", 3048)
+
+
+# Angles are stored in degrees, so degrees(90) stays exactly 90; radians
+# convert through pi and are inexact by nature, as in CPython. float() gives
+# the number in the shown unit, so a trig function wants
+# math.sin(float(radians(a))).
+
+_PI = 3.141592653589793
+
+
+class Angle:
+    def __init__(self, deg, unit, per):
+        self.deg = deg    # the angle, in degrees
+        self.unit = unit  # the unit it is shown in, e.g. "degrees"
+        self.per = per    # degrees in one of that unit
+
+    def __float__(self):
+        return self.deg / self.per
+
+    def __str__(self):
+        return str(self.deg / self.per) + " " + self.unit
+
+    def __repr__(self):
+        return self.unit + "(" + str(self.deg / self.per) + ")"
+
+    def __add__(self, other):
+        return Angle(self.deg + other.deg, self.unit, self.per)
+
+    def __sub__(self, other):
+        return Angle(self.deg - other.deg, self.unit, self.per)
+
+    def __mul__(self, k):
+        return Angle(self.deg * k, self.unit, self.per)
+
+    def __eq__(self, other):
+        return isinstance(other, Angle) and self.deg == other.deg
+
+    def __lt__(self, other):
+        return self.deg < other.deg
+
+    def __le__(self, other):
+        return self.deg <= other.deg
+
+    def __gt__(self, other):
+        return self.deg > other.deg
+
+    def __ge__(self, other):
+        return self.deg >= other.deg
+
+
+def _angle(n, unit, per):
+    if isinstance(n, Angle):
+        return Angle(n.deg, unit, per)
+    return Angle(n * per, unit, per)
+
+
+def degrees(n):
+    return _angle(n, "degrees", 1)
+
+
+def radians(n):
+    return _angle(n, "radians", 180 / _PI)
+
+
+# Durations are stored in milliseconds, so ms, seconds, minutes and hours
+# convert exactly (every(minutes(10), ...) is 600000 ms).
+
+
+class Duration:
+    def __init__(self, millis, unit, per):
+        self.millis = millis  # the duration, in milliseconds
+        self.unit = unit      # the unit it is shown in, e.g. "seconds"
+        self.per = per        # milliseconds in one of that unit
+
+    def __float__(self):
+        return self.millis / self.per
+
+    def __str__(self):
+        return str(self.millis / self.per) + " " + self.unit
+
+    def __repr__(self):
+        return self.unit + "(" + str(self.millis / self.per) + ")"
+
+    def __add__(self, other):
+        return Duration(self.millis + other.millis, self.unit, self.per)
+
+    def __sub__(self, other):
+        return Duration(self.millis - other.millis, self.unit, self.per)
+
+    def __mul__(self, k):
+        return Duration(self.millis * k, self.unit, self.per)
+
+    def __eq__(self, other):
+        return isinstance(other, Duration) and self.millis == other.millis
+
+    def __lt__(self, other):
+        return self.millis < other.millis
+
+    def __le__(self, other):
+        return self.millis <= other.millis
+
+    def __gt__(self, other):
+        return self.millis > other.millis
+
+    def __ge__(self, other):
+        return self.millis >= other.millis
+
+
+def _duration(n, unit, per):
+    if isinstance(n, Duration):
+        return Duration(n.millis, unit, per)
+    return Duration(n * per, unit, per)
+
+
+def ms(n):
+    return _duration(n, "ms", 1)
+
+
+def seconds(n):
+    return _duration(n, "seconds", 1000)
+
+
+def minutes(n):
+    return _duration(n, "minutes", 60000)
+
+
+def hours(n):
+    return _duration(n, "hours", 3600000)

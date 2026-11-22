@@ -90,8 +90,9 @@ independently first.
   calling convention is needed.
 - **`every` takes a duration** (decided): `every(50, ...)` becomes a
   compile error asking for a unit. Existing robot programs migrate
-  (`docs/ROBOT.md`, planned change). Durations will need `minutes` and
-  `hours` beside `seconds` and `ms`.
+  (`docs/ROBOT.md`, planned change). `ms`, `seconds`, `minutes` and
+  `hours` exist in `stdlib/units.py` (2026-11-21); `every` accepting a
+  duration is the remaining compiler step.
 - `on(selector, event, fn)` stays the web page's own event call; the
   robot's `on_tilt` / `on_tag` stay as named shortcuts.
 - **Deterministic in the simulator**: a simulated clock, so a test or a

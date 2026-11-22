@@ -174,7 +174,7 @@ impl Value {
             // Default instance display; a __str__/__repr__ is dispatched at
             // top-level print/str sites (values nested in containers show
             // this default — a documented debugger-only narrowing).
-            Value::Object(o) => format!("<{} object>", o.class),
+            Value::Object(o) => format!("<{} object>", crate::modules::display_name(&o.class)),
             Value::File(_) => "<file object>".to_string(),
             Value::Int(n) => n.to_string(),
             // CPython-exact float repr (shortest round-trip + sci-notation
@@ -1797,7 +1797,7 @@ fn fill_msg(m: &crate::messages::Msg, vals: &[(&str, &str)]) -> String {
 /// name, everything else its type name.
 fn type_label(v: &Value) -> String {
     match v {
-        Value::Object(o) => o.class.clone(),
+        Value::Object(o) => crate::modules::display_name(&o.class).to_string(),
         _ => type_name(v).to_string(),
     }
 }
@@ -5865,6 +5865,18 @@ mod tests {
                 "\"\"\"A robot that counts laps.\n\nThe module docstring is skipped, like every docstring.\n\"\"\"\n\n\nclass Robot:\n    \"\"\"Tracks laps around the pond.\"\"\"\n\n    def __init__(self):\n        \"\"\"Start with no laps.\"\"\"\n        self.laps = 0\n\n    def lap(self):\n        \"\"\"Add one lap.\"\"\"\n        self.laps = self.laps + 1\n\n\ndef area(w, h):\n    \"\"\"Return the area of a w by h rectangle.\n\n    Two lines of description.\n    \"\"\"\n    return w * h\n\n\ndef nothing():\n    \"\"\"Only a docstring.\"\"\"\n\n\nbanner = \"\"\"+--------+\n| ROBOT  |\n+--------+\"\"\"\nprint(banner)\nr = Robot()\nr.lap()\nr.lap()\nprint(r.laps, area(3, 4), nothing())\nprint('''it's \"quoted\"''')\nprint(\"\"\"a \\\njoined line\"\"\")\nprint(len(\"\"\"x\ny\"\"\"))\n"
             ),
             "+--------+\n| ROBOT  |\n+--------+\n2 12 None\nit's \"quoted\"\na joined line\n3\n"
+        );
+    }
+
+    /// Angles and durations from stdlib/units.py. Expected output is
+    /// CPython's, with stdlib/ on its path.
+    #[test]
+    fn vm_runs_angles_and_durations_like_cpython() {
+        assert_eq!(
+            vm_run(
+                "from units import degrees, radians, Angle, ms, seconds, minutes, hours, Duration\nimport math\n\nturn = degrees(90)\nprint(turn, float(turn))\nprint(radians(turn))\nprint(degrees(radians(turn)))\nprint(degrees(45) + degrees(45) == turn, turn > degrees(30))\nprint(turn * 2, turn - degrees(10))\nprint(math.sin(float(radians(degrees(30)))))\nprint(isinstance(turn, Angle), isinstance(turn, Duration))\nprint(ms(minutes(10)))\nprint(seconds(ms(50)))\nprint(minutes(hours(1.5)))\nprint(seconds(0.05) == ms(50), minutes(1) < seconds(90))\nprint(repr(seconds(2)), float(hours(1)))\nheading = degrees(0)\nfor step in range(4):\n    heading = heading + degrees(90)\nprint(heading)\n"
+            ),
+            "90.0 degrees 90.0\n1.5707963267948966 radians\n90.0 degrees\nTrue True\n180.0 degrees 80.0 degrees\n0.49999999999999994\nTrue False\n600000.0 ms\n0.05 seconds\n90.0 minutes\nTrue True\nseconds(2.0) 1.0\n360.0 degrees\n"
         );
     }
 

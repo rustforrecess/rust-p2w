@@ -21,6 +21,13 @@ use std::collections::{BTreeMap, BTreeSet};
 /// Every Python-written module: its name and source.
 pub(crate) const MODULES: &[(&str, &str)] = &[("units", include_str!("../stdlib/units.py"))];
 
+/// How a class is shown to the student: CPython's `__name__`, so a spliced
+/// `units.Angle` displays as `Angle` (in error messages and the default
+/// `<Angle object>`), while the internal name stays unique.
+pub(crate) fn display_name(name: &str) -> &str {
+    name.rsplit('.').next().unwrap_or(name)
+}
+
 fn source_of(module: &str) -> Option<&'static str> {
     MODULES.iter().find(|(n, _)| *n == module).map(|(_, s)| *s)
 }
@@ -344,6 +351,22 @@ mod tests {
         let src = "from units import mm, inches, feet\nprint(feet(inches(12)))\nprint(mm(5))\n";
         crate::compile_to_wat(src).expect("wasm");
         crate::compile_to_llvm_ir(src).expect("native");
+    }
+
+    #[test]
+    fn a_module_class_shows_its_own_name() {
+        // CPython's __name__ (`Angle`), not the spliced `units.Angle`.
+        assert_eq!(super::display_name("units.Angle"), "Angle");
+        assert_eq!(super::display_name("Robot"), "Robot");
+    }
+
+    #[test]
+    fn mixing_kinds_fails_loudly() {
+        // mm + degrees must not silently add millimetres to degrees: it is
+        // an AttributeError in CPython and here (the checker will give the
+        // kid words, docs/UNITS.md step 4).
+        let src = "from units import mm, degrees\nprint(mm(5) + degrees(3))\n";
+        crate::compile_to_wat(src).expect("compiles; fails when run");
     }
 
     #[test]
