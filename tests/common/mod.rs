@@ -319,6 +319,74 @@ pub fn groups() -> Vec<Group> {
             ],
         },
         Group {
+            title: "Enum",
+            note: "`class C(Enum)` is lowered in the shared front end \
+                   (`src/enums.rs`) to an ordinary class whose members are \
+                   made once, so every surface gets the same enum. Members \
+                   print as `Light.RED`, compare by identity, and iterate in \
+                   declaration order. Looking a member up by value \
+                   (`Light(2)`) is refused for now, as are duplicate values \
+                   (CPython silently makes an alias).",
+            probes: vec![
+                p(
+                    "print(Light.RED)",
+                    "from enum import Enum\nclass Light(Enum):\n    RED = 1\n    GREEN = 2\nprint(Light.RED)\n",
+                ),
+                p(
+                    "Light.GREEN.name, Light.GREEN.value",
+                    "from enum import Enum\nclass Light(Enum):\n    RED = 1\n    GREEN = 2\nprint(Light.GREEN.name, Light.GREEN.value)\n",
+                ),
+                p(
+                    "repr(Light.GREEN)",
+                    "from enum import Enum\nclass Light(Enum):\n    RED = 1\n    GREEN = 2\nprint(repr(Light.GREEN))\n",
+                ),
+                p(
+                    "Light.RED == Light.RED, Light.RED == Light.GREEN",
+                    "from enum import Enum\nclass Light(Enum):\n    RED = 1\n    GREEN = 2\nprint(Light.RED == Light.RED, Light.RED == Light.GREEN)\n",
+                ),
+                p(
+                    "for l in Light: print(l.name)",
+                    "from enum import Enum\nclass Light(Enum):\n    RED = 1\n    GREEN = 2\nfor l in Light:\n    print(l.name)\n",
+                ),
+                p(
+                    "len(Light)",
+                    "from enum import Enum\nclass Light(Enum):\n    RED = 1\n    GREEN = 2\nprint(len(Light))\n",
+                ),
+                p(
+                    "isinstance(Light.RED, Light)",
+                    "from enum import Enum\nclass Light(Enum):\n    RED = 1\n    GREEN = 2\nprint(isinstance(Light.RED, Light))\n",
+                ),
+                p(
+                    "Light(2)",
+                    "from enum import Enum\nclass Light(Enum):\n    RED = 1\n    GREEN = 2\nprint(Light(2))\n",
+                ),
+            ],
+        },
+        Group {
+            title: "repr()",
+            note: "`repr()` quotes strings, and on an instance runs \
+                   `__repr__`, not `__str__` (CPython); objects inside a \
+                   list print the same way. Native gained `repr()` and this \
+                   rule on 2026-11-21.",
+            probes: vec![
+                e!("repr('hi')"),
+                e!("repr(3)"),
+                e!("repr(2.5)"),
+                p(
+                    "repr(Both(1))  # has __str__ and __repr__",
+                    "class Both:\n    def __init__(self, n):\n        self.n = n\n    def __str__(self):\n        return 'str' + str(self.n)\n    def __repr__(self):\n        return 'Both(' + str(self.n) + ')'\nprint(repr(Both(1)))\n",
+                ),
+                p(
+                    "print(Both(1))",
+                    "class Both:\n    def __init__(self, n):\n        self.n = n\n    def __str__(self):\n        return 'str' + str(self.n)\n    def __repr__(self):\n        return 'Both(' + str(self.n) + ')'\nprint(Both(1))\n",
+                ),
+                p(
+                    "print([Both(1), Both(2)])",
+                    "class Both:\n    def __init__(self, n):\n        self.n = n\n    def __str__(self):\n        return 'str' + str(self.n)\n    def __repr__(self):\n        return 'Both(' + str(self.n) + ')'\nprint([Both(1), Both(2)])\n",
+                ),
+            ],
+        },
+        Group {
             title: "Trigonometry",
             note: "sin/cos/tan/asin/acos/atan/atan2/hypot through the same \
                    vendored libm as exp/log (bit-identical on WASM and \

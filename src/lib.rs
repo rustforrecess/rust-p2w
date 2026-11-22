@@ -36,6 +36,7 @@ pub mod codes;
 mod component;
 mod debug;
 mod emit;
+mod enums;
 mod error;
 mod evidence;
 mod floatfmt;

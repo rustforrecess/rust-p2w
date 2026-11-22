@@ -460,7 +460,7 @@ pub(crate) fn stmt_exprs_mut(s: &mut Stmt, f: &mut impl FnMut(&mut Expr)) {
 /// block) — unconditionally descends into a nested `Def`'s body too (unlike
 /// the `BlockScope`-aware original), which is exactly what lifting wants and
 /// exactly what a scope-sensitive caller must NOT reuse as-is.
-fn child_blocks_mut(s: &mut Stmt, f: &mut impl FnMut(&mut Vec<Stmt>)) {
+pub(crate) fn child_blocks_mut(s: &mut Stmt, f: &mut impl FnMut(&mut Vec<Stmt>)) {
     match &mut s.kind {
         StmtKind::If {
             body,
@@ -804,6 +804,7 @@ fn bind_math_constants(stmts: &mut Vec<Stmt>) {
 /// just before the function it came out of, so the step debugger — which
 /// registers a `def` when it executes it — still sees definitions before use.
 pub fn hoist_nested_functions(mut program: Vec<Stmt>) -> Result<Vec<Stmt>, CompileError> {
+    crate::enums::lower_enums(&mut program)?;
     bind_math_constants(&mut program);
     check_global_decls(&program)?;
     crate::attrs::check_attribute_sets(&program)?;

@@ -153,6 +153,7 @@ declare i32 @p2w_index(i32, i32)
 declare void @p2w_setindex(i32, i32, i32)
 declare i32 @p2w_len(i32)
 declare i32 @p2w_str_of(i32)
+declare i32 @p2w_repr_of(i32)
 declare i32 @p2w_int_of(i32)
 declare i32 @p2w_slice(i32, i32, i32, i32)
 declare i32 @p2w_slice_assign(i32, i32, i32, i32)
@@ -581,6 +582,43 @@ fn emit_class_glue(classes: &ClassTable, dispatchers: &[(String, usize)]) -> (St
                     globals.push_str(&byte_global(&format!("orn_{i}"), &text));
                     body.push_str(&format!(
                         "  %s{i} = call i32 @p2w_str(ptr @orn_{i}, i32 {})\n  ret i32 %s{i}\n",
+                        text.len()
+                    ));
+                }
+            }
+        }
+        body.push_str("d:\n  %s = call i32 @p2w_str(ptr @or_default, i32 8)\n  ret i32 %s\n}\n");
+    }
+    defs.push_str(&body);
+    defs.push('\n');
+
+    // --- p2w_obj_repr_r: repr() of an instance — __repr__ if defined, else
+    // the default "<Name object>" (CPython ignores __str__ here). ALWAYS
+    // defined — the runtime's write_repr references it. Returns an owned
+    // heap string.
+    let mut body = String::from("define i32 @p2w_obj_repr_r(i32 %v) {\nentry:\n");
+    if classes.decls.is_empty() {
+        body.push_str("  %s = call i32 @p2w_str(ptr @or_default, i32 8)\n  ret i32 %s\n}\n");
+    } else {
+        body.push_str("  %cid = call i32 @p2w_class_id(i32 %v)\n");
+        let arms: Vec<String> = (0..classes.decls.len())
+            .map(|i| format!("i32 {i}, label %k{i}"))
+            .collect();
+        body.push_str(&format!(
+            "  switch i32 %cid, label %d [ {} ]\n",
+            arms.join(" ")
+        ));
+        for (i, d) in classes.decls.iter().enumerate() {
+            body.push_str(&format!("k{i}:\n"));
+            match classes.resolve(&d.name, "__repr__") {
+                Some((owner, _)) => body.push_str(&format!(
+                    "  call void @p2w_retain(i32 %v)\n  %r{i} = call i32 @m_{owner}___repr__(i32 %v)\n  ret i32 %r{i}\n"
+                )),
+                None => {
+                    let text = format!("<{} object>", d.name);
+                    globals.push_str(&byte_global(&format!("orr_{i}"), &text));
+                    body.push_str(&format!(
+                        "  %s{i} = call i32 @p2w_str(ptr @orr_{i}, i32 {})\n  ret i32 %s{i}\n",
                         text.len()
                     ));
                 }
@@ -3281,6 +3319,16 @@ impl<'a> FuncEmitter<'a> {
                     }
                     let (v, o) = self.expr_borrow(&args[0])?;
                     let r = self.call_value(&format!("call i32 @p2w_str_of(i32 {v})"));
+                    self.release_if_owned(&v, o);
+                    return Ok((r, Repr::Boxed));
+                }
+                // repr(x): strings quoted, as inside containers.
+                if name == "repr" {
+                    if args.len() != 1 {
+                        return nope("repr() with other than one argument");
+                    }
+                    let (v, o) = self.expr_borrow(&args[0])?;
+                    let r = self.call_value(&format!("call i32 @p2w_repr_of(i32 {v})"));
                     self.release_if_owned(&v, o);
                     return Ok((r, Repr::Boxed));
                 }

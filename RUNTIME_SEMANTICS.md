@@ -113,6 +113,34 @@ The kinds are resolved at compile time (a built-in type, a class the program def
 | `float(Count(3))  # __float__ returns an int` | trap | `TypeError: __float__ returned non-float (type int)` |
 | `float(Plain())  # no __float__` | trap | `TypeError: expected a number, got 'Plain'` |
 
+## Enum
+
+`class C(Enum)` is lowered in the shared front end (`src/enums.rs`) to an ordinary class whose members are made once, so every surface gets the same enum. Members print as `Light.RED`, compare by identity, and iterate in declaration order. Looking a member up by value (`Light(2)`) is refused for now, as are duplicate values (CPython silently makes an alias).
+
+| program | where | result |
+|---|---|---|
+| `print(Light.RED)` | value | `Light.RED` |
+| `Light.GREEN.name, Light.GREEN.value` | value | `GREEN 2` |
+| `repr(Light.GREEN)` | value | `<Light.GREEN: 2>` |
+| `Light.RED == Light.RED, Light.RED == Light.GREEN` | value | `True False` |
+| `for l in Light: print(l.name)` | value | `RED ⏎ GREEN` |
+| `len(Light)` | value | `2` |
+| `isinstance(Light.RED, Light)` | value | `True` |
+| `Light(2)` | compile error | `line 5: `Light(2)` looks a member up by its value, which isn't supported yet: name the member instead, like `Light.SOME_MEMBER`` |
+
+## repr()
+
+`repr()` quotes strings, and on an instance runs `__repr__`, not `__str__` (CPython); objects inside a list print the same way. Native gained `repr()` and this rule on 2026-11-21.
+
+| program | where | result |
+|---|---|---|
+| `repr('hi')` | value | `'hi'` |
+| `repr(3)` | value | `3` |
+| `repr(2.5)` | value | `2.5` |
+| `repr(Both(1))  # has __str__ and __repr__` | value | `Both(1)` |
+| `print(Both(1))` | value | `str1` |
+| `print([Both(1), Both(2)])` | value | `[Both(1), Both(2)]` |
+
 ## Trigonometry
 
 sin/cos/tan/asin/acos/atan/atan2/hypot through the same vendored libm as exp/log (bit-identical on WASM and native); radians/degrees are CPython's own one multiply by pi/180. Robots need these for heading and distance to x/y, the bearing to a target, and latitude/longitude to metres. `from math import pi` binds a float where the import runs, as in CPython. Known gap: outside a function's domain (asin(2.0), log(-1.0)) CPython raises ValueError; p2w returns nan.

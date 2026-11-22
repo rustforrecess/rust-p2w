@@ -3333,7 +3333,13 @@ impl Vm {
                     for a in args.iter().rev() {
                         self.push_task(Task::Eval(Rc::new(a.clone())));
                     }
-                } else if let ExprKind::Attr(base, attr) = &obj.kind {
+                } else if let ExprKind::Attr(base, attr) = &obj.kind
+                    // `Light.GREEN.is_stop()`: a CLASS-name base is a class
+                    // variable, not an instance attribute — take the general
+                    // path below, which evaluates `Light.GREEN` first.
+                    && !matches!(&base.kind, ExprKind::Name(cn)
+                        if self.classes.contains_key(cn) && self.lookup(cn).is_none())
+                {
                     // `self.tricks.append(t)` — the receiver lives in an
                     // instance's attrs cell, so mutations write back there.
                     self.push_task(Task::CallMethodOnAttr(
@@ -3446,6 +3452,17 @@ impl Vm {
                 .resolve_method(&o.class, "__len__")
                 .ok_or_else(|| fill_msg(&crate::messages::TYPE_NO_LEN, &[("type", &o.class)]))?;
             return self.call_method_frame(&owner, "__len__", args[0].clone(), Vec::new());
+        }
+        // repr(x): an instance runs its __repr__ (CPython: never __str__);
+        // anything else is its quoted form.
+        if name == "repr" && args.len() == 1 {
+            if let Value::Object(o) = &args[0]
+                && let Some((owner, _)) = self.resolve_method(&o.class, "__repr__")
+            {
+                return self.call_method_frame(&owner, "__repr__", args[0].clone(), Vec::new());
+            }
+            self.push_op(Value::Str(args[0].py_repr()));
+            return Ok(());
         }
         // float() on an instance dispatches __float__; the result is
         // checked when the frame returns (Task::FloatResult).
@@ -5836,6 +5853,18 @@ mod tests {
                 "print(isinstance(3, int), isinstance(True, int), isinstance(3, (str, float)), isinstance([1], list))\n"
             ),
             "True True False True\n"
+        );
+    }
+
+    /// Enum, lowered in the shared front end (enums.rs): members print as
+    /// `Light.RED`, compare by identity, iterate in order. CPython's output.
+    #[test]
+    fn vm_runs_an_enum_like_cpython() {
+        assert_eq!(
+            vm_run(
+                "from enum import Enum\n\nclass Light(Enum):\n    RED = 1\n    YELLOW = 2\n    GREEN = 3\n\n    def is_stop(self):\n        return self == Light.RED\n\ndef next_light(l):\n    if l == Light.RED:\n        return Light.GREEN\n    if l == Light.GREEN:\n        return Light.YELLOW\n    return Light.RED\n\nnow = Light.RED\nprint(now)\nprint(now.name, now.value)\nprint(next_light(now))\nprint(now == Light.RED, now == Light.GREEN, now != Light.GREEN)\nprint(isinstance(now, Light))\nfor l in Light:\n    print(l.name, l.value)\nprint(len(Light))\nprint(repr(Light.GREEN))\nprint(now.is_stop(), Light.GREEN.is_stop())\nfor i in range(4):\n    now = next_light(now)\nprint(now)\n"
+            ),
+            "Light.RED\nRED 1\nLight.GREEN\nTrue False True\nTrue\nRED 1\nYELLOW 2\nGREEN 3\n3\n<Light.GREEN: 3>\nTrue False\nLight.GREEN\n"
         );
     }
 

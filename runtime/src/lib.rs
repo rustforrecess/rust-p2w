@@ -396,6 +396,25 @@ pub extern "C" fn p2w_str_of(v: Value) -> Value {
     p as Value
 }
 
+/// `repr(v)` as a fresh string: `write_repr`, the form containers print
+/// their items in (strings quoted). Borrows `v`.
+#[unsafe(no_mangle)]
+pub extern "C" fn p2w_repr_of(v: Value) -> Value {
+    let mut n = 0usize;
+    write_repr(v, &mut |_| n += 1);
+    let p = alloc(12 + n);
+    wr(p, T_STR);
+    wr(p + 4, 1);
+    live_inc();
+    wr(p + 8, n as u32);
+    let mut i = 0usize;
+    write_repr(v, &mut |b| {
+        wr_byte(p + 12 + i, b);
+        i += 1;
+    });
+    p as Value
+}
+
 /// Resolve Python slice bounds against `len`: apply the `V_NONE` defaults and
 /// clamp explicit indices per CPython's PySlice_AdjustIndices. Traps on
 /// `step == 0`. Returns `(start, stop, step)`.
@@ -3778,6 +3797,13 @@ fn write_repr(v: Value, out: &mut impl FnMut(u8)) {
             out(str_byte(v, i));
         }
         out(b'\'');
+    } else if is_heap(v) && obj_tag(v) == T_OBJECT {
+        // An instance's repr is its __repr__ (CPython; not __str__).
+        let s = unsafe { p2w_obj_repr_r(v) };
+        for i in 0..str_len(s) {
+            out(str_byte(s, i));
+        }
+        p2w_release(s);
     } else {
         write_value(v, out);
     }
@@ -3928,6 +3954,9 @@ unsafe extern "C" {
     /// module. BORROWS `v`; returns the method's owned result, or 0 when
     /// the class has no `__float__`.
     fn p2w_obj_float(v: Value) -> Value;
+    /// `repr()` of an instance — GENERATED per module: `__repr__` if the
+    /// class defines one, else `<Name object>`. Returns an owned heap string.
+    fn p2w_obj_repr_r(v: Value) -> Value;
     /// Operator-dunder dispatch for class instances — GENERATED per module
     /// (op codes above; `__eq__` includes reflected + identity fallback).
     /// BORROWS both operands; returns an owned value.
@@ -4609,6 +4638,13 @@ mod tests {
     // ...and object printing references the module-generated p2w_obj_repr.
     #[unsafe(no_mangle)]
     extern "C" fn p2w_obj_repr(_v: Value) -> Value {
+        str_alloc(b"<object>")
+    }
+
+    // ...and repr() of an instance references the module-generated
+    // p2w_obj_repr_r.
+    #[unsafe(no_mangle)]
+    extern "C" fn p2w_obj_repr_r(_v: Value) -> Value {
         str_alloc(b"<object>")
     }
 
