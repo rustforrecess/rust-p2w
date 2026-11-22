@@ -991,6 +991,11 @@ impl<'a> Parser<'a> {
                     methods.push(Method { name, params, body })
                 }
                 StmtKind::Assign(n, v) => class_vars.push((n, v)),
+                // A docstring: the class's first statement, just a string.
+                StmtKind::Expr(Expr {
+                    kind: ExprKind::Str(_),
+                    ..
+                }) if methods.is_empty() && class_vars.is_empty() => {}
                 // `class Triangle(Shape): pass` — a variant with nothing of
                 // its own, the shape a data definition's leaf usually takes.
                 StmtKind::Pass => {}

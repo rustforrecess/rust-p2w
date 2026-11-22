@@ -803,7 +803,31 @@ fn bind_math_constants(stmts: &mut Vec<Stmt>) {
 /// parameters). Statement order is preserved: each lifted function is inserted
 /// just before the function it came out of, so the step debugger — which
 /// registers a `def` when it executes it — still sees definitions before use.
+/// Drop docstrings: a block's first statement when it is just a string (the
+/// module, every def and method). Nothing reads them at runtime (no
+/// `__doc__` yet), so no backend needs to see them.
+fn drop_docstrings(block: &mut Vec<Stmt>) {
+    if let Some(first) = block.first()
+        && let StmtKind::Expr(e) = &first.kind
+        && matches!(e.kind, ExprKind::Str(_))
+    {
+        let doc = block.remove(0);
+        // `def f(): """Doc."""` alone: keep the body non-empty.
+        if block.is_empty() {
+            block.push(Stmt {
+                kind: StmtKind::Pass,
+                line: doc.line,
+                span: doc.span,
+            });
+        }
+    }
+    for s in block.iter_mut() {
+        child_blocks_mut(s, &mut drop_docstrings);
+    }
+}
+
 pub fn hoist_nested_functions(mut program: Vec<Stmt>) -> Result<Vec<Stmt>, CompileError> {
+    drop_docstrings(&mut program);
     crate::modules::lower_modules(&mut program)?;
     crate::enums::lower_enums(&mut program)?;
     bind_math_constants(&mut program);

@@ -156,6 +156,19 @@ The kinds are resolved at compile time (a built-in type, a class the program def
 | `import units; units.cm(3)` | value | `3.0 cm` |
 | `from units import yards` | compile error | `line 1: units has no `yards` you can import. It has: Distance, cm, feet, inches, m, mm` |
 
+## Docstrings and multi-line text
+
+Triple-quoted strings span lines; the lexer counts the lines inside, so errors after them keep their true line numbers. A docstring (the first statement of the module, a def, a class or a method, when it is just a string) is dropped in the shared front end: nothing reads it at runtime (no `__doc__` yet).
+
+| program | where | result |
+|---|---|---|
+| `print("""two\nlines""")` | value | `two ⏎ lines` |
+| `len('''a\nb''')` | value | `3` |
+| `def area(w, h): """docstring""" ...` | value | `12` |
+| `class with a docstring` | value | `0` |
+| `def f(): """only a docstring"""` | value | `None` |
+| `error after a 3-line string: line 4` | compile error | `line 4: unknown name 'missing_name' (define it with `missing_name = ...` first)` |
+
 ## Trigonometry
 
 sin/cos/tan/asin/acos/atan/atan2/hypot through the same vendored libm as exp/log (bit-identical on WASM and native); radians/degrees are CPython's own one multiply by pi/180. Robots need these for heading and distance to x/y, the bearing to a target, and latitude/longitude to metres. `from math import pi` binds a float where the import runs, as in CPython. Known gap: outside a function's domain (asin(2.0), log(-1.0)) CPython raises ValueError; p2w returns nan.

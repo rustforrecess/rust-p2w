@@ -5856,6 +5856,18 @@ mod tests {
         );
     }
 
+    /// Docstrings are dropped in the front end; triple-quoted text keeps
+    /// its line breaks. Expected output is CPython's.
+    #[test]
+    fn vm_skips_docstrings_and_keeps_multiline_text() {
+        assert_eq!(
+            vm_run(
+                "\"\"\"A robot that counts laps.\n\nThe module docstring is skipped, like every docstring.\n\"\"\"\n\n\nclass Robot:\n    \"\"\"Tracks laps around the pond.\"\"\"\n\n    def __init__(self):\n        \"\"\"Start with no laps.\"\"\"\n        self.laps = 0\n\n    def lap(self):\n        \"\"\"Add one lap.\"\"\"\n        self.laps = self.laps + 1\n\n\ndef area(w, h):\n    \"\"\"Return the area of a w by h rectangle.\n\n    Two lines of description.\n    \"\"\"\n    return w * h\n\n\ndef nothing():\n    \"\"\"Only a docstring.\"\"\"\n\n\nbanner = \"\"\"+--------+\n| ROBOT  |\n+--------+\"\"\"\nprint(banner)\nr = Robot()\nr.lap()\nr.lap()\nprint(r.laps, area(3, 4), nothing())\nprint('''it's \"quoted\"''')\nprint(\"\"\"a \\\njoined line\"\"\")\nprint(len(\"\"\"x\ny\"\"\"))\n"
+            ),
+            "+--------+\n| ROBOT  |\n+--------+\n2 12 None\nit's \"quoted\"\na joined line\n3\n"
+        );
+    }
+
     /// A Python-written module (stdlib/units.py), spliced in the shared
     /// front end (modules.rs). Expected output is CPython's, with stdlib/
     /// on its path.

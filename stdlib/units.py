@@ -1,13 +1,14 @@
-# Units for p2w programs: distances first (docs/UNITS.md).
-#
-# This one file is both what the p2w compiler builds into a program that says
-# `from units import ...` and what CPython imports when this directory is on
-# its path, so the two cannot drift apart. It may only use what p2w compiles
-# (no docstrings yet: they don't lex), which a test checks.
-#
-# A distance is stored in tenths of a millimetre, so whole conversions between
-# mm, cm, m, inches and feet are exact (12 inches is exactly 1.0 feet). A cast
-# scales: inches(feet(1)) is 12.0 inches, the same length shown in inches.
+"""Units for p2w programs: distances first (docs/UNITS.md).
+
+This one file is both what the p2w compiler builds into a program that says
+`from units import ...` and what CPython imports when this directory is on
+its path, so the two cannot drift apart. It may only use what p2w compiles,
+which a test checks.
+
+A distance is stored in tenths of a millimetre, so whole conversions between
+mm, cm, m, inches and feet are exact (12 inches is exactly 1.0 feet). A cast
+scales: inches(feet(1)) is 12.0 inches, the same length shown in inches.
+"""
 
 
 class Distance:

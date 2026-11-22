@@ -584,6 +584,19 @@ pub fn lex_with_comments(src: &str) -> Result<(Vec<Token>, Vec<Comment>), Compil
                 });
                 i += 1;
             }
+            '"' | '\'' if chars.get(i + 1) == Some(&c) && chars.get(i + 2) == Some(&c) => {
+                // Triple-quoted: may span lines. The token keeps its start
+                // line; the lines inside still count for what follows.
+                let (s, ni, newlines) = lex_triple_string(&chars, i, line)?;
+                out.push(Token {
+                    tok: Tok::Str(s),
+                    line,
+                    start: tok_start,
+                    end: tok_start,
+                });
+                i = ni;
+                line += newlines;
+            }
             '"' | '\'' => {
                 let (s, ni) = lex_string(&chars, i, line)?;
                 out.push(Token {
@@ -881,6 +894,61 @@ fn lex_fstring(
     Err(CompileError::at(line, "unterminated f-string"))
 }
 
+/// A `'''...'''` or `"""..."""` string starting at `start`: its text, the
+/// index after it, and how many line breaks it spans. CRLF inside reads as
+/// `\n` (as CPython reads source); a backslash before a line break joins
+/// the lines; other escapes are `lex_string`'s.
+fn lex_triple_string(
+    chars: &[char],
+    start: usize,
+    line: usize,
+) -> Result<(String, usize, usize), CompileError> {
+    let quote = chars[start];
+    let mut i = start + 3;
+    let mut s = String::new();
+    let mut newlines = 0usize;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == quote && chars.get(i + 1) == Some(&quote) && chars.get(i + 2) == Some(&quote) {
+            return Ok((s, i + 3, newlines));
+        }
+        if c == '\\' && i + 1 < chars.len() {
+            let e = chars[i + 1];
+            if e == '\n' || (e == '\r' && chars.get(i + 2) == Some(&'\n')) {
+                i += if e == '\r' { 3 } else { 2 };
+                newlines += 1;
+                continue;
+            }
+            s.push(match e {
+                'n' => '\n',
+                't' => '\t',
+                'r' => '\r',
+                '0' => '\0',
+                '\\' => '\\',
+                '\'' => '\'',
+                '"' => '"',
+                other => other,
+            });
+            i += 2;
+            continue;
+        }
+        if c == '\r' && chars.get(i + 1) == Some(&'\n') {
+            i += 1;
+            continue;
+        }
+        if c == '\n' {
+            newlines += 1;
+        }
+        s.push(c);
+        i += 1;
+    }
+    let q: String = std::iter::repeat_n(quote, 3).collect();
+    Err(CompileError::at(
+        line,
+        format!("this {q} text never ends: add the closing {q}"),
+    ))
+}
+
 fn lex_string(chars: &[char], start: usize, line: usize) -> Result<(String, usize), CompileError> {
     let quote = chars[start];
     let mut i = start + 1;
@@ -916,6 +984,52 @@ fn lex_string(chars: &[char], start: usize, line: usize) -> Result<(String, usiz
 
 #[cfg(test)]
 mod tests {
+    fn str_tokens(src: &str) -> Vec<(String, usize)> {
+        lex(src)
+            .unwrap()
+            .into_iter()
+            .filter_map(|t| match t.tok {
+                Tok::Str(s) => Some((s, t.line)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn triple_quoted_strings_span_lines_and_keep_line_numbers() {
+        let src = "a = \"\"\"one\ntwo\"\"\"\nb = 'x'\n";
+        // The string keeps its START line; the next token is on line 3.
+        assert_eq!(
+            str_tokens(src),
+            vec![("one\ntwo".to_string(), 1), ("x".to_string(), 3)]
+        );
+        let names: Vec<usize> = lex(src)
+            .unwrap()
+            .into_iter()
+            .filter(|t| matches!(&t.tok, Tok::Name(n) if n == "b"))
+            .map(|t| t.line)
+            .collect();
+        assert_eq!(names, vec![3]);
+    }
+
+    #[test]
+    fn triple_quoted_crlf_reads_as_newline_and_backslash_joins() {
+        assert_eq!(str_tokens("s = '''a\r\nb'''\n")[0].0, "a\nb");
+        assert_eq!(str_tokens("s = '''a \\\nb'''\n")[0].0, "a b");
+        assert_eq!(str_tokens("s = '''it's \"x\"'''\n")[0].0, "it's \"x\"");
+    }
+
+    #[test]
+    fn unterminated_triple_quoted_string_says_what_to_add() {
+        let e = lex("s = \"\"\"never ends\nmore\n").unwrap_err();
+        assert_eq!(e.line, Some(1));
+        assert!(
+            e.message.contains("add the closing \"\"\""),
+            "{}",
+            e.message
+        );
+    }
+
     use super::*;
 
     fn toks(src: &str) -> Vec<Tok> {

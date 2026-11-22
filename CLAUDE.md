@@ -33,8 +33,8 @@ enough to ship.**
 
 **`stdlib/*.py` is one file for two worlds.** Each Python-written module
 (`units`) is spliced into programs by `src/modules.rs` *and* is what CPython
-imports with `stdlib/` on its path. So it may only use what p2w compiles (no
-docstrings yet: they don't lex), and its behaviour is checked against
+imports with `stdlib/` on its path. So it may only use what p2w compiles,
+and its behaviour is checked against
 CPython (`PYTHONPATH=stdlib python …`) like any probe.
 
 ## Generated documents — regenerate, never hand-edit

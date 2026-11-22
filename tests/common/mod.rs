@@ -427,6 +427,38 @@ pub fn groups() -> Vec<Group> {
             ],
         },
         Group {
+            title: "Docstrings and multi-line text",
+            note: "Triple-quoted strings span lines; the lexer counts the \
+                   lines inside, so errors after them keep their true line \
+                   numbers. A docstring (the first statement of the module, \
+                   a def, a class or a method, when it is just a string) is \
+                   dropped in the shared front end: nothing reads it at \
+                   runtime (no `__doc__` yet).",
+            probes: vec![
+                p(
+                    "print(\"\"\"two\\nlines\"\"\")",
+                    "print(\"\"\"two\nlines\"\"\")\n",
+                ),
+                p("len('''a\\nb''')", "print(len('''a\nb'''))\n"),
+                p(
+                    "def area(w, h): \"\"\"docstring\"\"\" ...",
+                    "def area(w, h):\n    \"\"\"Return the area.\"\"\"\n    return w * h\nprint(area(3, 4))\n",
+                ),
+                p(
+                    "class with a docstring",
+                    "class Lap:\n    \"\"\"Counts laps.\"\"\"\n    def __init__(self):\n        \"\"\"Start at zero.\"\"\"\n        self.n = 0\nprint(Lap().n)\n",
+                ),
+                p(
+                    "def f(): \"\"\"only a docstring\"\"\"",
+                    "def f():\n    \"\"\"Only a docstring.\"\"\"\nprint(f())\n",
+                ),
+                p(
+                    "error after a 3-line string: line 4",
+                    "x = \"\"\"a\nb\nc\"\"\"\nprint(missing_name)\n",
+                ),
+            ],
+        },
+        Group {
             title: "Trigonometry",
             note: "sin/cos/tan/asin/acos/atan/atan2/hypot through the same \
                    vendored libm as exp/log (bit-identical on WASM and \

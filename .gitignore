@@ -2,3 +2,6 @@
 
 # Unrelated local data files (coursework ARFF datasets) — never commit.
 *.arff
+
+# CPython bytecode from running stdlib/*.py directly
+__pycache__/
