@@ -1,0 +1,378 @@
+//! Modules written in Python (`stdlib/*.py`), spliced into the program in the
+//! shared front end, so every surface (WASM, native, the Stepper) runs the
+//! same module code. Each file is also exactly what CPython imports when
+//! `stdlib/` is on its path, so the two cannot drift (docs/UNITS.md, step 2).
+//!
+//! `from units import mm` or `import units` adds the module's statements to
+//! the front of the program with every top-level name renamed to `units.mm`,
+//! a name no program can write (as comprehension variables become `x.c1`).
+//! The student's uses are rewritten to match: `mm(5)` and `units.mm(5)` both
+//! become a call of `units.mm`. Everything is resolved here, at compile time,
+//! so no name is looked up at runtime (SUBSET_POLICY.md, the bright line).
+//!
+//! Refused, each with a message: importing a name the module does not export
+//! (missing, or private with a leading `_`), rebinding an imported name, and
+//! `import` of a module inside a function.
+
+use crate::ast::{Expr, ExprKind, Stmt, StmtKind};
+use crate::error::{CompileError, ErrorKind};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// Every Python-written module: its name and source.
+pub(crate) const MODULES: &[(&str, &str)] = &[("units", include_str!("../stdlib/units.py"))];
+
+fn source_of(module: &str) -> Option<&'static str> {
+    MODULES.iter().find(|(n, _)| *n == module).map(|(_, s)| *s)
+}
+
+/// The names a module defines at top level, in source order.
+fn top_level_names(stmts: &[Stmt]) -> Vec<String> {
+    let mut out = Vec::new();
+    for s in stmts {
+        let n = match &s.kind {
+            StmtKind::Def { name, .. } | StmtKind::ClassDef { name, .. } => Some(name.clone()),
+            StmtKind::Assign(name, _) | StmtKind::AnnAssign { name, .. } => Some(name.clone()),
+            _ => None,
+        };
+        if let Some(n) = n
+            && !out.contains(&n)
+        {
+            out.push(n);
+        }
+    }
+    out
+}
+
+/// Rename every reference in `stmts` (definitions, names, calls, class
+/// bases, class-name attribute bases) through `map`.
+fn rename(stmts: &mut [Stmt], map: &BTreeMap<String, String>) {
+    for s in stmts.iter_mut() {
+        match &mut s.kind {
+            StmtKind::Def { name, .. }
+            | StmtKind::Assign(name, _)
+            | StmtKind::AnnAssign { name, .. } => {
+                if let Some(to) = map.get(name.as_str()) {
+                    *name = to.clone();
+                }
+            }
+            StmtKind::ClassDef { name, base, .. } => {
+                if let Some(to) = map.get(name.as_str()) {
+                    *name = to.clone();
+                }
+                if let Some(b) = base
+                    && let Some(to) = map.get(b.as_str())
+                {
+                    *b = to.clone();
+                }
+            }
+            StmtKind::Global(names) => {
+                for n in names.iter_mut() {
+                    if let Some(to) = map.get(n.as_str()) {
+                        *n = to.clone();
+                    }
+                }
+            }
+            _ => {}
+        }
+        crate::hoist::stmt_exprs_mut(s, &mut |e| rename_expr(e, map));
+        crate::hoist::child_blocks_mut(s, &mut |b| rename(b, map));
+    }
+}
+
+fn rename_expr(e: &mut Expr, map: &BTreeMap<String, String>) {
+    crate::fnval::each_child_expr_mut(e, &mut |c| rename_expr(c, map));
+    match &mut e.kind {
+        ExprKind::Name(n) | ExprKind::Call(n, _) => {
+            if let Some(to) = map.get(n.as_str()) {
+                *n = to.clone();
+            }
+        }
+        _ => {}
+    }
+}
+
+/// `units.mm(5)` / `units.Distance` in student code -> the spliced names.
+fn rewrite_module_refs(
+    stmts: &mut [Stmt],
+    module: &str,
+    exported: &BTreeSet<String>,
+) -> Result<(), CompileError> {
+    let mut err = None;
+    for s in stmts.iter_mut() {
+        crate::hoist::stmt_exprs_mut(s, &mut |e| {
+            if err.is_none()
+                && let Err(x) = rewrite_ref_expr(e, module, exported)
+            {
+                err = Some(x);
+            }
+        });
+        crate::hoist::child_blocks_mut(s, &mut |b| {
+            if err.is_none()
+                && let Err(x) = rewrite_module_refs(b, module, exported)
+            {
+                err = Some(x);
+            }
+        });
+    }
+    err.map_or(Ok(()), Err)
+}
+
+fn rewrite_ref_expr(
+    e: &mut Expr,
+    module: &str,
+    exported: &BTreeSet<String>,
+) -> Result<(), CompileError> {
+    let mut err = None;
+    crate::fnval::each_child_expr_mut(e, &mut |c| {
+        if err.is_none()
+            && let Err(x) = rewrite_ref_expr(c, module, exported)
+        {
+            err = Some(x);
+        }
+    });
+    if let Some(x) = err {
+        return Err(x);
+    }
+    let line = e.line;
+    let check = |attr: &str| -> Result<String, CompileError> {
+        if exported.contains(attr) {
+            Ok(format!("{module}.{attr}"))
+        } else {
+            Err(missing(line, module, attr, exported))
+        }
+    };
+    match &mut e.kind {
+        ExprKind::MethodCall(obj, attr, args) if matches!(&obj.kind, ExprKind::Name(n) if n == module) =>
+        {
+            let to = check(attr)?;
+            let args = std::mem::take(args);
+            e.kind = ExprKind::Call(to, args);
+        }
+        ExprKind::Attr(obj, attr) if matches!(&obj.kind, ExprKind::Name(n) if n == module) => {
+            let to = check(attr)?;
+            e.kind = ExprKind::Name(to);
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn missing(line: usize, module: &str, name: &str, exported: &BTreeSet<String>) -> CompileError {
+    let list: Vec<&str> = exported.iter().map(String::as_str).collect();
+    CompileError::at(
+        line,
+        format!(
+            "{module} has no `{name}` you can import. It has: {}",
+            list.join(", ")
+        ),
+    )
+    .with_kind(ErrorKind::Name)
+}
+
+/// Every name the student program binds at top level or in a function
+/// (assignments, defs, classes, parameters, loop variables).
+fn bound_names(stmts: &[Stmt], out: &mut Vec<(String, usize)>) {
+    for s in stmts {
+        match &s.kind {
+            StmtKind::Assign(n, _) | StmtKind::AnnAssign { name: n, .. } => {
+                out.push((n.clone(), s.line))
+            }
+            StmtKind::Def {
+                name, params, body, ..
+            } => {
+                out.push((name.clone(), s.line));
+                for p in params {
+                    out.push((p.clone(), s.line));
+                }
+                bound_names(body, out);
+                continue;
+            }
+            StmtKind::ClassDef { name, .. } => out.push((name.clone(), s.line)),
+            StmtKind::For { var, .. } | StmtKind::ForEach { var, .. } => {
+                out.push((var.clone(), s.line))
+            }
+            _ => {}
+        }
+        crate::lint::for_each_child_block(s, |b, _| bound_names(b, out));
+    }
+}
+
+pub fn lower_modules(program: &mut Vec<Stmt>) -> Result<(), CompileError> {
+    // 1. Collect the imports of Python-written modules; refuse ones nested
+    //    in functions (a module is spliced once, at the top).
+    let mut plain: BTreeSet<String> = BTreeSet::new(); // `import units`
+    let mut from: BTreeMap<String, Vec<(String, usize)>> = BTreeMap::new(); // `from units import mm`
+    for s in program.iter_mut() {
+        if let StmtKind::Import(names) = &mut s.kind {
+            for n in names.iter() {
+                let (module, name) = match n.split_once(':') {
+                    Some((m, x)) => (m, Some(x)),
+                    None => (n.as_str(), None),
+                };
+                if source_of(module).is_none() {
+                    continue;
+                }
+                match name {
+                    Some(x) => from
+                        .entry(module.to_string())
+                        .or_default()
+                        .push((x.to_string(), s.line)),
+                    None => {
+                        plain.insert(module.to_string());
+                    }
+                }
+            }
+            names.retain(|n| {
+                let module = n.split_once(':').map_or(n.as_str(), |(m, _)| m);
+                source_of(module).is_none()
+            });
+        }
+    }
+    for s in program.iter() {
+        let mut nested = None;
+        crate::lint::for_each_child_block(s, |b, _| {
+            for t in b {
+                if let StmtKind::Import(names) = &t.kind
+                    && names.iter().any(|n| {
+                        source_of(n.split_once(':').map_or(n.as_str(), |(m, _)| m)).is_some()
+                    })
+                {
+                    nested.get_or_insert(t.line);
+                }
+            }
+        });
+        if let Some(line) = nested {
+            return Err(CompileError::at(
+                line,
+                "put this `import` at the top of the program, not inside a block".to_string(),
+            )
+            .with_kind(ErrorKind::NotSupported));
+        }
+    }
+    program.retain(|s| !matches!(&s.kind, StmtKind::Import(names) if names.is_empty()));
+    let used: BTreeSet<String> = plain.iter().cloned().chain(from.keys().cloned()).collect();
+    if used.is_empty() {
+        return Ok(());
+    }
+
+    // 2. Parse each used module and rename its top-level names.
+    let mut spliced: Vec<Stmt> = Vec::new();
+    let mut student_map: BTreeMap<String, String> = BTreeMap::new();
+    let mut bound = Vec::new();
+    bound_names(program, &mut bound);
+    for module in &used {
+        let src = source_of(module).expect("checked above");
+        let tokens = crate::lexer::lex(src)?;
+        let mut stmts = crate::parser::parse(&tokens)?;
+        let names = top_level_names(&stmts);
+        let map: BTreeMap<String, String> = names
+            .iter()
+            .map(|n| (n.clone(), format!("{module}.{n}")))
+            .collect();
+        rename(&mut stmts, &map);
+        // A module's docstring is an expression statement; drop it.
+        stmts.retain(
+            |s| !matches!(&s.kind, StmtKind::Expr(e) if matches!(e.kind, ExprKind::Str(_))),
+        );
+        spliced.extend(stmts);
+        let exported: BTreeSet<String> = names
+            .iter()
+            .filter(|n| !n.starts_with('_'))
+            .cloned()
+            .collect();
+        if plain.contains(module) {
+            if let Some((_, line)) = bound.iter().find(|(n, _)| n == module) {
+                return Err(CompileError::at(
+                    *line,
+                    format!("`{module}` is the module you imported; pick another name here"),
+                )
+                .with_kind(ErrorKind::NotSupported));
+            }
+            rewrite_module_refs(program, module, &exported)?;
+        }
+        for (name, line) in from.get(module).map(Vec::as_slice).unwrap_or(&[]) {
+            if name == "*" {
+                return Err(CompileError::at(
+                    *line,
+                    format!("import the names you use, like `from {module} import mm, inches`"),
+                )
+                .with_kind(ErrorKind::NotSupported));
+            }
+            if !exported.contains(name) {
+                return Err(missing(*line, module, name, &exported));
+            }
+            if let Some((_, l)) = bound.iter().find(|(n, _)| n == name) {
+                return Err(CompileError::at(
+                    *l,
+                    format!("`{name}` was imported from {module}; pick another name here"),
+                )
+                .with_kind(ErrorKind::NotSupported));
+            }
+            student_map.insert(name.clone(), format!("{module}.{name}"));
+        }
+    }
+
+    // 3. The student's own uses of imported names, then splice.
+    rename_uses_only(program, &student_map);
+    spliced.append(program);
+    *program = spliced;
+    Ok(())
+}
+
+/// Like `rename`, but only uses (names, calls, class bases): the student
+/// program never defines an imported name (refused above).
+fn rename_uses_only(stmts: &mut [Stmt], map: &BTreeMap<String, String>) {
+    if map.is_empty() {
+        return;
+    }
+    for s in stmts.iter_mut() {
+        if let StmtKind::ClassDef { base: Some(b), .. } = &mut s.kind
+            && let Some(to) = map.get(b.as_str())
+        {
+            *b = to.clone();
+        }
+        crate::hoist::stmt_exprs_mut(s, &mut |e| rename_expr(e, map));
+        crate::hoist::child_blocks_mut(s, &mut |b| rename_uses_only(b, map));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn units_module_parses_and_uses_only_the_subset() {
+        // Every Python-written module must compile on both backends.
+        let src = "from units import mm, inches, feet\nprint(feet(inches(12)))\nprint(mm(5))\n";
+        crate::compile_to_wat(src).expect("wasm");
+        crate::compile_to_llvm_ir(src).expect("native");
+    }
+
+    #[test]
+    fn refuses_a_private_or_missing_name() {
+        let e = crate::compile_to_wat("from units import _distance\n")
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("units has no `_distance`"), "{e}");
+        let e = crate::compile_to_wat("from units import yards\n")
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("units has no `yards`"), "{e}");
+    }
+
+    #[test]
+    fn refuses_rebinding_an_imported_name() {
+        let e = crate::compile_to_wat("from units import mm\nmm = 5\n")
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("`mm` was imported from units"), "{e}");
+    }
+
+    #[test]
+    fn module_attribute_form_works() {
+        let src = "import units\nd = units.cm(3)\nprint(d)\nprint(units.feet(units.inches(12)))\n";
+        crate::compile_to_wat(src).expect("wasm");
+        let e = crate::compile_to_wat("import units\nprint(units.yards(1))\n")
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("units has no `yards`"), "{e}");
+    }
+}

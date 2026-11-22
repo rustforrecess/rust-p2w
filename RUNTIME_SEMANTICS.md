@@ -141,6 +141,21 @@ The kinds are resolved at compile time (a built-in type, a class the program def
 | `print(Both(1))` | value | `str1` |
 | `print([Both(1), Both(2)])` | value | `[Both(1), Both(2)]` |
 
+## The units module (Python-written)
+
+`stdlib/units.py` is ordinary p2w Python, spliced into the program in the shared front end (`src/modules.rs`), and the same file CPython imports. Distances are stored in tenths of a millimetre, so whole conversions are exact; a cast scales. Distances only so far; angles and durations follow the same pattern.
+
+| program | where | result |
+|---|---|---|
+| `feet(inches(12))` | value | `1.0 feet` |
+| `inches(feet(1))` | value | `12.0 inches` |
+| `inches(cm(30))` | value | `11.811023622047244 inches` |
+| `mm(250) + cm(5)` | value | `300.0 mm` |
+| `mm(250) < cm(30), mm(250) == cm(25)` | value | `True True` |
+| `float(mm(250))` | value | `250.0` |
+| `import units; units.cm(3)` | value | `3.0 cm` |
+| `from units import yards` | compile error | `line 1: units has no `yards` you can import. It has: Distance, cm, feet, inches, m, mm` |
+
 ## Trigonometry
 
 sin/cos/tan/asin/acos/atan/atan2/hypot through the same vendored libm as exp/log (bit-identical on WASM and native); radians/degrees are CPython's own one multiply by pi/180. Robots need these for heading and distance to x/y, the bearing to a target, and latitude/longitude to metres. `from math import pi` binds a float where the import runs, as in CPython. Known gap: outside a function's domain (asin(2.0), log(-1.0)) CPython raises ValueError; p2w returns nan.

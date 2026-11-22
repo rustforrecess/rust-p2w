@@ -5856,6 +5856,19 @@ mod tests {
         );
     }
 
+    /// A Python-written module (stdlib/units.py), spliced in the shared
+    /// front end (modules.rs). Expected output is CPython's, with stdlib/
+    /// on its path.
+    #[test]
+    fn vm_runs_the_units_module_like_cpython() {
+        assert_eq!(
+            vm_run(
+                "from units import mm, cm, inches, feet, Distance\n\nprint(feet(inches(12)))\nprint(inches(feet(1)))\nprint(feet(inches(18)))\nprint(inches(cm(30)))\nd = mm(250)\nprint(d, float(d))\nprint(d + cm(5))\nprint(d < cm(30), d > cm(30), d == cm(25), d == 250)\nprint(d * 2)\nprint(repr(inches(3)))\nprint(isinstance(d, Distance), isinstance(5, Distance))\ntotal = mm(0)\nfor step in [mm(100), cm(2), inches(1)]:\n    total = total + step\nprint(total)\n"
+            ),
+            "1.0 feet\n12.0 inches\n1.5 feet\n11.811023622047244 inches\n250.0 mm 250.0\n300.0 mm\nTrue False True False\n500.0 mm\ninches(3.0)\nTrue False\n145.4 mm\n"
+        );
+    }
+
     /// Enum, lowered in the shared front end (enums.rs): members print as
     /// `Light.RED`, compare by identity, iterate in order. CPython's output.
     #[test]

@@ -31,6 +31,12 @@ board means a program compiles at school and fails on the device.
 **If you cannot write the error message, the feature is not understood well
 enough to ship.**
 
+**`stdlib/*.py` is one file for two worlds.** Each Python-written module
+(`units`) is spliced into programs by `src/modules.rs` *and* is what CPython
+imports with `stdlib/` on its path. So it may only use what p2w compiles (no
+docstrings yet: they don't lex), and its behaviour is checked against
+CPython (`PYTHONPATH=stdlib python …`) like any probe.
+
 ## Generated documents — regenerate, never hand-edit
 
 These are produced by running real programs, and a test fails if they drift.

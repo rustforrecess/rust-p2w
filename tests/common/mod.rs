@@ -387,6 +387,46 @@ pub fn groups() -> Vec<Group> {
             ],
         },
         Group {
+            title: "The units module (Python-written)",
+            note: "`stdlib/units.py` is ordinary p2w Python, spliced into \
+                   the program in the shared front end (`src/modules.rs`), \
+                   and the same file CPython imports. Distances are stored \
+                   in tenths of a millimetre, so whole conversions are \
+                   exact; a cast scales. Distances only so far; angles and \
+                   durations follow the same pattern.",
+            probes: vec![
+                p(
+                    "feet(inches(12))",
+                    "from units import mm, cm, inches, feet\nprint(feet(inches(12)))\n",
+                ),
+                p(
+                    "inches(feet(1))",
+                    "from units import mm, cm, inches, feet\nprint(inches(feet(1)))\n",
+                ),
+                p(
+                    "inches(cm(30))",
+                    "from units import mm, cm, inches, feet\nprint(inches(cm(30)))\n",
+                ),
+                p(
+                    "mm(250) + cm(5)",
+                    "from units import mm, cm, inches, feet\nprint(mm(250) + cm(5))\n",
+                ),
+                p(
+                    "mm(250) < cm(30), mm(250) == cm(25)",
+                    "from units import mm, cm, inches, feet\nprint(mm(250) < cm(30), mm(250) == cm(25))\n",
+                ),
+                p(
+                    "float(mm(250))",
+                    "from units import mm, cm, inches, feet\nprint(float(mm(250)))\n",
+                ),
+                p(
+                    "import units; units.cm(3)",
+                    "import units\nprint(units.cm(3))\n",
+                ),
+                p("from units import yards", "from units import yards\n"),
+            ],
+        },
+        Group {
             title: "Trigonometry",
             note: "sin/cos/tan/asin/acos/atan/atan2/hypot through the same \
                    vendored libm as exp/log (bit-identical on WASM and \

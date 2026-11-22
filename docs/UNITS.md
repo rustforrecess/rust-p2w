@@ -198,7 +198,7 @@ state enums add two more:
 | ~~`isinstance(x, C)` with a user class~~ | SHIPPED 2026-11-21 on every surface (built-in types, user classes incl. subclasses, tuples; kinds resolved at compile time) | `feet(d)` telling a number from a distance |
 | ~~`__float__` dispatch~~ | SHIPPED 2026-11-21 on every surface (`float(x)` runs the class's `__float__`; a non-float result is CPython's TypeError) | `float(inches(d))` |
 | ~~`str(float)`~~ | FIXED 2026-11-14 (was "str() of 'float' values isn't supported yet" on WASM) | `__str__` printing `1.0 feet` |
-| A module written partly in Python | host modules are native function tables only | shipping the classes |
+| A module written ~~partly~~ in Python | SHIPPED 2026-11-21 for pure-Python modules: `stdlib/units.py`, spliced by `src/modules.rs`; mixing Python with a host table (`robot`) is next | shipping the classes |
 | ~~`class C(Enum)`~~ | SHIPPED 2026-11-21 on every surface, lowered in the shared front end (`src/enums.rs`); value lookup `C(v)` and duplicate values refused for now | `robot.Tag`, and students' own state machines |
 | `robot.AngleEnum`: an enum whose members are angles | not present | `robot.Tilt` being an angle; see below |
 

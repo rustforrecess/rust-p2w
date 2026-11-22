@@ -47,6 +47,7 @@ mod lexer;
 mod lint;
 mod llvm;
 mod math_wat;
+mod modules;
 mod parser;
 mod repr;
 mod reuse;

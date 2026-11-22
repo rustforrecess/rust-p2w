@@ -710,9 +710,11 @@ fn scope_bindings(stmts: &[Stmt], out: &mut HashSet<String>) {
                     out.extend(crate::hoist::declared_globals(&m.body));
                 }
             }
+            // `import m` binds `m`; `from m import x` (parser encoding
+            // "m:x") binds `x`.
             StmtKind::Import(names) => {
                 for n in names {
-                    out.insert(n.clone());
+                    out.insert(n.split_once(':').map_or(n.as_str(), |(_, x)| x).to_string());
                 }
             }
             _ => {}
@@ -3635,6 +3637,17 @@ mod tests {
         // Own field key, own root id, computed head (`\"#\" + …`, bare param):
         // nothing provably foreign, so nothing flags.
         assert_eq!(clean(src, &["poll_bump"], "poll"), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_from_import_binds_its_name_not_the_encoding() {
+        // `from units import Distance` binds `Distance` (the parser encodes
+        // it as "units:Distance"); a bare read of it is not undefined.
+        let stmts = crate::parser::parse(
+            &crate::lexer::lex("from units import Distance\nprint(Distance)\n").unwrap(),
+        )
+        .unwrap();
+        assert!(undefined_name_warnings(&stmts).is_empty());
     }
 
     #[test]
