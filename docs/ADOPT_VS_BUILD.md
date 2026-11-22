@@ -8,6 +8,14 @@ and implementations (everything here is MIT), while owning the compiler. Not
 because of Not‑Invented‑Here — because the intersection is genuinely unoccupied,
 which is also the moat.*
 
+> **Updated 2026-11-21.** The argument below still holds; several facts
+> changed since July. MicroPython is now rejected everywhere (Nov 5), the
+> Pico-native backend runs on real hardware, first-class functions shipped,
+> and the landscape gained PyMCU and Monty. Superseded statements are marked
+> in place; [Status as of 2026-11-21](#status--as-of-2026-11-21) is the
+> current one-screen summary. The July sections stay as the record of how
+> the decision was reached.
+
 ---
 
 ## The thing that keeps happening
@@ -55,9 +63,13 @@ See the [Jul 17 addendum](#session-addendum--jul-17-2026-micropython-deepdive-px
 |---|---|---|
 | **SPy** (spylang) | Fast **compiled** Python‑variant; the blue/red phase split | **#2 transfer** (it's a *variant* — `i32`/`@blue`/`dynamic`; the `int→i32` alias softens this) **and #1 browser** (compiler is Python **and emits C** → in a browser that's Pyodide + interpreter, or a toolchain) |
 | **Pyodide** | Max capability — real CPython, numpy/sklearn, real error messages | **#1 tiny payload** (~6–10 MB) and, in practice, **#3** (glass‑box is *possible* via `ast`/`settrace`, but it's heavy and you don't own the pipeline) |
-| **MicroPython** | Fits the Pico; huge driver/`machine`/PIO ecosystem | **#3 glass‑box** (black‑box interpreter — no AST, no lint/evidence/scaffold hooks). Great **robot** runtime; never the browser |
+| **MicroPython** | Fits the Pico; huge driver/`machine`/PIO ecosystem | **#3 glass‑box** (black‑box interpreter — no AST, no lint/evidence/scaffold hooks). ~~Great **robot** runtime~~ **Rejected everywhere 2026‑11‑05**, not even an interim Pico runtime: our compiler reaches the Pico itself. Never the browser |
 | **RustPython** | CPython‑exact *behaviour*, in Rust; healthy MIT community | Browser = **interpreter‑in‑a‑tab** (gives up #1 payload/speed **and** #3 glass‑box); Pico = **can't fit** (`std`, GC, size → gives up #4) |
 | **Skulpt** | In‑browser JS Python, historically | **#2** (dated, partial) and **#3**; not a serious base today |
+| **PyMCU** (added Nov 2026) | Compiled, typed Python subset to bare‑metal firmware, no runtime; AVR beta, RP2040/RP2350 alpha; hardware‑validated; Adafruit partner | **#1 / #6** (compiler is C#, not browser‑embeddable) and a different subset (static hardware‑width types, no heap by default). **Same lane, complementary**: the natural partner (shared conformance tests), not a substrate. MIT. |
+| **Monty** (Pydantic, added Nov 2026) | Sandboxed Python 3.14 subset in Rust for AI‑written code; host reachable only through passed‑in functions (our capability model); resource limits | **#3 / #7** (an interpreter: no glass‑box assessment layer, no Pico or custom targets) and real‑time. A **reference and a third differential‑testing implementation**, not a substrate. MIT. |
+| **MakeCode** (Microsoft, added Nov 2026) | Mature K‑12 platform, huge reach; blocks ⇄ code; compiles for micro:bit‑class boards | **#2 transfer** (TypeScript at the core; its Python is translated to it). The **closest architecture** to ours, and evidence the approach works. |
+| **Mojo** (added Nov 2026) | Fast compiled language, open‑sourced at 1.0 (Aug 2026, Apache‑2.0) | **#2**: formally **abandoned the Python‑superset goal** (Aug 2026); aims at GPU/edge AI, not browsers, MCUs or education. Its source is now readable for ideas (ownership, MLIR lowering). |
 | **ruff / rustpython‑parser / ‑unparser** | *Parts* (parse / unparse), not runtimes | **Stance updated Jul 17 — see the addendum.** ruff's `ruff_python_parser` / `ruff_python_ast` are now the **recommended front‑end to *adopt via an adapter*** (Rust, full‑Python AST + spans, MIT) — keeping our own AST + compiler. The old "heavy → **#1**" worry is now a **measured gate** (wasm‑size delta); the "unstable internal crate" risk is mitigated by **git‑pin + adapter shield**. rustpython‑parser is **frozen/superseded**; the unparser is a 2‑star project on that dead AST. Net: **adopt ruff's *parser part*, still own the compiler.** |
 
 ### In prose, the load‑bearing ones
@@ -86,7 +98,8 @@ See the [Jul 17 addendum](#session-addendum--jul-17-2026-micropython-deepdive-px
   in Python. Its blue/red (redshift) layering is in fact **well‑suited** to
   analysis (analyze the pre‑redshift tree, exactly the parse→lower split rust‑p2w
   needs). So the assessment layer is **buildable** on SPy — the objection is not
-  impossibility, it's **fit and sovereignty**: you'd couple your ~8.3k‑line moat to
+  impossibility, it's **fit and sovereignty**: you'd couple your moat (~8.3k lines
+  then; ~14k of analysis by Nov 2026) to
   (i) a **v0.1.0, "design‑incomplete"** AST that's still being redesigned, (ii) a
   **different language's** AST (`@blue`/`struct`/`i32`/generics — Python
   teaching‑concepts map onto it only partially), and (iii) **undocumented internals
@@ -102,9 +115,11 @@ See the [Jul 17 addendum](#session-addendum--jul-17-2026-micropython-deepdive-px
   table — because interpreters can't sustain it (Pyodide *and* MicroPython both
   fail 120 Hz).
 
-- **MicroPython** is not a competitor for the browser at all — it's the **robot**
-  answer, and it's already in our plan for exactly that. Its cost is glass‑box:
-  it's a black box, so none of the assessment layer can attach.
+- **MicroPython** is not a competitor for the browser at all. Its cost is
+  glass‑box: it's a black box, so none of the assessment layer can attach.
+  *(Superseded 2026‑11‑05: this said "it's the **robot** answer, already in our
+  plan". It no longer is: the native backend boots on a real Pico 2 W, so the
+  same compiler, and the same assessment layer, reach the robot.)*
 
 - **RustPython** is healthy and admirable, but it can only be *mined*. In the
   browser it is a full interpreter compiled to WASM — a smaller Pyodide, still a
@@ -163,8 +178,9 @@ stack, and someone has to.** The forcing function is one requirement we can't dr
 **So the compiler is forced infrastructure — and the fix for "I'm not a compiler
 person" is not to adopt someone's compiler (there is no client‑side‑real‑time one
 to adopt), it's to *split the ownership*.** The codebase is already architected for
-exactly this: the assessment layer is **parse‑only, ~8.3k lines, with zero codegen
-dependency**; the engine is a separate ~21k. So:
+exactly this: the assessment layer is **parse‑only, with zero codegen
+dependency**, and the engine is separate (measured 2026‑11‑21, non‑test code:
+**~14k lines of analysis, ~25k that compile**; ~8.3k and ~21k in July). So:
 
 - **The education / AI person owns the product:** the teaching layer (lints,
   evidence, scaffolds, blocks ⇄ code, step‑debug), the curriculum, and the **spec of
@@ -201,6 +217,12 @@ ever needed, is a *separate* Pyodide‑backed mode — a clean boundary, not the
 So the transfer thesis now spans **language (match CPython) + libraries (match
 numpy/pandas) + robot (same source → Pico)** — all compiled for real‑time, all
 glass‑box, all differential‑tested. That is the coherent, unoccupied product.
+
+*Since Nov 2026 the mechanism exists:* a library can be **written in p2w
+Python** (`stdlib/*.py`, spliced in the front end by `src/modules.rs`), and the
+same file is what CPython imports, so the two cannot drift. `units` (distances,
+angles, durations) shipped first; a numpy‑API subset can be written the same
+way, with compiled kernels only where speed needs them.
 
 ## The one caveat that could still flip this
 
@@ -282,6 +304,10 @@ Four checks, because "just adopt MicroPython" kept resurfacing:
 runtime** for robotics‑now + compiled‑kernel host via user C modules. Never the
 browser, never the front‑end.
 
+*(Superseded 2026‑11‑05: no MicroPython anywhere, not even as the interim Pico
+runtime. Our own compiler is the path to the Pico 2 W; the analysis above of why
+MicroPython can't host the assessment layer still stands.)*
+
 ### PXC — corrected: it's the *packaging* layer, not a codegen target
 
 PXC = `edly-io/pxc` (Apache‑2.0): *"a new standard for learning activities to
@@ -356,12 +382,14 @@ technical question is settled; the bottleneck is **people.** The role, bounded:
   mostly tooling).
 - Owns **exceptions** and **first‑class functions** (the two open language features;
   first‑class fns break the current lambda‑lifting closure equivalence → need real
-  environments / escape analysis).
+  environments / escape analysis). *(Nov 2026: first‑class functions shipped for
+  the monomorphic case, 11ed45e; the general case remains. Exceptions have a
+  written gate‑by‑gate case awaiting review, `SUBSET_POLICY.md`, 9c70add.)*
 
 **Educator (Jason) keeps:** the teaching layer (lints / evidence / scaffolds /
 blocks / step‑debug), curriculum, the **library‑API spec**, and the **PXC /
-Lesson‑Player packaging + xAPI/CASE** — the parse‑only ~8.3k‑line moat with zero
-codegen dependency.
+Lesson‑Player packaging + xAPI/CASE** — the parse‑only moat (~8.3k lines then,
+~14k now) with zero codegen dependency.
 
 **Where the person lives:** the **ruff/Astral, SPy, PyPy, RustPython** communities —
 Python‑compiler people. The "mine ideas + contribute a direct‑to‑WASM backend to
@@ -370,7 +398,50 @@ problem, not an architecture one.**
 
 ---
 
+## Status — as of 2026-11-21
+
+A one‑screen summary for a collaborator picking this up cold. Every line was
+checked against the repository or a dated decision.
+
+**Decided (and built):**
+- **Own the compiler.** Unchanged, and stronger: #6 client‑side compilation and
+  #7 custom emit targets are both shipped, and no alternative found since July
+  provides both.
+- **No MicroPython anywhere** (2026‑11‑05). Our compiler reaches the robot.
+- **The Pico‑native backend is real**, not a nice‑to‑have: a real Pico 2 W boots
+  p2w programs (UART, `input()`, the temperature sensor, the `every()` scheduler);
+  Raspberry Pi 4/5 and Zero 2 W run as ordinary Linux targets. July's "last open
+  design decision" is answered by building it.
+- **The two backends agree:** 0 of 262 probes differ between WASM and native
+  (`BACKEND_DIVERGENCE.md`); the Stepper is tested against the same
+  CPython outputs in its own unit tests (it is not in that matrix).
+- **Verification is part of the build:** Miri (no undefined behaviour) and Kani
+  (bounded proofs of the allocator) run on the native runtime; a type checker
+  with provenance‑based messages gates every surface.
+- **The language grew, on every surface at once:** first‑class functions
+  (monomorphic), `sorted(key=)`, `isinstance`, `__float__`, `Enum`,
+  docstrings and multi‑line strings, and modules written in p2w Python
+  (`stdlib/units.py`).
+- **Standards:** WASI 0.3 for new interfaces (decided 2026‑11‑21); the
+  `wit-bindgen` async spike passed on wasmtime and jco
+  (`HOST_INTERFACE.md`). PXC stays the packaging layer; the linear‑memory
+  component path runs through jco.
+- **Split ownership** (educator: teaching layer + library‑API spec + packaging;
+  compiler person: engine) is unchanged.
+
+**Open:**
+- **The hire.** Still the main blocker.
+- **Exceptions:** a written case through all four gates awaits review
+  (`SUBSET_POLICY.md`, "Reopened 2026‑11‑21"); no code until then.
+- **The ruff spike** (wasm‑size delta + beginner‑error regression): not started.
+- **Collaboration:** PyMCU (shared conformance tests) and Monty (a third
+  implementation to test against) are the natural first contacts; not started.
+
 ## Status — decided vs. open (as of Jul 17 2026)
+
+*Kept as the record. Superseded since: "MicroPython = interim Pico runtime"
+(rejected 2026‑11‑05); "first‑class functions" open (shipped, monomorphic case);
+"the thesis question" (the native backend runs on real hardware).*
 
 A one‑screen summary for a collaborator picking this up cold.
 
