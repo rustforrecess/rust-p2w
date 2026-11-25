@@ -1120,6 +1120,7 @@ impl Stepper {
             BinOp::NotIn => Ok(Value::Bool(!contains(&r, &l)?)),
             BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => compare(op, &l, &r),
             BinOp::Add => add(&l, &r),
+            BinOp::MatMul => Err(matmul_unsupported(&l, &r)),
             BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::FloorDiv | BinOp::Mod | BinOp::Pow => {
                 arith(op, &l, &r)
             }
@@ -1813,6 +1814,18 @@ fn expected_number(v: &Value) -> String {
 /// Same, for a binary op — mirroring the compiled blame order: `+` blames the
 /// string operand (the string is the odd one out in a numeric context);
 /// everything else blames left-to-right.
+/// CPython's TypeError for an `@` neither operand supports.
+fn matmul_unsupported(l: &Value, r: &Value) -> String {
+    fill_msg(
+        &crate::messages::TYPE_UNSUPPORTED_OPERAND,
+        &[
+            ("op", "@"),
+            ("left", &type_label(l)),
+            ("right", &type_label(r)),
+        ],
+    )
+}
+
 fn expected_number_bin(op: BinOp, l: &Value, r: &Value) -> String {
     let (lstr, rstr) = (matches!(l, Value::Str(_)), matches!(r, Value::Str(_)));
     let blame = if matches!(op, BinOp::Add) && lstr != rstr {
@@ -2498,6 +2511,8 @@ impl Vm {
                             | "__rsub__"
                             | "__rmul__"
                             | "__rtruediv__"
+                            | "__matmul__"
+                            | "__rmatmul__"
                             | "__add__"
                             | "__sub__"
                             | "__mul__"
@@ -3769,6 +3784,7 @@ impl Vm {
             BinOp::Sub => "__sub__",
             BinOp::Mul => "__mul__",
             BinOp::Div => "__truediv__",
+            BinOp::MatMul => "__matmul__",
             BinOp::Lt => "__lt__",
             BinOp::Le => "__le__",
             BinOp::Gt => "__gt__",
@@ -3809,12 +3825,16 @@ impl Vm {
             BinOp::Sub => Some("__rsub__"),
             BinOp::Mul => Some("__rmul__"),
             BinOp::Div => Some("__rtruediv__"),
+            BinOp::MatMul => Some("__rmatmul__"),
             _ => None,
         };
         if let (Some(rname), Value::Object(o)) = (reflected, &r)
             && let Some((owner, _)) = self.resolve_method(&o.class, rname)
         {
             return self.call_method_frame(&owner, rname, r.clone(), vec![l]);
+        }
+        if op == BinOp::MatMul {
+            return Err(matmul_unsupported(&l, &r));
         }
         Err(expected_number_bin(op, &l, &r))
     }
@@ -4928,6 +4948,7 @@ fn apply_bin(op: BinOp, l: &Value, r: &Value) -> Result<Value, String> {
         BinOp::NotIn => Ok(Value::Bool(!contains(r, l)?)),
         BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => compare(op, l, r),
         BinOp::Add => add(l, r),
+        BinOp::MatMul => Err(matmul_unsupported(l, r)),
         BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::FloorDiv | BinOp::Mod | BinOp::Pow => {
             arith(op, l, r)
         }
@@ -5929,6 +5950,29 @@ mod tests {
                 "from enum import Enum\n\nclass Light(Enum):\n    RED = 1\n    YELLOW = 2\n    GREEN = 3\n\n    def is_stop(self):\n        return self == Light.RED\n\ndef next_light(l):\n    if l == Light.RED:\n        return Light.GREEN\n    if l == Light.GREEN:\n        return Light.YELLOW\n    return Light.RED\n\nnow = Light.RED\nprint(now)\nprint(now.name, now.value)\nprint(next_light(now))\nprint(now == Light.RED, now == Light.GREEN, now != Light.GREEN)\nprint(isinstance(now, Light))\nfor l in Light:\n    print(l.name, l.value)\nprint(len(Light))\nprint(repr(Light.GREEN))\nprint(now.is_stop(), Light.GREEN.is_stop())\nfor i in range(4):\n    now = next_light(now)\nprint(now)\n"
             ),
             "Light.RED\nRED 1\nLight.GREEN\nTrue False True\nTrue\nRED 1\nYELLOW 2\nGREEN 3\n3\n<Light.GREEN: 3>\nTrue False\nLight.GREEN\n"
+        );
+    }
+
+    /// `@`: __matmul__, else the right operand's __rmatmul__; `@=` too.
+    /// Expected output is CPython's.
+    #[test]
+    fn vm_runs_matmul_like_cpython() {
+        assert_eq!(
+            vm_run(
+                "class Mat2:\n    def __init__(self, a, b, c, d):\n        self.a = a\n        self.b = b\n        self.c = c\n        self.d = d\n\n    def __str__(self):\n        return \"Mat2(\" + str(self.a) + \", \" + str(self.b) + \", \" + str(self.c) + \", \" + str(self.d) + \")\"\n\n    def __matmul__(self, o):\n        if isinstance(o, Mat2):\n            return Mat2(self.a * o.a + self.b * o.c, self.a * o.b + self.b * o.d,\n                        self.c * o.a + self.d * o.c, self.c * o.b + self.d * o.d)\n        return Vec2(self.a * o.x + self.b * o.y, self.c * o.x + self.d * o.y)\n\n\nclass Vec2:\n    def __init__(self, x, y):\n        self.x = x\n        self.y = y\n\n    def __str__(self):\n        return \"Vec2(\" + str(self.x) + \", \" + str(self.y) + \")\"\n\n    def __rmatmul__(self, m):\n        return Vec2(m[0] * self.x + m[1] * self.y, m[2] * self.x + m[3] * self.y)\n\n\nturn_left = Mat2(0, -1, 1, 0)\nfacing = Vec2(1, 0)\nprint(turn_left @ facing)\nprint(turn_left @ turn_left)\nprint(turn_left @ (turn_left @ facing))\nheading = Mat2(1, 0, 0, 1)\nheading @= turn_left\nprint(heading)\nprint([0, -1, 1, 0] @ facing)\n"
+            ),
+            "Vec2(0, 1)\nMat2(-1, 0, 0, -1)\nVec2(-1, 0)\nMat2(0, -1, 1, 0)\nVec2(0, 1)\n"
+        );
+        let mut vm = Vm::new("print([1, 2] @ [3, 4])\n").expect("parse");
+        while vm.is_paused() {
+            vm.step();
+        }
+        let Status::Error { message, .. } = vm.status().clone() else {
+            panic!("expected an error, got {:?}", vm.status());
+        };
+        assert_eq!(
+            message,
+            "TypeError: unsupported operand type(s) for @: 'list' and 'list'"
         );
     }
 

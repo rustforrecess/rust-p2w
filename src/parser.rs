@@ -337,6 +337,16 @@ impl<'a> Parser<'a> {
 
     fn statement_inner(&mut self) -> Result<Stmt> {
         let line = self.line();
+        // `@name` above a `def` is a decorator; `@` elsewhere is matrix
+        // multiplication, so a statement can only start with it as one.
+        if matches!(self.peek(), Tok::At) {
+            return Err(CompileError::at(
+                line,
+                "decorators (an `@name` line above a `def`) aren't supported yet: \
+                 call the function yourself instead, like `g = d(g)` after the `def`",
+            )
+            .with_kind(crate::error::ErrorKind::NotSupported));
+        }
         if self.is_keyword("if") {
             return self.if_stmt();
         }
@@ -2019,7 +2029,7 @@ impl<'a> Parser<'a> {
             }
             other => Err(CompileError::at(
                 line,
-                format!("expected a value, found {other:?}"),
+                format!("expected a value, found {}", describe(&other)),
             )),
         }
     }
@@ -2171,6 +2181,7 @@ impl<'a> Parser<'a> {
             Tok::Plus => (BinOp::Add, 12),
             Tok::Minus => (BinOp::Sub, 12),
             Tok::Star => (BinOp::Mul, 20),
+            Tok::At => (BinOp::MatMul, 20),
             Tok::Slash => (BinOp::Div, 20),
             Tok::SlashSlash => (BinOp::FloorDiv, 20),
             Tok::Percent => (BinOp::Mod, 20),
@@ -2469,6 +2480,7 @@ fn describe(tok: &Tok) -> String {
         Tok::Plus => "`+`".to_string(),
         Tok::Minus => "`-`".to_string(),
         Tok::Star => "`*`".to_string(),
+        Tok::At => "`@`".to_string(),
         Tok::DoubleStar => "`**`".to_string(),
         Tok::Slash => "`/`".to_string(),
         Tok::SlashSlash => "`//`".to_string(),

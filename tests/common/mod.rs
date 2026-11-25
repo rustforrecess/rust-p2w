@@ -526,6 +526,32 @@ pub fn groups() -> Vec<Group> {
             ],
         },
         Group {
+            title: "The @ operator",
+            note: "`a @ b` is matrix multiplication: no built-in type \
+                   defines it (as in CPython), so it runs the left \
+                   operand's `__matmul__`, else the right one's \
+                   `__rmatmul__`; `@=` works the same way. A numpy-style \
+                   array is what defines it. `@` between two plain numbers \
+                   or with text can never work, so it is refused before \
+                   running.",
+            probes: vec![
+                p(
+                    "M(2) @ M(3)",
+                    "class M:\n    def __init__(self, k):\n        self.k = k\n    def __matmul__(self, o):\n        return M(self.k * o.k)\n    def __rmatmul__(self, n):\n        return M(n[0] * self.k)\nprint((M(2) @ M(3)).k)\n",
+                ),
+                p(
+                    "[5] @ M(3)  # __rmatmul__",
+                    "class M:\n    def __init__(self, k):\n        self.k = k\n    def __matmul__(self, o):\n        return M(self.k * o.k)\n    def __rmatmul__(self, n):\n        return M(n[0] * self.k)\nprint(([5] @ M(3)).k)\n",
+                ),
+                p(
+                    "m @= M(4)",
+                    "class M:\n    def __init__(self, k):\n        self.k = k\n    def __matmul__(self, o):\n        return M(self.k * o.k)\n    def __rmatmul__(self, n):\n        return M(n[0] * self.k)\nm = M(2)\nm @= M(4)\nprint(m.k)\n",
+                ),
+                p("[1, 2] @ [3, 4]", "print([1, 2] @ [3, 4])\n"),
+                p("2 @ 3", "print(2 @ 3)\n"),
+            ],
+        },
+        Group {
             title: "Trigonometry",
             note: "sin/cos/tan/asin/acos/atan/atan2/hypot through the same \
                    vendored libm as exp/log (bit-identical on WASM and \

@@ -25,6 +25,8 @@ pub enum Tok {
     Plus,
     Minus,
     Star,
+    /// `@`, the matrix-multiplication operator.
+    At,
     DoubleStar,
     Slash,
     SlashSlash,
@@ -296,6 +298,16 @@ pub fn lex_with_comments(src: &str) -> Result<(Vec<Token>, Vec<Comment>), Compil
                     });
                     i += w;
                 }
+            }
+            '@' => {
+                let (tok, w) = aug_or(&chars, i, Tok::At, BinOp::MatMul);
+                out.push(Token {
+                    tok,
+                    line,
+                    start: tok_start,
+                    end: tok_start,
+                });
+                i += w;
             }
             '/' => {
                 if i + 1 < chars.len() && chars[i + 1] == '/' {

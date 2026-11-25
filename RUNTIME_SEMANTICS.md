@@ -190,6 +190,18 @@ Triple-quoted strings span lines; the lexer counts the lines inside, so errors a
 | `-V(6)` | value | `V(-6)` |
 | `2 * P()  # no __rmul__` | trap | `TypeError: expected a number, got 'P'` |
 
+## The @ operator
+
+`a @ b` is matrix multiplication: no built-in type defines it (as in CPython), so it runs the left operand's `__matmul__`, else the right one's `__rmatmul__`; `@=` works the same way. A numpy-style array is what defines it. `@` between two plain numbers or with text can never work, so it is refused before running.
+
+| program | where | result |
+|---|---|---|
+| `M(2) @ M(3)` | value | `6` |
+| `[5] @ M(3)  # __rmatmul__` | value | `15` |
+| `m @= M(4)` | value | `8` |
+| `[1, 2] @ [3, 4]` | trap | `TypeError: unsupported operand type(s) for @: 'list' and 'list'` |
+| `2 @ 3` | compile error | `line 1: `@` multiplies matrices (like numpy arrays), not plain numbers: use `*` to multiply numbers` |
+
 ## Trigonometry
 
 sin/cos/tan/asin/acos/atan/atan2/hypot through the same vendored libm as exp/log (bit-identical on WASM and native); radians/degrees are CPython's own one multiply by pi/180. Robots need these for heading and distance to x/y, the bearing to a target, and latitude/longitude to metres. `from math import pi` binds a float where the import runs, as in CPython. Known gap: outside a function's domain (asin(2.0), log(-1.0)) CPython raises ValueError; p2w returns nan.

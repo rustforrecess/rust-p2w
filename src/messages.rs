@@ -66,6 +66,11 @@ pub const TYPE_FLOAT_RETURNED_NON_FLOAT: Msg = m(
     "TypeError: __float__ returned non-float (type {type})",
 );
 
+pub const TYPE_UNSUPPORTED_OPERAND: Msg = m(
+    "type.unsupported-operand",
+    "TypeError: unsupported operand type(s) for {op}: '{left}' and '{right}'",
+);
+
 pub const TYPE_NO_ITEM_ASSIGN: Msg = m(
     "type.no-item-assign",
     "TypeError: '{type}' object does not support item assignment",
@@ -256,4 +261,5 @@ pub const ALL: &[&Msg] = &[
     &FILE_NOT_FOUND,
     &INT_OVERFLOW,
     &TYPE_FLOAT_RETURNED_NON_FLOAT,
+    &TYPE_UNSUPPORTED_OPERAND,
 ];

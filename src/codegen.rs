@@ -1099,6 +1099,27 @@ fn raise_helpers() -> Vec<Func> {
         body: b,
     });
 
+    // $raise_matmul: `@` that neither operand's class defines.
+    let mut b = Body::new();
+    b.push("(call $write_char (i32.const 10))");
+    push_msg(
+        &mut b,
+        0,
+        &crate::messages::TYPE_UNSUPPORTED_OPERAND,
+        |b, d, slot| match slot {
+            "op" => push_text(b, d, "@"),
+            "left" => b.push_in(d, "(call $type_name (local.get $a))"),
+            _ => b.push_in(d, "(call $type_name (local.get $b))"),
+        },
+    );
+    b.push("(call $write_char (i32.const 10))");
+    b.push("unreachable");
+    fs.push(Func {
+        signature: "(func $raise_matmul (param $a (ref null any)) (param $b (ref null any))".into(),
+        locals: vec![],
+        body: b,
+    });
+
     // $raise_index: subscript position out of range.
     let mut b = Body::new();
     b.push("(call $write_char (i32.const 10))");
@@ -4335,6 +4356,27 @@ fn runtime_helpers(uses_math: bool) -> Vec<Func> {
             "(func $py_div (param $a (ref null any)) (param $b (ref null any)) (result (ref null any))"
                 .into(),
         locals: vec!["(local $fb f64)".into()],
+        body: b,
+    });
+
+    // $py_matmul: `@` -- the left operand's __matmul__, else the right's
+    // __rmatmul__; no built-in type defines it.
+    let mut b = Body::new();
+    b.push(format!(
+        "(if (call $obj_has (local.get $a) {n}) (then (return (call $obj_call1 (local.get $a) (local.get $b) {n}))))",
+        n = str_lit("__matmul__")
+    ));
+    b.push(format!(
+        "(if (call $obj_has (local.get $b) {n}) (then (return (call $obj_call1 (local.get $b) (local.get $a) {n}))))",
+        n = str_lit("__rmatmul__")
+    ));
+    b.push("(call $raise_matmul (local.get $a) (local.get $b))");
+    b.push("unreachable");
+    fs.push(Func {
+        signature:
+            "(func $py_matmul (param $a (ref null any)) (param $b (ref null any)) (result (ref null any))"
+                .into(),
+        locals: vec![],
         body: b,
     });
 
@@ -8510,6 +8552,11 @@ impl Gen {
                 let rhs = self.value_expr(cx, b)?;
                 Ok(format!("(call $py_mul {lhs} {rhs})"))
             }
+            ExprKind::Bin(BinOp::MatMul, a, b) => {
+                let lhs = self.value_expr(cx, a)?;
+                let rhs = self.value_expr(cx, b)?;
+                Ok(format!("(call $py_matmul {lhs} {rhs})"))
+            }
             ExprKind::Bin(BinOp::Pow, a, b) => {
                 // An exponent that could be fractional at runtime needs
                 // libm's pow; only a literal int exponent (optionally
@@ -10933,6 +10980,21 @@ impl Gen {
                         )
                         .with_kind(crate::error::ErrorKind::Type)),
                         (Ty::Num, Ty::Num) => Ok(Ty::Num),
+                        _ => Ok(Ty::Value),
+                    },
+                    // `@` is matrix multiplication: no number or text has it,
+                    // so those are refused here, in the student's words.
+                    BinOp::MatMul => match (ta, tb) {
+                        (Ty::Num, Ty::Num) => Err(CompileError::at_expr(
+                            e,
+                            "`@` multiplies matrices (like numpy arrays), not plain numbers: use `*` to multiply numbers",
+                        )
+                        .with_kind(crate::error::ErrorKind::Type)),
+                        (Ty::Str, _) | (_, Ty::Str) => Err(CompileError::at_expr(
+                            e,
+                            "`@` multiplies matrices (like numpy arrays); it doesn't work on text",
+                        )
+                        .with_kind(crate::error::ErrorKind::Type)),
                         _ => Ok(Ty::Value),
                     },
                     // `str * int` / `int * str` is repetition (result is text);

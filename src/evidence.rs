@@ -233,6 +233,7 @@ impl Counter {
                     BinOp::Add
                     | BinOp::Sub
                     | BinOp::Mul
+                    | BinOp::MatMul
                     | BinOp::Div
                     | BinOp::FloorDiv
                     | BinOp::Mod

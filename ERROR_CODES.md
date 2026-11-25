@@ -59,6 +59,7 @@ The **layer** says how a diagnostic relates to CPython, which is what makes code
 | 132 | `file.not-found` | `FileNotFoundError` (as CPython) | `FileNotFoundError: can't open '{name}' — it isn't one of this program's available files` |
 | 133 | `arith.int-overflow` | p2w only | `OverflowError: this calculation went outside the range of whole numbers we can store (-2147483648 to 2147483647)` |
 | 134 | `type.float-returned-non-float` | `TypeError` (as CPython) | `TypeError: __float__ returned non-float (type {type})` |
+| 135 | `type.unsupported-operand` | `TypeError` (as CPython) | `TypeError: unsupported operand type(s) for {op}: '{left}' and '{right}'` |
 
 ## Type-checker codes (`src/check.rs`)
 

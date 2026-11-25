@@ -13,15 +13,15 @@ See `UPSTREAM_GAP.md` for what these gaps mean and which of upstream p2w's desig
 | `match / case` | expected a new line, but found `x` |
 | `walrus :=` | expected ')', but found `:` |
 | `yield / generator function` | expected a new line, but found the number 1 |
-| `try / except` | expected a value, found Newline |
-| `try / finally` | expected a value, found Newline |
+| `try / except` | expected a value, found the end of the line |
+| `try / finally` | expected a value, found the end of the line |
 | `raise` | expected a new line, but found `ValueError` |
 | `assert` | expected a new line, but found the number 1 |
 | `nonlocal` | expected a new line, but found `x` |
 | `del name` | `del` removes an item like `del xs[0]` or `del d[key]` — deleting a whole variab… |
-| `for ... else` | expected a value, found Newline |
-| `while ... else` | expected a value, found Newline |
-| `decorator` | unexpected character '@' |
+| `for ... else` | expected a value, found the end of the line |
+| `while ... else` | expected a value, found the end of the line |
+| `decorator` | decorators (an `@name` line above a `def`) aren't supported yet: call the functi… |
 | `*args` | expected a parameter name, found Star |
 | `**kwargs` | expected a parameter name, found DoubleStar |
 | `multiple inheritance` | multiple inheritance isn't supported — one base class only |

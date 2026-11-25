@@ -735,6 +735,9 @@ impl Checker {
                 (Ty::List(x), Ty::List(_)) => (Ty::List(x.clone()), None),
                 _ => (Ty::Dyn, None),
             },
+            // `@` is defined by no built-in type; its result is whatever
+            // the class's __matmul__ returns.
+            BinOp::MatMul => (Ty::Dyn, None),
             BinOp::Sub | BinOp::Div | BinOp::FloorDiv | BinOp::Mod | BinOp::Pow => {
                 for (i, (t, p)) in [(&ta, &pa), (&tb, &pb)].into_iter().enumerate() {
                     if matches!(t, Ty::Str) {

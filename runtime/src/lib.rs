@@ -2177,6 +2177,29 @@ pub extern "C" fn p2w_no_such_method() -> Value {
 /// The generated operator-dunder dispatcher's dead-end: an operator applied
 /// to an instance whose class doesn't define the matching dunder (or with a
 /// non-instance left operand — no `__radd__`-style reflection yet).
+/// `a @ b`: instances dispatch __matmul__ / __rmatmul__ (generated glue);
+/// no built-in type defines `@`.
+#[unsafe(no_mangle)]
+pub extern "C" fn p2w_matmul(a: Value, b: Value) -> Value {
+    if is_obj(a) || is_obj(b) {
+        return unsafe { p2w_obj_op(OP_MATMUL, a, b) };
+    }
+    p2w_matmul_unsupported(a, b)
+}
+
+/// CPython's TypeError for an `@` neither operand supports.
+#[unsafe(no_mangle)]
+pub extern "C" fn p2w_matmul_unsupported(a: Value, b: Value) -> Value {
+    trap_named(
+        &messages::TYPE_UNSUPPORTED_OPERAND,
+        &[
+            ("op", "@"),
+            ("left", type_label(a)),
+            ("right", type_label(b)),
+        ],
+    )
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_unsupported_numeric(a: Value, b: Value) -> Value {
     // An arithmetic operator neither operand's class handles: blame the
@@ -2209,6 +2232,7 @@ const OP_LEN: i32 = 8;
 const OP_GETITEM: i32 = 9;
 const OP_TRUEDIV: i32 = 10;
 const OP_NEG: i32 = 11;
+const OP_MATMUL: i32 = 12;
 
 /// A fresh instance of class `class_id` with `slots` value slots and
 /// `floats` float fields, all unset. Layout:
@@ -4437,6 +4461,11 @@ fn trap_msg(m: &messages::Msg, ty: &str) -> ! {
     trap_fmt(format_args!("{}", Filled(m.text, ty)))
 }
 
+/// Trap with a table message whose `{slot}`s are filled by name.
+fn trap_named(m: &messages::Msg, slots: &[(&str, &str)]) -> ! {
+    trap_fmt(format_args!("{}", FilledNamed(m.text, slots)))
+}
+
 /// Trap on a wrong-type-in-numeric-context pair: blame the first operand that
 /// isn't numeric — the compiled helpers' blame order.
 fn trap_num2(a: Value, b: Value) -> ! {
@@ -4520,6 +4549,28 @@ impl<D: core::fmt::Display> core::fmt::Display for Filled<'_, D> {
                 return f.write_str(rest);
             };
             write!(f, "{}", self.1)?;
+            rest = &rest[i + close + 1..];
+        }
+        f.write_str(rest)
+    }
+}
+
+/// A message template with each `{slot}` replaced by its named value (an
+/// unknown slot prints as written).
+struct FilledNamed<'a>(&'a str, &'a [(&'a str, &'a str)]);
+impl core::fmt::Display for FilledNamed<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let mut rest = self.0;
+        while let Some(i) = rest.find('{') {
+            f.write_str(&rest[..i])?;
+            let Some(close) = rest[i..].find('}') else {
+                return f.write_str(rest);
+            };
+            let name = &rest[i + 1..i + close];
+            match self.1.iter().find(|(k, _)| *k == name) {
+                Some((_, v)) => f.write_str(v)?,
+                None => f.write_str(&rest[i..i + close + 1])?,
+            }
             rest = &rest[i + close + 1..];
         }
         f.write_str(rest)

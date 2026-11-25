@@ -822,6 +822,7 @@ impl Builder {
             BinOp::And => block("logic_operation", &field("OP", &jstr("AND")), &ab, "", ""),
             BinOp::Or => block("logic_operation", &field("OP", &jstr("OR")), &ab, "", ""),
             BinOp::In
+            | BinOp::MatMul
             | BinOp::NotIn
             | BinOp::Is
             | BinOp::IsNot

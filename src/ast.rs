@@ -237,6 +237,9 @@ pub enum BinOp {
     Add,
     Sub,
     Mul,
+    /// `@`: matrix multiplication. No built-in type defines it (as in
+    /// CPython); it dispatches `__matmul__` / `__rmatmul__` on instances.
+    MatMul,
     Div,
     FloorDiv,
     Mod,

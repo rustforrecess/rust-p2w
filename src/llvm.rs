@@ -174,6 +174,8 @@ declare void @p2w_setattr_f(i32, i32, double)
 declare i32 @p2w_no_such_method()
 declare i32 @p2w_unsupported_operand()
 declare i32 @p2w_unsupported_numeric(i32, i32)
+declare i32 @p2w_matmul(i32, i32)
+declare i32 @p2w_matmul_unsupported(i32, i32)
 declare i1 @p2w_str_eq_lit(i32, ptr, i32)
 declare i32 @p2w_no_such_attribute()
 declare i32 @p2w_method_not_value()
@@ -522,6 +524,7 @@ const DUNDER_OPS: &[(&str, i32, usize)] = &[
     ("__getitem__", 9, 2),
     ("__truediv__", 10, 2),
     ("__neg__", 11, 1),
+    ("__matmul__", 12, 2),
 ];
 
 /// Reflected operators: `2 * v` with no `int.__mul__(v)` runs `v.__rmul__(2)`.
@@ -532,6 +535,7 @@ const REFLECTED_OPS: &[(i32, &str)] = &[
     (1, "__rsub__"),
     (2, "__rmul__"),
     (10, "__rtruediv__"),
+    (12, "__rmatmul__"),
 ];
 
 /// The required parameter count (incl. self) for a dispatched operator
@@ -854,6 +858,7 @@ fn emit_class_glue(classes: &ClassTable, dispatchers: &[(String, usize)]) -> (St
             // Arithmetic (+ - * / and unary -) falls back to the shared
             // "expected a number" message; the rest keep `bad`.
             let arithmetic = matches!(*code, 0 | 1 | 2 | 10 | 11);
+            let fallback = if *code == 12 { "badmat" } else { "badnum" };
             let miss = if is_eq {
                 format!("refl{code}")
             } else if reflected.is_some() {
@@ -900,14 +905,14 @@ fn emit_class_glue(classes: &ClassTable, dispatchers: &[(String, usize)]) -> (St
                     .filter_map(|(i, d)| classes.resolve(&d.name, rname).map(|(o, _)| (i, o)))
                     .collect();
                 if rarms.is_empty() {
-                    b.push_str("  br label %badnum\n");
+                    b.push_str(&format!("  br label %{fallback}\n"));
                 } else {
                     let rlabels: Vec<String> = rarms
                         .iter()
                         .map(|(i, _)| format!("i32 {i}, label %rop{code}_{i}"))
                         .collect();
                     b.push_str(&format!(
-                        "  switch i32 %ropb{code}, label %badnum [ {} ]\n",
+                        "  switch i32 %ropb{code}, label %{fallback} [ {} ]\n",
                         rlabels.join(" ")
                     ));
                     for (i, owner) in &rarms {
@@ -945,6 +950,9 @@ fn emit_class_glue(classes: &ClassTable, dispatchers: &[(String, usize)]) -> (St
         }
         b.push_str(
             "badnum:\n  %tn = call i32 @p2w_unsupported_numeric(i32 %a, i32 %b)\n  ret i32 %tn\n",
+        );
+        b.push_str(
+            "badmat:\n  %tm = call i32 @p2w_matmul_unsupported(i32 %a, i32 %b)\n  ret i32 %tm\n",
         );
         b.push_str("bad:\n  %t = call i32 @p2w_unsupported_operand()\n  ret i32 %t\n}\n");
     }
@@ -4912,6 +4920,7 @@ impl<'a> FuncEmitter<'a> {
             BinOp::Add => "p2w_add",
             BinOp::Sub => "p2w_sub",
             BinOp::Mul => "p2w_mul",
+            BinOp::MatMul => "p2w_matmul",
             BinOp::Div => "p2w_div",
             BinOp::FloorDiv => "p2w_floordiv",
             BinOp::Mod => "p2w_mod",
