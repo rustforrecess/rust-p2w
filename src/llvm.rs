@@ -173,6 +173,7 @@ declare double @p2w_getattr_f(i32, i32)
 declare void @p2w_setattr_f(i32, i32, double)
 declare i32 @p2w_no_such_method()
 declare i32 @p2w_unsupported_operand()
+declare i32 @p2w_unsupported_numeric(i32, i32)
 declare i1 @p2w_str_eq_lit(i32, ptr, i32)
 declare i32 @p2w_no_such_attribute()
 declare i32 @p2w_method_not_value()
@@ -519,6 +520,18 @@ const DUNDER_OPS: &[(&str, i32, usize)] = &[
     ("__ge__", 7, 2),
     ("__len__", 8, 1),
     ("__getitem__", 9, 2),
+    ("__truediv__", 10, 2),
+    ("__neg__", 11, 1),
+];
+
+/// Reflected operators: `2 * v` with no `int.__mul__(v)` runs `v.__rmul__(2)`.
+/// (forward op code, reflected name). Tried when the LEFT operand's class has
+/// no forward dunder.
+const REFLECTED_OPS: &[(i32, &str)] = &[
+    (0, "__radd__"),
+    (1, "__rsub__"),
+    (2, "__rmul__"),
+    (10, "__rtruediv__"),
 ];
 
 /// The required parameter count (incl. self) for a dispatched operator
@@ -528,6 +541,7 @@ fn dunder_arity(name: &str) -> Option<usize> {
         .iter()
         .find(|(n, _, _)| *n == name)
         .map(|(_, _, np)| *np)
+        .or_else(|| REFLECTED_OPS.iter().any(|(_, n)| *n == name).then_some(2))
 }
 
 /// Bytes of `s` as an LLVM private constant array + its declaration text.
@@ -833,8 +847,19 @@ fn emit_class_glue(classes: &ClassTable, dispatchers: &[(String, usize)]) -> (St
                 .filter_map(|(i, d)| classes.resolve(&d.name, mname).map(|(o, _)| (i, o)))
                 .collect();
             let is_eq = *mname == "__eq__";
+            let reflected = REFLECTED_OPS
+                .iter()
+                .find(|(c, _)| c == code)
+                .map(|(_, r)| *r);
+            // Arithmetic (+ - * / and unary -) falls back to the shared
+            // "expected a number" message; the rest keep `bad`.
+            let arithmetic = matches!(*code, 0 | 1 | 2 | 10 | 11);
             let miss = if is_eq {
                 format!("refl{code}")
+            } else if reflected.is_some() {
+                format!("rop{code}")
+            } else if arithmetic {
+                "badnum".to_string()
             } else {
                 "bad".to_string()
             };
@@ -859,6 +884,35 @@ fn emit_class_glue(classes: &ClassTable, dispatchers: &[(String, usize)]) -> (St
                     } else {
                         b.push_str(&format!(
                             "  %r{code}_{i} = call i32 @m_{owner}_{mname}(i32 %a)\n  ret i32 %r{code}_{i}\n"
+                        ));
+                    }
+                }
+            }
+            if let Some(rname) = reflected {
+                // b's class may define the reflected dunder: b.__rop__(a).
+                b.push_str(&format!(
+                    "rop{code}:\n  %ropb{code} = call i32 @p2w_class_id(i32 %b)\n"
+                ));
+                let rarms: Vec<(usize, String)> = classes
+                    .decls
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, d)| classes.resolve(&d.name, rname).map(|(o, _)| (i, o)))
+                    .collect();
+                if rarms.is_empty() {
+                    b.push_str("  br label %badnum\n");
+                } else {
+                    let rlabels: Vec<String> = rarms
+                        .iter()
+                        .map(|(i, _)| format!("i32 {i}, label %rop{code}_{i}"))
+                        .collect();
+                    b.push_str(&format!(
+                        "  switch i32 %ropb{code}, label %badnum [ {} ]\n",
+                        rlabels.join(" ")
+                    ));
+                    for (i, owner) in &rarms {
+                        b.push_str(&format!(
+                            "rop{code}_{i}:\n  call void @p2w_retain(i32 %b)\n  call void @p2w_retain(i32 %a)\n  %ropv{code}_{i} = call i32 @m_{owner}_{rname}(i32 %b, i32 %a)\n  ret i32 %ropv{code}_{i}\n"
                         ));
                     }
                 }
@@ -889,6 +943,9 @@ fn emit_class_glue(classes: &ClassTable, dispatchers: &[(String, usize)]) -> (St
                 b.push_str("ident:\n  %same = icmp eq i32 %a, %b\n  %same32 = zext i1 %same to i32\n  %ib = call i32 @p2w_bool(i32 %same32)\n  ret i32 %ib\n");
             }
         }
+        b.push_str(
+            "badnum:\n  %tn = call i32 @p2w_unsupported_numeric(i32 %a, i32 %b)\n  ret i32 %tn\n",
+        );
         b.push_str("bad:\n  %t = call i32 @p2w_unsupported_operand()\n  ret i32 %t\n}\n");
     }
     defs.push_str(&b);

@@ -2492,6 +2492,12 @@ impl Vm {
                             | "__repr__"
                             | "__str__"
                             | "__float__"
+                            | "__truediv__"
+                            | "__neg__"
+                            | "__radd__"
+                            | "__rsub__"
+                            | "__rmul__"
+                            | "__rtruediv__"
                             | "__add__"
                             | "__sub__"
                             | "__mul__"
@@ -2631,7 +2637,15 @@ impl Vm {
             }
             Task::Unary(op) => {
                 let v = self.pop_op()?;
-                self.push_op(apply_unary(op, v)?);
+                // `-v` on an instance runs its __neg__.
+                if op == UnOp::Neg
+                    && let Value::Object(o) = &v
+                    && let Some((owner, _)) = self.resolve_method(&o.class, "__neg__")
+                {
+                    self.call_method_frame(&owner, "__neg__", v.clone(), Vec::new())?;
+                } else {
+                    self.push_op(apply_unary(op, v)?);
+                }
             }
             Task::AndThen(b) => {
                 let keep = self.top().operands.last().cloned().unwrap_or(Value::None);
@@ -3754,6 +3768,7 @@ impl Vm {
             BinOp::Add => "__add__",
             BinOp::Sub => "__sub__",
             BinOp::Mul => "__mul__",
+            BinOp::Div => "__truediv__",
             BinOp::Lt => "__lt__",
             BinOp::Le => "__le__",
             BinOp::Gt => "__gt__",
@@ -3783,13 +3798,25 @@ impl Vm {
             self.push_op(Value::Bool(same));
             return Ok(());
         }
-        let Value::Object(o) = &l else {
-            return Err(expected_number_bin(op, &l, &r));
+        if let Value::Object(o) = &l
+            && let Some((owner, _)) = self.resolve_method(&o.class, dunder)
+        {
+            return self.call_method_frame(&owner, dunder, l.clone(), vec![r]);
+        }
+        // Reflected: `2 * v` runs v.__rmul__(2) (CPython's order).
+        let reflected = match op {
+            BinOp::Add => Some("__radd__"),
+            BinOp::Sub => Some("__rsub__"),
+            BinOp::Mul => Some("__rmul__"),
+            BinOp::Div => Some("__rtruediv__"),
+            _ => None,
         };
-        let (owner, _) = self
-            .resolve_method(&o.class, dunder)
-            .ok_or_else(|| expected_number_bin(op, &l, &r))?;
-        self.call_method_frame(&owner, dunder, l.clone(), vec![r])
+        if let (Some(rname), Value::Object(o)) = (reflected, &r)
+            && let Some((owner, _)) = self.resolve_method(&o.class, rname)
+        {
+            return self.call_method_frame(&owner, rname, r.clone(), vec![l]);
+        }
+        Err(expected_number_bin(op, &l, &r))
     }
 
     fn check_watchpoints(&mut self) {
@@ -5902,6 +5929,19 @@ mod tests {
                 "from enum import Enum\n\nclass Light(Enum):\n    RED = 1\n    YELLOW = 2\n    GREEN = 3\n\n    def is_stop(self):\n        return self == Light.RED\n\ndef next_light(l):\n    if l == Light.RED:\n        return Light.GREEN\n    if l == Light.GREEN:\n        return Light.YELLOW\n    return Light.RED\n\nnow = Light.RED\nprint(now)\nprint(now.name, now.value)\nprint(next_light(now))\nprint(now == Light.RED, now == Light.GREEN, now != Light.GREEN)\nprint(isinstance(now, Light))\nfor l in Light:\n    print(l.name, l.value)\nprint(len(Light))\nprint(repr(Light.GREEN))\nprint(now.is_stop(), Light.GREEN.is_stop())\nfor i in range(4):\n    now = next_light(now)\nprint(now)\n"
             ),
             "Light.RED\nRED 1\nLight.GREEN\nTrue False True\nTrue\nRED 1\nYELLOW 2\nGREEN 3\n3\n<Light.GREEN: 3>\nTrue False\nLight.GREEN\n"
+        );
+    }
+
+    /// `/`, unary `-` and the reflected operators on instances: a.__op__(b)
+    /// first, else b.__rop__(a) (CPython's order). Expected output is
+    /// CPython's.
+    #[test]
+    fn vm_runs_reflected_and_unary_dunders() {
+        assert_eq!(
+            vm_run(
+                "class Vec2:\n    def __init__(self, x, y):\n        self.x = x\n        self.y = y\n\n    def __str__(self):\n        return \"Vec2(\" + str(self.x) + \", \" + str(self.y) + \")\"\n\n    def __add__(self, o):\n        return Vec2(self.x + o.x, self.y + o.y)\n\n    def __radd__(self, k):\n        return Vec2(k + self.x, k + self.y)\n\n    def __sub__(self, o):\n        return Vec2(self.x - o.x, self.y - o.y)\n\n    def __rsub__(self, k):\n        return Vec2(k - self.x, k - self.y)\n\n    def __mul__(self, k):\n        return Vec2(self.x * k, self.y * k)\n\n    def __rmul__(self, k):\n        return Vec2(k * self.x, k * self.y)\n\n    def __truediv__(self, k):\n        return Vec2(self.x / k, self.y / k)\n\n    def __rtruediv__(self, k):\n        return Vec2(k / self.x, k / self.y)\n\n    def __neg__(self):\n        return Vec2(-self.x, -self.y)\n\n\nposition = Vec2(3, 4)\nfacing = Vec2(1, 0)\nprint(position + facing)\nprint(position - facing)\nprint(position * 2)\nprint(2 * position)\nprint(10 + position)\nprint(10 - position)\nprint(position / 2)\nprint(12 / position)\nprint(-facing)\nprint(-(position * 2) + facing)\nstep = 0.5 * facing\nprint(position + step)\n"
+            ),
+            "Vec2(4, 4)\nVec2(2, 4)\nVec2(6, 8)\nVec2(6, 8)\nVec2(13, 14)\nVec2(7, 6)\nVec2(1.5, 2.0)\nVec2(4.0, 3.0)\nVec2(-1, 0)\nVec2(-5, -8)\nVec2(3.5, 4.0)\n"
         );
     }
 

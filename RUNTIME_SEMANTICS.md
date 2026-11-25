@@ -175,6 +175,21 @@ Triple-quoted strings span lines; the lexer counts the lines inside, so errors a
 | `def f(): """only a docstring"""` | value | `None` |
 | `error after a 3-line string: line 4` | compile error | `line 4: unknown name 'missing_name' (define it with `missing_name = ...` first)` |
 
+## Operators on your own classes: /, unary -, reflected
+
+`a / b` runs `__truediv__`, `-a` runs `__neg__`, and when the left operand has no method for the operator, the right one's reflected method runs: `2 * v` is `v.__rmul__(2)`, as in CPython. These are what a numpy array needs (`2 * a`, `1 - a`, `a / a.max()`, `-a`).
+
+| program | where | result |
+|---|---|---|
+| `V(6) * 2` | value | `V(12)` |
+| `2 * V(6)` | value | `V(12)` |
+| `10 + V(6)` | value | `V(16)` |
+| `10 - V(6)` | value | `V(4)` |
+| `V(6) / 4` | value | `V(1.5)` |
+| `12 / V(6)` | value | `V(2.0)` |
+| `-V(6)` | value | `V(-6)` |
+| `2 * P()  # no __rmul__` | trap | `TypeError: expected a number, got 'P'` |
+
 ## Trigonometry
 
 sin/cos/tan/asin/acos/atan/atan2/hypot through the same vendored libm as exp/log (bit-identical on WASM and native); radians/degrees are CPython's own one multiply by pi/180. Robots need these for heading and distance to x/y, the bearing to a target, and latitude/longitude to metres. `from math import pi` binds a float where the import runs, as in CPython. Known gap: outside a function's domain (asin(2.0), log(-1.0)) CPython raises ValueError; p2w returns nan.

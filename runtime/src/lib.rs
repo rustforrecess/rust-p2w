@@ -1529,6 +1529,9 @@ pub extern "C" fn p2w_zero_div() -> ! {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_div(a: Value, b: Value) -> Value {
+    if is_obj(a) || is_obj(b) {
+        return unsafe { p2w_obj_op(OP_TRUEDIV, a, b) };
+    }
     match (fnum(a), fnum(b)) {
         (Some(x), Some(y)) => {
             if y == 0.0 {
@@ -1604,6 +1607,9 @@ pub extern "C" fn p2w_mod(a: Value, b: Value) -> Value {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_neg(a: Value) -> Value {
+    if is_obj(a) {
+        return unsafe { p2w_obj_op(OP_NEG, a, V_NONE) };
+    }
     if is_float(a) {
         return float_alloc(-as_f64(a));
     }
@@ -2172,6 +2178,13 @@ pub extern "C" fn p2w_no_such_method() -> Value {
 /// to an instance whose class doesn't define the matching dunder (or with a
 /// non-instance left operand — no `__radd__`-style reflection yet).
 #[unsafe(no_mangle)]
+pub extern "C" fn p2w_unsupported_numeric(a: Value, b: Value) -> Value {
+    // An arithmetic operator neither operand's class handles: blame the
+    // first operand that isn't a number, as the WASM helpers do.
+    trap_num2(a, b)
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn p2w_unsupported_operand() -> Value {
     trap("these two values can't be combined with this operator");
 }
@@ -2194,6 +2207,8 @@ const OP_GT: i32 = 6;
 const OP_GE: i32 = 7;
 const OP_LEN: i32 = 8;
 const OP_GETITEM: i32 = 9;
+const OP_TRUEDIV: i32 = 10;
+const OP_NEG: i32 = 11;
 
 /// A fresh instance of class `class_id` with `slots` value slots and
 /// `floats` float fields, all unset. Layout:

@@ -4129,6 +4129,11 @@ fn runtime_helpers(uses_math: bool) -> Vec<Func> {
         "(if (call $obj_has (local.get $a) {n}) (then (return (call $obj_call1 (local.get $a) (local.get $b) {n}))))",
         n = str_lit("__add__")
     ));
+    // Reflected: `2 + v` runs v.__radd__(2) when the left side has no __add__.
+    b.push(format!(
+        "(if (call $obj_has (local.get $b) {n}) (then (return (call $obj_call1 (local.get $b) (local.get $a) {n}))))",
+        n = str_lit("__radd__")
+    ));
     // Strings first — an internalized string must never reach a concrete
     // ref.test (wasmtime's is_subtype panics on host externs), and concat is
     // one builtin call anyway.
@@ -4192,9 +4197,9 @@ fn runtime_helpers(uses_math: bool) -> Vec<Func> {
 
     // $py_sub / $py_mul: a left operand's dunder first, then float promotion,
     // else i32.
-    for (name, f_instr, i_instr, dunder) in [
-        ("$py_sub", "f64.sub", "i64.sub", "__sub__"),
-        ("$py_mul", "f64.mul", "i64.mul", "__mul__"),
+    for (name, f_instr, i_instr, dunder, reflected) in [
+        ("$py_sub", "f64.sub", "i64.sub", "__sub__", "__rsub__"),
+        ("$py_mul", "f64.mul", "i64.mul", "__mul__", "__rmul__"),
     ] {
         let mut b = Body::new();
         // Leftover strings raise before ANY concrete ref.test can see them
@@ -4221,6 +4226,10 @@ fn runtime_helpers(uses_math: bool) -> Vec<Func> {
         b.push(format!(
             "(if (call $obj_has (local.get $a) {n}) (then (return (call $obj_call1 (local.get $a) (local.get $b) {n}))))",
             n = str_lit(dunder)
+        ));
+        b.push(format!(
+            "(if (call $obj_has (local.get $b) {n}) (then (return (call $obj_call1 (local.get $b) (local.get $a) {n}))))",
+            n = str_lit(reflected)
         ));
         b.push("(if (result (ref null any)) (call $either_float (local.get $a) (local.get $b))");
         b.push_in(
@@ -4308,6 +4317,14 @@ fn runtime_helpers(uses_math: bool) -> Vec<Func> {
     // $py_div: Python `/` — always float; division by zero traps loudly
     // (Python raises ZeroDivisionError; silent inf would be a wrong answer).
     let mut b = Body::new();
+    b.push(format!(
+        "(if (call $obj_has (local.get $a) {n}) (then (return (call $obj_call1 (local.get $a) (local.get $b) {n}))))",
+        n = str_lit("__truediv__")
+    ));
+    b.push(format!(
+        "(if (call $obj_has (local.get $b) {n}) (then (return (call $obj_call1 (local.get $b) (local.get $a) {n}))))",
+        n = str_lit("__rtruediv__")
+    ));
     b.push("(local.set $fb (call $unbox_f64 (local.get $b)))");
     b.push("(if (f64.eq (local.get $fb) (f64.const 0))");
     b.push_in(1, "(then (call $raise_zero_div))");
@@ -4321,8 +4338,12 @@ fn runtime_helpers(uses_math: bool) -> Vec<Func> {
         body: b,
     });
 
-    // $py_neg: unary minus across int/float.
+    // $py_neg: unary minus: an instance's __neg__, else int/float.
     let mut b = Body::new();
+    b.push(format!(
+        "(if (call $obj_has (local.get $r) {n}) (then (return (call $obj_call0 (local.get $r) {n}))))",
+        n = str_lit("__neg__")
+    ));
     b.push("(if (result (ref null any)) (ref.test (ref $FLOAT) (local.get $r))");
     b.push_in(
         1,

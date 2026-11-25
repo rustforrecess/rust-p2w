@@ -484,6 +484,48 @@ pub fn groups() -> Vec<Group> {
             ],
         },
         Group {
+            title: "Operators on your own classes: /, unary -, reflected",
+            note: "`a / b` runs `__truediv__`, `-a` runs `__neg__`, and when \
+                   the left operand has no method for the operator, the \
+                   right one's reflected method runs: `2 * v` is \
+                   `v.__rmul__(2)`, as in CPython. These are what a numpy \
+                   array needs (`2 * a`, `1 - a`, `a / a.max()`, `-a`).",
+            probes: vec![
+                p(
+                    "V(6) * 2",
+                    "class V:\n    def __init__(self, x):\n        self.x = x\n    def __str__(self):\n        return 'V(' + str(self.x) + ')'\n    def __mul__(self, k):\n        return V(self.x * k)\n    def __rmul__(self, k):\n        return V(k * self.x)\n    def __radd__(self, k):\n        return V(k + self.x)\n    def __rsub__(self, k):\n        return V(k - self.x)\n    def __truediv__(self, k):\n        return V(self.x / k)\n    def __rtruediv__(self, k):\n        return V(k / self.x)\n    def __neg__(self):\n        return V(-self.x)\nprint(V(6) * 2)\n",
+                ),
+                p(
+                    "2 * V(6)",
+                    "class V:\n    def __init__(self, x):\n        self.x = x\n    def __str__(self):\n        return 'V(' + str(self.x) + ')'\n    def __mul__(self, k):\n        return V(self.x * k)\n    def __rmul__(self, k):\n        return V(k * self.x)\n    def __radd__(self, k):\n        return V(k + self.x)\n    def __rsub__(self, k):\n        return V(k - self.x)\n    def __truediv__(self, k):\n        return V(self.x / k)\n    def __rtruediv__(self, k):\n        return V(k / self.x)\n    def __neg__(self):\n        return V(-self.x)\nprint(2 * V(6))\n",
+                ),
+                p(
+                    "10 + V(6)",
+                    "class V:\n    def __init__(self, x):\n        self.x = x\n    def __str__(self):\n        return 'V(' + str(self.x) + ')'\n    def __mul__(self, k):\n        return V(self.x * k)\n    def __rmul__(self, k):\n        return V(k * self.x)\n    def __radd__(self, k):\n        return V(k + self.x)\n    def __rsub__(self, k):\n        return V(k - self.x)\n    def __truediv__(self, k):\n        return V(self.x / k)\n    def __rtruediv__(self, k):\n        return V(k / self.x)\n    def __neg__(self):\n        return V(-self.x)\nprint(10 + V(6))\n",
+                ),
+                p(
+                    "10 - V(6)",
+                    "class V:\n    def __init__(self, x):\n        self.x = x\n    def __str__(self):\n        return 'V(' + str(self.x) + ')'\n    def __mul__(self, k):\n        return V(self.x * k)\n    def __rmul__(self, k):\n        return V(k * self.x)\n    def __radd__(self, k):\n        return V(k + self.x)\n    def __rsub__(self, k):\n        return V(k - self.x)\n    def __truediv__(self, k):\n        return V(self.x / k)\n    def __rtruediv__(self, k):\n        return V(k / self.x)\n    def __neg__(self):\n        return V(-self.x)\nprint(10 - V(6))\n",
+                ),
+                p(
+                    "V(6) / 4",
+                    "class V:\n    def __init__(self, x):\n        self.x = x\n    def __str__(self):\n        return 'V(' + str(self.x) + ')'\n    def __mul__(self, k):\n        return V(self.x * k)\n    def __rmul__(self, k):\n        return V(k * self.x)\n    def __radd__(self, k):\n        return V(k + self.x)\n    def __rsub__(self, k):\n        return V(k - self.x)\n    def __truediv__(self, k):\n        return V(self.x / k)\n    def __rtruediv__(self, k):\n        return V(k / self.x)\n    def __neg__(self):\n        return V(-self.x)\nprint(V(6) / 4)\n",
+                ),
+                p(
+                    "12 / V(6)",
+                    "class V:\n    def __init__(self, x):\n        self.x = x\n    def __str__(self):\n        return 'V(' + str(self.x) + ')'\n    def __mul__(self, k):\n        return V(self.x * k)\n    def __rmul__(self, k):\n        return V(k * self.x)\n    def __radd__(self, k):\n        return V(k + self.x)\n    def __rsub__(self, k):\n        return V(k - self.x)\n    def __truediv__(self, k):\n        return V(self.x / k)\n    def __rtruediv__(self, k):\n        return V(k / self.x)\n    def __neg__(self):\n        return V(-self.x)\nprint(12 / V(6))\n",
+                ),
+                p(
+                    "-V(6)",
+                    "class V:\n    def __init__(self, x):\n        self.x = x\n    def __str__(self):\n        return 'V(' + str(self.x) + ')'\n    def __mul__(self, k):\n        return V(self.x * k)\n    def __rmul__(self, k):\n        return V(k * self.x)\n    def __radd__(self, k):\n        return V(k + self.x)\n    def __rsub__(self, k):\n        return V(k - self.x)\n    def __truediv__(self, k):\n        return V(self.x / k)\n    def __rtruediv__(self, k):\n        return V(k / self.x)\n    def __neg__(self):\n        return V(-self.x)\nprint(-V(6))\n",
+                ),
+                p(
+                    "2 * P()  # no __rmul__",
+                    "class P:\n    def __init__(self):\n        self.x = 1\nprint(2 * P())\n",
+                ),
+            ],
+        },
+        Group {
             title: "Trigonometry",
             note: "sin/cos/tan/asin/acos/atan/atan2/hypot through the same \
                    vendored libm as exp/log (bit-identical on WASM and \
