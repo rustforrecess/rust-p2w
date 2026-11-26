@@ -64,6 +64,60 @@ do it ahead of time, which a closed world allows.
 - **Cost:** code size grows with the number of combinations; a cap (and a
   fall back to one boxed copy past it) keeps the Pico's flash in budget.
 
+### The call model: every function is a generic function
+
+Specialization is the visible half of one internal model, the one Julia
+uses: **every function is a generic function, and a plain `def` is a
+generic with exactly one method.** The student writes the same Python; the
+change is in how the compiler resolves a call. Several mechanisms that are
+separate code today become one:
+
+| today, separate code | as one generic function |
+|---|---|
+| a plain `def` | one method, resolved at compile time |
+| the copies of § 1 | more methods, keyed by argument types |
+| `heading()` vs `heading(90)` (`docs/STAGE3D.md`) | two methods, keyed by argument count |
+| default arguments (`func_defaults`) | shorter-arity methods that fill in the rest |
+| `obj.m(x)` (`$call_method`) | dispatch on argument 0: single dispatch is the special case |
+| `a + b` via `__add__` / `__radd__` | the generic `+`, dispatching on both operands |
+
+- **Cost model.** A one-method generic costs nothing: the call is direct,
+  as now. A check runs only at a call that can reach more than one method
+  *and* whose argument types are not known until run time.
+- **The surface does not change.** A student still cannot write two
+  `def area` with different annotations: CPython keeps only the last one,
+  so accepting it would break "every p2w program is valid Python"
+  (`SUBSET_POLICY.md`). Today p2w refuses it ("function 'area' is defined
+  twice"), and that stays. Methods are added by the compiler, by operator
+  dunders, and by arity forms that CPython also accepts; a student-written
+  overload, if a lesson ever wants one, needs a spelling CPython runs the
+  same way (`functools.singledispatch`, or a Python-written decorator in
+  `stdlib/` that p2w resolves statically).
+- **Build it once.** The three surfaces (WASM codegen, native, the
+  Stepper) each resolve calls their own way today. The § 1 copies should be
+  built on this model, not beside it, so the refactor happens once.
+
+**The lesson from Julia's correctness complaints.** Open multiple dispatch
+lets any type reach any method, including methods written under an
+assumption the type breaks. The best-known case is array offsets: generic
+code that assumed indices `1:length(A)` was handed an array indexed from
+another base (the OffsetArrays package) and, combined with unchecked
+indexing (`@inbounds`), returned wrong answers silently; the 2022 essay
+"Why I no longer recommend Julia" (Yuri Vishnevsky) made it the central
+example. Three properties keep that out here:
+
+1. **A closed world.** No library can add a method to someone else's
+   generic after the fact. The compiler enumerates every method each call
+   can reach, so every (method, argument types) pair is one it has seen
+   and checked.
+2. **One indexing convention.** Python's: from 0, negative from the end.
+   There is no offset-array type, and `stdlib/numpy.py` follows the same
+   rule.
+3. **No unchecked indexing.** Bounds are always checked; there is no
+   `@inbounds`-style escape for the programmer. If checks are ever removed
+   for speed, the compiler does it, and only where it can prove the index
+   is in range.
+
 ## 2. Blue code: run it before the program starts
 
 SPy's redshift colours each expression **blue** (computable at compile
