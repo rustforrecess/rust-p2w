@@ -269,6 +269,7 @@ pub fn emit_llvm_ir(stmts: &[Stmt]) -> Result<String, String> {
         } = &s.kind
         {
             let mut mmap = HashMap::new();
+            let mut mdefaults = HashMap::new();
             for m in methods {
                 // Dunders the backend actually dispatches; anything else is an
                 // ERROR (it would be silently ignored — never acceptable).
@@ -307,12 +308,13 @@ pub fn emit_llvm_ir(stmts: &[Stmt]) -> Result<String, String> {
                     ));
                 }
                 mmap.insert(m.name.clone(), m.params.len());
+                mdefaults.insert(m.name.clone(), m.defaults.clone());
                 let mangled = format!("m_{name}_{}", m.name);
                 borrow_masks.insert(mangled.clone(), vec![false; m.params.len()]);
                 param_reprs.insert(mangled.clone(), vec![Repr::Boxed; m.params.len()]);
                 ret_reprs.insert(mangled.clone(), Repr::Boxed);
                 func_params.insert(mangled.clone(), m.params.clone());
-                func_defaults.insert(mangled, Vec::new());
+                func_defaults.insert(mangled, m.defaults.clone());
             }
             let id = classes.decls.len() as i32;
             if classes.ids.insert(name.clone(), id).is_some() {
@@ -322,6 +324,7 @@ pub fn emit_llvm_ir(stmts: &[Stmt]) -> Result<String, String> {
                 name: name.clone(),
                 base: base.clone(),
                 methods: mmap,
+                defaults: mdefaults,
                 class_vars: class_vars.clone(),
                 slots: Vec::new(),
                 fslots: Vec::new(),
@@ -975,23 +978,46 @@ fn emit_class_glue(classes: &ClassTable, dispatchers: &[(String, usize)]) -> (St
         // Arms: classes whose chain resolves `mname` at this arity.
         let mut arms = Vec::new();
         for (i, d) in classes.decls.iter().enumerate() {
-            if let Some((owner, np)) = classes.resolve(&d.name, mname)
-                && np == n + 1
-            {
-                arms.push((i, owner));
+            if let Some((owner, np)) = classes.resolve(&d.name, mname) {
+                let ndef = classes.defaults_of(&owner, mname).len();
+                if n < np && n + 1 + ndef >= np {
+                    arms.push((i, owner, np));
+                }
             }
         }
         let labels: Vec<String> = arms
             .iter()
-            .map(|(i, _)| format!("i32 {i}, label %k{i}"))
+            .map(|(i, _, _)| format!("i32 {i}, label %k{i}"))
             .collect();
         b.push_str(&format!(
             "  switch i32 %cid, label %fb [ {} ]\n",
             labels.join(" ")
         ));
-        for (i, owner) in &arms {
+        for (i, owner, np) in &arms {
+            b.push_str(&format!("k{i}:\n"));
+            // Missing trailing arguments: this method's defaults, made fresh
+            // (owned, as the method convention passes everything).
+            let defaults = classes.defaults_of(owner, mname);
+            let required = np - 1 - defaults.len();
+            let mut fill = String::new();
+            for k in n..np - 1 {
+                let v = format!("%d{i}_{k}");
+                let call = match &defaults[k - required].kind {
+                    ExprKind::Int(x) => format!("call i32 @p2w_int(i32 {})", *x as i32),
+                    ExprKind::Float(f) => format!("call i32 @p2w_float(double {})", fmt_double(*f)),
+                    ExprKind::Bool(t) => format!("call i32 @p2w_bool(i32 {})", i32::from(*t)),
+                    ExprKind::Str(text) => {
+                        let g = format!("md_{owner}_{mname}_{n}_{k}");
+                        globals.push_str(&byte_global(&g, text));
+                        format!("call i32 @p2w_str(ptr @{g}, i32 {})", text.len())
+                    }
+                    _ => "call i32 @p2w_none()".to_string(),
+                };
+                b.push_str(&format!("  {v} = {call}\n"));
+                fill.push_str(&format!(", i32 {v}"));
+            }
             b.push_str(&format!(
-                "k{i}:\n  %x{i} = call i32 @m_{owner}_{mname}(i32 %r{})\n  ret i32 %x{i}\n",
+                "  %x{i} = call i32 @m_{owner}_{mname}(i32 %r{}{fill})\n  ret i32 %x{i}\n",
                 argfwd.join("")
             ));
         }
@@ -1041,6 +1067,9 @@ struct ClassDecl {
     name: String,
     base: Option<String>,
     methods: HashMap<String, usize>,
+    /// Per method, the defaults of its last parameters: plain values only
+    /// (`ast::Method::defaults`), so a dispatcher can make them itself.
+    defaults: HashMap<String, Vec<Expr>>,
     /// Class variables in source order: read via instance -> class-namespace
     /// fallback (an attr miss); values live in per-class module globals
     /// initialized in main's prologue.
@@ -1116,6 +1145,15 @@ impl ClassTable {
     /// Where `class.method` resolves: the OWNING class name and the method's
     /// parameter count (incl. self), walking the single-inheritance chain.
     /// Hop-capped so a base cycle can't loop (registration also rejects it).
+    /// The defaults of `owner.method` (empty when it has none).
+    fn defaults_of(&self, owner: &str, method: &str) -> Vec<Expr> {
+        self.ids
+            .get(owner)
+            .and_then(|&id| self.decls[id as usize].defaults.get(method))
+            .cloned()
+            .unwrap_or_default()
+    }
+
     fn resolve(&self, class: &str, method: &str) -> Option<(String, usize)> {
         let mut cur = class;
         for _ in 0..=self.decls.len() {
@@ -3880,6 +3918,16 @@ impl<'a> FuncEmitter<'a> {
                 if let Some(&cid) = self.classes.ids.get(name) {
                     let init = self.classes.resolve(name, "__init__");
                     let expect = init.as_ref().map_or(0, |(_, np)| np - 1);
+                    let defaults = init
+                        .as_ref()
+                        .map(|(owner, _)| self.classes.defaults_of(owner, "__init__"))
+                        .unwrap_or_default();
+                    let mut full = args.to_vec();
+                    if full.len() < expect && full.len() + defaults.len() >= expect {
+                        let required = expect - defaults.len();
+                        full.extend_from_slice(&defaults[full.len() - required..]);
+                    }
+                    let args = &full[..];
                     if args.len() != expect {
                         return Err(format!(
                             "line {}: {name}() takes {expect} argument(s), got {}",
@@ -4625,6 +4673,13 @@ impl<'a> FuncEmitter<'a> {
                     obj.line
                 ));
             };
+            let defaults = self.classes.defaults_of(&owner, method);
+            let mut full = args.to_vec();
+            if full.len() < np - 1 && full.len() + defaults.len() >= np - 1 {
+                let required = np - 1 - defaults.len();
+                full.extend_from_slice(&defaults[full.len() - required..]);
+            }
+            let args = &full[..];
             if args.len() != np - 1 {
                 return Err(format!(
                     "line {}: super().{method}() takes {} argument(s), got {}",

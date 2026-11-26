@@ -552,6 +552,41 @@ pub fn groups() -> Vec<Group> {
             ],
         },
         Group {
+            title: "Default arguments in methods",
+            note: "A method's last parameters may have defaults, as in \
+                   CPython: `Sensor('ir')` fills in `every_ms=100`. A \
+                   default is a plain value (a number, a string, \
+                   True, False or None): a list or dict default would \
+                   be made once and shared by every call in Python, so \
+                   it is refused with the `=None` fix.",
+            probes: vec![
+                p(
+                    "Sensor('ir').describe()",
+                    "class Sensor:\n    def __init__(self, name, every_ms=100, unit='cm'):\n        self.name = name\n        self.every_ms = every_ms\n        self.unit = unit\n    def describe(self, prefix='> '):\n        return prefix + self.name + ' ' + str(self.every_ms) + self.unit\nclass Sonar(Sensor):\n    def __init__(self, name):\n        super().__init__(name)\n    def describe(self, prefix='sonar: '):\n        return super().describe(prefix) + '|' + super().describe()\nprint(Sensor('ir').describe())\n",
+                ),
+                p(
+                    "Sensor('ir', 20, 'mm').describe('*')",
+                    "class Sensor:\n    def __init__(self, name, every_ms=100, unit='cm'):\n        self.name = name\n        self.every_ms = every_ms\n        self.unit = unit\n    def describe(self, prefix='> '):\n        return prefix + self.name + ' ' + str(self.every_ms) + self.unit\nclass Sonar(Sensor):\n    def __init__(self, name):\n        super().__init__(name)\n    def describe(self, prefix='sonar: '):\n        return super().describe(prefix) + '|' + super().describe()\nprint(Sensor('ir', 20, 'mm').describe('*'))\n",
+                ),
+                p(
+                    "super() with defaults",
+                    "class Sensor:\n    def __init__(self, name, every_ms=100, unit='cm'):\n        self.name = name\n        self.every_ms = every_ms\n        self.unit = unit\n    def describe(self, prefix='> '):\n        return prefix + self.name + ' ' + str(self.every_ms) + self.unit\nclass Sonar(Sensor):\n    def __init__(self, name):\n        super().__init__(name)\n    def describe(self, prefix='sonar: '):\n        return super().describe(prefix) + '|' + super().describe()\nprint(Sonar('front').describe())\n",
+                ),
+                p(
+                    "through a list (dispatch)",
+                    "class Sensor:\n    def __init__(self, name, every_ms=100, unit='cm'):\n        self.name = name\n        self.every_ms = every_ms\n        self.unit = unit\n    def describe(self, prefix='> '):\n        return prefix + self.name + ' ' + str(self.every_ms) + self.unit\nclass Sonar(Sensor):\n    def __init__(self, name):\n        super().__init__(name)\n    def describe(self, prefix='sonar: '):\n        return super().describe(prefix) + '|' + super().describe()\nfor s in [Sensor('a', 5), Sonar('b')]:\n    print(s.describe())\n",
+                ),
+                p(
+                    "too many arguments",
+                    "class Sensor:\n    def __init__(self, name, every_ms=100, unit='cm'):\n        self.name = name\n        self.every_ms = every_ms\n        self.unit = unit\n    def describe(self, prefix='> '):\n        return prefix + self.name + ' ' + str(self.every_ms) + self.unit\nclass Sonar(Sensor):\n    def __init__(self, name):\n        super().__init__(name)\n    def describe(self, prefix='sonar: '):\n        return super().describe(prefix) + '|' + super().describe()\nprint(Sensor('ir').describe('a', 'b'))\n",
+                ),
+                p(
+                    "def f(self, path=[])",
+                    "class Route:\n    def f(self, path=[]):\n        return path\nprint(Route().f())\n",
+                ),
+            ],
+        },
+        Group {
             title: "Trigonometry",
             note: "sin/cos/tan/asin/acos/atan/atan2/hypot through the same \
                    vendored libm as exp/log (bit-identical on WASM and \

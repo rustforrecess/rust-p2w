@@ -202,6 +202,19 @@ Triple-quoted strings span lines; the lexer counts the lines inside, so errors a
 | `[1, 2] @ [3, 4]` | trap | `TypeError: unsupported operand type(s) for @: 'list' and 'list'` |
 | `2 @ 3` | compile error | `line 1: `@` multiplies matrices (like numpy arrays), not plain numbers: use `*` to multiply numbers` |
 
+## Default arguments in methods
+
+A method's last parameters may have defaults, as in CPython: `Sensor('ir')` fills in `every_ms=100`. A default is a plain value (a number, a string, True, False or None): a list or dict default would be made once and shared by every call in Python, so it is refused with the `=None` fix.
+
+| program | where | result |
+|---|---|---|
+| `Sensor('ir').describe()` | value | `> ir 100cm` |
+| `Sensor('ir', 20, 'mm').describe('*')` | value | `*ir 20mm` |
+| `super() with defaults` | value | `sonar: front 100cm\|> front 100cm` |
+| `through a list (dispatch)` | value | `> a 5cm ⏎ sonar: b 100cm\|> b 100cm` |
+| `too many arguments` | trap | `TypeError: method called with the wrong number of arguments` |
+| `def f(self, path=[])` | compile error | `line 2: `path` can't default to a list: Python makes that list once and every call shares it. Write `path=None`, then inside the method: `if path is None: path …` |
+
 ## Trigonometry
 
 sin/cos/tan/asin/acos/atan/atan2/hypot through the same vendored libm as exp/log (bit-identical on WASM and native); radians/degrees are CPython's own one multiply by pi/180. Robots need these for heading and distance to x/y, the bearing to a target, and latitude/longitude to metres. `from math import pi` binds a float where the import runs, as in CPython. Known gap: outside a function's domain (asin(2.0), log(-1.0)) CPython raises ValueError; p2w returns nan.

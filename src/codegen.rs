@@ -201,6 +201,13 @@ pub fn generate(stmts: &[Stmt]) -> Result<String> {
                     .map(|m| (m.name.clone(), m.params.len().saturating_sub(1)))
                     .collect(),
             );
+            g.method_defaults.insert(
+                name.clone(),
+                methods
+                    .iter()
+                    .map(|m| (m.name.clone(), m.defaults.clone()))
+                    .collect(),
+            );
         }
     }
     for s in stmts {
@@ -6751,6 +6758,9 @@ struct Gen {
     /// defines with its parameter count NOT counting self; and a module-wide
     /// id per method name, the index into every class's method table.
     method_arity: HashMap<String, HashMap<String, usize>>,
+    /// Per class, per method: the defaults of its last parameters (plain
+    /// values only; see `ast::Method::defaults`).
+    method_defaults: HashMap<String, HashMap<String, Vec<Expr>>>,
     method_ids: std::collections::BTreeMap<String, i32>,
     /// Each class's attribute slots (`attrs::slot_layouts`), and a
     /// module-wide id per attribute name, used when an object's class isn't
@@ -7974,13 +7984,32 @@ impl Gen {
         // (lookup by name, operator dunders, the builtin-name fallbacks). It
         // checks the argument count and forwards to the typed entry.
         let mut w = Body::new();
-        w.push(format!(
-            "(if (i32.ne (call $py_len (local.get $.args)) (i32.const {})) (then (call $raise_arity)))",
-            rest.len()
-        ));
-        let forwarded: String = (0..rest.len())
-            .map(|i| format!(" (call $py_index (local.get $.args) (i32.const {i}))"))
-            .collect();
+        let required = rest.len() - m.defaults.len();
+        if m.defaults.is_empty() {
+            w.push(format!(
+                "(if (i32.ne (call $py_len (local.get $.args)) (i32.const {})) (then (call $raise_arity)))",
+                rest.len()
+            ));
+        } else {
+            w.push(format!(
+                "(if (i32.or (i32.lt_s (call $py_len (local.get $.args)) (i32.const {required})) (i32.gt_s (call $py_len (local.get $.args)) (i32.const {}))) (then (call $raise_arity)))",
+                rest.len()
+            ));
+        }
+        let mut forwarded = String::new();
+        for i in 0..rest.len() {
+            let given = format!("(call $py_index (local.get $.args) (i32.const {i}))");
+            if i < required {
+                forwarded.push_str(&format!(" {given}"));
+            } else {
+                // A plain value (the parser allows nothing else), so lowering
+                // it needs no caller scope.
+                let d = self.value_expr(&mut cx, &m.defaults[i - required])?;
+                forwarded.push_str(&format!(
+                    " (if (result (ref null any)) (i32.gt_s (call $py_len (local.get $.args)) (i32.const {i})) (then {given}) (else {d}))"
+                ));
+            }
+        }
         w.push(format!(
             "(call $mt_{class}_{} (local.get $.self){forwarded})",
             m.name
@@ -8009,6 +8038,15 @@ impl Gen {
             cur = self.classes.get(&c).cloned().flatten();
         }
         None
+    }
+
+    /// The defaults of `owner.method` (empty when it has none).
+    fn method_defaults_of(&self, owner: &str, method: &str) -> Vec<Expr> {
+        self.method_defaults
+            .get(owner)
+            .and_then(|ms| ms.get(method))
+            .cloned()
+            .unwrap_or_default()
     }
 
     /// The largest parameter count (not counting self) of any method: the
@@ -9297,17 +9335,29 @@ impl Gen {
                     // backend's words (it already refused these).
                     let init = self.resolve_method(n, "__init__");
                     let expect = init.as_ref().map_or(0, |(_, arity)| *arity);
-                    if args.len() != expect {
+                    let defaults = init
+                        .as_ref()
+                        .map(|(owner, _)| self.method_defaults_of(owner, "__init__"))
+                        .unwrap_or_default();
+                    if args.len() > expect || args.len() + defaults.len() < expect {
+                        let takes = if defaults.is_empty() {
+                            format!("{expect}")
+                        } else {
+                            format!("{} to {expect}", expect - defaults.len())
+                        };
                         return Err(CompileError::at_expr(
                             e,
-                            format!("{n}() takes {expect} argument(s), got {}", args.len()),
+                            format!("{n}() takes {takes} argument(s), got {}", args.len()),
                         )
                         .with_kind(crate::error::ErrorKind::Type));
                     }
                     let Some((owner, _)) = init else {
                         return Ok(format!("(call $new_object (global.get $g_class_{n}))"));
                     };
-                    let argv = self.arg_values(cx, args)?;
+                    let mut full = args.to_vec();
+                    let required = expect - defaults.len();
+                    full.extend_from_slice(&defaults[full.len() - required..]);
+                    let argv = self.arg_values(cx, &full)?;
                     let t = cx.scratch_local(VAL);
                     return Ok(format!(
                         "(block (result (ref null any)) (local.set ${t} (call $new_object (global.get $g_class_{n}))) (drop (call $mt_{owner}___init__ (local.get ${t}){argv})) (local.get ${t}))"

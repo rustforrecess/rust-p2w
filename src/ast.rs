@@ -124,6 +124,11 @@ pub enum StmtKind {
 pub struct Method {
     pub name: String,
     pub params: Vec<String>,
+    /// Defaults for the LAST `defaults.len()` params. Always plain values
+    /// (a number, a string, `True`/`False`/`None`): the parser refuses
+    /// anything else, so every backend can fill one in at the dispatch
+    /// point, where no caller's scope exists.
+    pub defaults: Vec<Expr>,
     pub body: Vec<Stmt>,
 }
 

@@ -992,13 +992,18 @@ impl<'a> Parser<'a> {
                     // runtime, ignored (the Method struct stays untyped).
                     ..
                 } => {
-                    if !defaults.is_empty() {
-                        return Err(CompileError::at(
-                            stmt.line,
-                            "default arguments aren't supported in methods yet",
-                        ));
-                    }
-                    methods.push(Method { name, params, body })
+                    let first = params.len() - defaults.len();
+                    let defaults = defaults
+                        .into_iter()
+                        .zip(&params[first..])
+                        .map(|(d, p)| method_default(d, p))
+                        .collect::<Result<Vec<_>>>()?;
+                    methods.push(Method {
+                        name,
+                        params,
+                        defaults,
+                        body,
+                    })
                 }
                 StmtKind::Assign(n, v) => class_vars.push((n, v)),
                 // A docstring: the class's first statement, just a string.
@@ -2514,6 +2519,48 @@ fn describe(tok: &Tok) -> String {
         Tok::Dedent => "less indentation (the end of a block)".to_string(),
         Tok::Eof => "the end of your program".to_string(),
     }
+}
+
+/// A method's default value, checked and folded: `-2` becomes the literal
+/// `-2`. Only plain values are allowed. A method is reached through
+/// dispatch, where the default is filled in without the caller's scope, so
+/// a name or a call has nothing to be evaluated in; and a list or dict
+/// default is the classic Python trap (made once, shared by every call).
+fn method_default(e: Expr, param: &str) -> Result<Expr> {
+    let line = e.line;
+    let folded = match &e.kind {
+        ExprKind::Int(_)
+        | ExprKind::Float(_)
+        | ExprKind::Bool(_)
+        | ExprKind::Str(_)
+        | ExprKind::NoneLit => return Ok(e),
+        ExprKind::Unary(UnOp::Neg, inner) => match inner.kind {
+            ExprKind::Int(n) => Some(ExprKind::Int(-n)),
+            ExprKind::Float(f) => Some(ExprKind::Float(-f)),
+            _ => None,
+        },
+        _ => None,
+    };
+    if let Some(kind) = folded {
+        return Ok(Expr { kind, ..e });
+    }
+    let msg = match &e.kind {
+        ExprKind::List(_) | ExprKind::ListComp { .. } => format!(
+            "`{param}` can't default to a list: Python makes that list once and every \
+             call shares it. Write `{param}=None`, then inside the method: \
+             `if {param} is None: {param} = []`"
+        ),
+        ExprKind::Dict(_) => format!(
+            "`{param}` can't default to a dict: Python makes that dict once and every \
+             call shares it. Write `{param}=None`, then inside the method: \
+             `if {param} is None: {param} = {{}}`"
+        ),
+        _ => format!(
+            "`{param}`'s default must be a plain value: a number, a string, True, \
+             False or None"
+        ),
+    };
+    Err(CompileError::at(line, msg))
 }
 
 #[cfg(test)]

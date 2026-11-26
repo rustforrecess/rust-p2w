@@ -2542,7 +2542,7 @@ impl Vm {
                         m.name.clone(),
                         VmFunc {
                             params: m.params.clone(),
-                            defaults: Vec::new(),
+                            defaults: m.defaults.clone(),
                             body: Rc::new(m.body.clone()),
                         },
                     );
@@ -3453,10 +3453,10 @@ impl Vm {
                 attrs: std::cell::RefCell::new(HashMap::new()),
             }));
             if let Some((owner, f)) = self.resolve_method(name, "__init__") {
-                if args.len() != f.params.len() - 1 {
+                let total = f.params.len() - 1;
+                if args.len() > total || args.len() + f.defaults.len() < total {
                     return Err(format!(
-                        "{name}() takes {} argument(s) but {} were given",
-                        f.params.len() - 1,
+                        "{name}() takes {total} argument(s) but {} were given",
                         args.len()
                     ));
                 }
@@ -3753,17 +3753,25 @@ impl Vm {
                     &[("type", owner), ("name", method)],
                 )
             })?;
-        if args.len() != f.params.len() - 1 {
+        let total = f.params.len() - 1;
+        let required = total - f.defaults.len();
+        if args.len() < required || args.len() > total {
             return Err(format!(
-                "{method}() takes {} argument(s) but {} were given",
-                f.params.len() - 1,
+                "{method}() takes {total} argument(s) but {} were given",
                 args.len()
             ));
         }
         let mut scope = HashMap::new();
         scope.insert(f.params[0].clone(), selfv);
+        let given = args.len();
         for (i, a) in args.into_iter().enumerate() {
             scope.insert(f.params[i + 1].clone(), a);
+        }
+        for i in given..total {
+            scope.insert(
+                f.params[i + 1].clone(),
+                eval_const(&f.defaults[i - required])?,
+            );
         }
         self.frames.push(VmFrame::function(
             format!("{owner}.{method}"),
@@ -5986,6 +5994,19 @@ mod tests {
                 "class Vec2:\n    def __init__(self, x, y):\n        self.x = x\n        self.y = y\n\n    def __str__(self):\n        return \"Vec2(\" + str(self.x) + \", \" + str(self.y) + \")\"\n\n    def __add__(self, o):\n        return Vec2(self.x + o.x, self.y + o.y)\n\n    def __radd__(self, k):\n        return Vec2(k + self.x, k + self.y)\n\n    def __sub__(self, o):\n        return Vec2(self.x - o.x, self.y - o.y)\n\n    def __rsub__(self, k):\n        return Vec2(k - self.x, k - self.y)\n\n    def __mul__(self, k):\n        return Vec2(self.x * k, self.y * k)\n\n    def __rmul__(self, k):\n        return Vec2(k * self.x, k * self.y)\n\n    def __truediv__(self, k):\n        return Vec2(self.x / k, self.y / k)\n\n    def __rtruediv__(self, k):\n        return Vec2(k / self.x, k / self.y)\n\n    def __neg__(self):\n        return Vec2(-self.x, -self.y)\n\n\nposition = Vec2(3, 4)\nfacing = Vec2(1, 0)\nprint(position + facing)\nprint(position - facing)\nprint(position * 2)\nprint(2 * position)\nprint(10 + position)\nprint(10 - position)\nprint(position / 2)\nprint(12 / position)\nprint(-facing)\nprint(-(position * 2) + facing)\nstep = 0.5 * facing\nprint(position + step)\n"
             ),
             "Vec2(4, 4)\nVec2(2, 4)\nVec2(6, 8)\nVec2(6, 8)\nVec2(13, 14)\nVec2(7, 6)\nVec2(1.5, 2.0)\nVec2(4.0, 3.0)\nVec2(-1, 0)\nVec2(-5, -8)\nVec2(3.5, 4.0)\n"
+        );
+    }
+
+    /// Method defaults: construction, dispatch, super() and an inherited
+    /// override each fill missing trailing arguments. Expected output is
+    /// CPython's.
+    #[test]
+    fn vm_fills_method_defaults() {
+        assert_eq!(
+            vm_run(
+                "class Sensor:\n    def __init__(self, name, every_ms=100, unit='cm'):\n        self.name = name\n        self.every_ms = every_ms\n        self.unit = unit\n    def describe(self, prefix='> '):\n        return prefix + self.name + ' ' + str(self.every_ms) + self.unit\nclass Sonar(Sensor):\n    def __init__(self, name):\n        super().__init__(name)\n    def describe(self, prefix='sonar: '):\n        return super().describe(prefix) + '|' + super().describe()\nprint(Sonar('front').describe())\nprint(Sensor('ir', 20).describe())\nprint(Sensor('ir', 20, 'mm').describe('*'))\n"
+            ),
+            "sonar: front 100cm|> front 100cm\n> ir 20cm\n*ir 20mm\n"
         );
     }
 

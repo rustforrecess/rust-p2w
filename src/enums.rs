@@ -71,6 +71,7 @@ fn enum_methods(c: &str, line: usize) -> Vec<Method> {
     let init = Method {
         name: "__init__".into(),
         params: vec!["self".into(), "name".into(), "value".into()],
+        defaults: Vec::new(),
         body: vec![
             st(
                 StmtKind::SetAttr {
@@ -94,6 +95,7 @@ fn enum_methods(c: &str, line: usize) -> Vec<Method> {
     let to_str = Method {
         name: "__str__".into(),
         params: vec!["self".into()],
+        defaults: Vec::new(),
         body: vec![st(
             StmtKind::Return(Some(add(text(&format!("{c}."), line), attr(slf(), "name")))),
             line,
@@ -107,6 +109,7 @@ fn enum_methods(c: &str, line: usize) -> Vec<Method> {
     let to_repr = Method {
         name: "__repr__".into(),
         params: vec!["self".into()],
+        defaults: Vec::new(),
         body: vec![st(
             StmtKind::Return(Some(add(
                 add(
