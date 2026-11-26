@@ -1205,3 +1205,6 @@ mod error_kind_tests {
         assert_eq!(e.kind, ErrorKind::Syntax, "{e}");
     }
 }
+
+/// A long expression compiles in a small stack (regression tests).
+mod stack_probe;

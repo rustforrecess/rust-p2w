@@ -37,3 +37,11 @@ libm = "=0.2.16"
 # rebuild) while keeping this crate's own incremental builds fast.
 [profile.dev.package."*"]
 opt-level = 2
+
+# This crate itself at opt-level 1 in debug builds: unoptimized, the big
+# expression functions reserve stack for every arm at once (WASM codegen's
+# value_expr took 133 KB per call), so a debug compiler overflowed a 1 MB
+# stack on a 9-term `a + b + ...` chain. At opt-level 1 those frames fall
+# under ~3 KB. Release is unaffected.
+[profile.dev]
+opt-level = 1
