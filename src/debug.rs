@@ -1519,7 +1519,7 @@ fn assign_index_value(target: &Value, index: Value, value: Value) -> Result<(), 
     match target {
         Value::List(items) => {
             let mut items = items.borrow_mut();
-            let i = as_int(&index).ok_or_else(|| expected_number(&index))?;
+            let i = as_int(&index).ok_or_else(|| index_not_int(target, &index))?;
             let n = items.len() as i64;
             let real = if i < 0 { i + n } else { i };
             if real < 0 || real >= n {
@@ -1557,7 +1557,7 @@ fn index_get(target: &Value, index: &Value) -> Result<Value, String> {
     match target {
         Value::List(items) => {
             let items = items.borrow();
-            let i = as_int(index).ok_or_else(|| expected_number(index))?;
+            let i = as_int(index).ok_or_else(|| index_not_int(target, index))?;
             let n = items.len() as i64;
             let real = if i < 0 { i + n } else { i };
             if real < 0 || real >= n {
@@ -1569,7 +1569,7 @@ fn index_get(target: &Value, index: &Value) -> Result<Value, String> {
             Ok(items[real as usize].clone())
         }
         Value::Tuple(items) => {
-            let i = as_int(index).ok_or_else(|| expected_number(index))?;
+            let i = as_int(index).ok_or_else(|| index_not_int(target, index))?;
             let n = items.len() as i64;
             let real = if i < 0 { i + n } else { i };
             if real < 0 || real >= n {
@@ -1804,6 +1804,15 @@ fn type_label(v: &Value) -> String {
 }
 
 /// The compiled backends' wrong-type-in-numeric-context error.
+/// A list or tuple index that isn't a whole number (`a[0, 1]` on a list of
+/// lists): CPython's words.
+fn index_not_int(target: &Value, index: &Value) -> String {
+    fill_msg(
+        &crate::messages::TYPE_INDEX_NOT_INT,
+        &[("seq", &type_label(target)), ("type", &type_label(index))],
+    )
+}
+
 fn expected_number(v: &Value) -> String {
     fill_msg(
         &crate::messages::TYPE_EXPECTED_NUMBER,
@@ -2523,6 +2532,7 @@ impl Vm {
                             | "__ge__"
                             | "__len__"
                             | "__getitem__"
+                            | "__setitem__"
                             // Called via ordinary `.method()` syntax (the `with`
                             // statement desugars to plain MethodCall nodes), so
                             // no special operator-dunder wiring is needed here.
@@ -2986,7 +2996,21 @@ impl Vm {
                 let value = self.pop_op()?;
                 let index = self.pop_op()?;
                 let target = self.pop_op()?;
-                assign_index_value(&target, index, value)?;
+                // An instance: its __setitem__ runs as a real frame (step
+                // into it); its None result is discarded.
+                if let Value::Object(o) = &target
+                    && let Some((owner, _)) = self.resolve_method(&o.class, "__setitem__")
+                {
+                    self.push_task(Task::Pop);
+                    self.call_method_frame(
+                        &owner,
+                        "__setitem__",
+                        target.clone(),
+                        vec![index, value],
+                    )?;
+                } else {
+                    assign_index_value(&target, index, value)?;
+                }
             }
             Task::ReplaceTop(v) => {
                 self.pop_op()?; // the discarded __init__ return value
@@ -5997,6 +6021,23 @@ mod tests {
         );
     }
 
+    /// `g[i, j]` reads and writes through __getitem__/__setitem__ with one
+    /// tuple index; `+=` reads then writes. Expected output is CPython's.
+    #[test]
+    fn vm_runs_tuple_index_and_setitem() {
+        assert_eq!(
+            vm_run(
+                "class Grid:\n    def __init__(self, rows, cols):\n        self.cols = cols\n        self.cells = [0.0] * (rows * cols)\n    def __getitem__(self, at):\n        r, c = at\n        return self.cells[r * self.cols + c]\n    def __setitem__(self, at, value):\n        r, c = at\n        self.cells[r * self.cols + c] = value\ng = Grid(2, 3)\ng[1, 2] = 7.5\ng[0, 1] += 2\nprint(g[1, 2], g[0, 1], g.cells)\nd = {}\nd[2, 3] = 'goal'\nprint(d[2, 3])\n"
+            ),
+            "7.5 2.0 [0.0, 2.0, 0.0, 0.0, 0.0, 7.5]\ngoal\n"
+        );
+        let err = vm_err("a = [[1, 2], [3, 4]]\nprint(a[0, 1])\n").expect("an error");
+        assert!(
+            err.contains("list indices must be integers or slices, not tuple"),
+            "{err}"
+        );
+    }
+
     /// Method defaults: construction, dispatch, super() and an inherited
     /// override each fill missing trailing arguments. Expected output is
     /// CPython's.
@@ -6127,12 +6168,12 @@ mod tests {
         // A dunder the debugger doesn't dispatch is a clean error at the
         // class statement (parity with the native backend's guard).
         let mut vm =
-            Vm::new("class V:\n    def __setitem__(self, k, v):\n        return 0\n").unwrap();
+            Vm::new("class V:\n    def __delitem__(self, k):\n        return 0\n").unwrap();
         while vm.is_paused() {
             vm.step();
         }
         assert!(
-            matches!(vm.status(), Status::Error { message, .. } if message.contains("__setitem__")),
+            matches!(vm.status(), Status::Error { message, .. } if message.contains("__delitem__")),
             "{:?}",
             vm.status()
         );

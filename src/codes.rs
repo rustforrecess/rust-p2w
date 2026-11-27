@@ -141,6 +141,7 @@ pub const CODES: &[Code] = &[
         Runtime,
         Python("TypeError"),
     ),
+    c("type.index-not-int", 136, Runtime, Python("TypeError")),
     // --- type-checker codes (201-299) --------------------------------------
     c("type.str-plus-number", 201, TypeCheck, Python("TypeError")),
     c(

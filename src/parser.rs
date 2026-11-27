@@ -1656,12 +1656,42 @@ impl<'a> Parser<'a> {
                             full_span: (0, 0),
                         };
                     } else {
-                        let index = first.ok_or_else(|| {
+                        let mut index = first.ok_or_else(|| {
                             CompileError::at(
                                 line,
                                 "empty subscript: write xs[i] or a slice xs[a:b]",
                             )
                         })?;
+                        // `a[i, j]` is `a[(i, j)]` in CPython: one tuple
+                        // index (what a grid or a numpy-style array takes).
+                        if matches!(self.peek(), Tok::Comma) {
+                            let mut items = vec![*index];
+                            while matches!(self.peek(), Tok::Comma) {
+                                self.advance();
+                                if matches!(self.peek(), Tok::RBracket) {
+                                    break; // `a[i,]`: a one-item tuple
+                                }
+                                if matches!(self.peek(), Tok::Colon) {
+                                    return Err(self.err(
+                                        "a slice inside `a[i, j]` (like `a[0, 1:3]`) isn't \
+                                         supported yet: take one item at a time, `a[0, j]`",
+                                    ));
+                                }
+                                items.push(self.expr(0)?);
+                                if matches!(self.peek(), Tok::Colon) {
+                                    return Err(self.err(
+                                        "a slice inside `a[i, j]` (like `a[0, 1:3]`) isn't \
+                                         supported yet: take one item at a time, `a[0, j]`",
+                                    ));
+                                }
+                            }
+                            index = Box::new(Expr {
+                                kind: ExprKind::Tuple(items),
+                                line,
+                                span: (0, 0),
+                                full_span: (0, 0),
+                            });
+                        }
                         self.expect(&Tok::RBracket, "']'")?;
                         e = Expr {
                             kind: ExprKind::Index(Box::new(e), index),

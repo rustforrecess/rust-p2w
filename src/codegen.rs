@@ -1331,6 +1331,27 @@ fn raise_helpers() -> Vec<Func> {
         body: b,
     });
 
+    // $raise_index_type: a list/tuple index that isn't a whole number.
+    let mut b = Body::new();
+    b.push("(call $write_char (i32.const 10))");
+    push_msg(
+        &mut b,
+        0,
+        &crate::messages::TYPE_INDEX_NOT_INT,
+        |b, d, slot| match slot {
+            "seq" => b.push_in(d, "(call $type_name (local.get $r))"),
+            _ => b.push_in(d, "(call $type_name (local.get $k))"),
+        },
+    );
+    b.push("(call $write_char (i32.const 10))");
+    b.push("unreachable");
+    fs.push(Func {
+        signature: "(func $raise_index_type (param $r (ref null any)) (param $k (ref null any))"
+            .into(),
+        locals: vec![],
+        body: b,
+    });
+
     // Type-name-bearing raisers that differ only in their message.
     for (fname, m) in [
         ("$raise_no_len", &crate::messages::TYPE_NO_LEN),
@@ -1522,6 +1543,11 @@ fn raise_helpers() -> Vec<Func> {
 
     fs
 }
+
+/// In `$py_subscript`/`$py_set_subscript`: a list or tuple indexed by
+/// something that isn't a whole number (`a[0, 1]` on a list of lists) raises
+/// CPython's "list indices must be integers or slices, not tuple".
+const INDEX_TYPE_CHECK: &str = "(if (i32.and (i32.or (ref.test (ref $LIST) (local.get $r)) (ref.test (ref $TUPLE) (local.get $r))) (i32.eqz (i32.or (ref.test (ref i31) (local.get $k)) (i32.or (ref.test (ref $BOOL) (local.get $k)) (ref.test (ref $INT) (local.get $k)))))) (then (call $raise_index_type (local.get $r) (local.get $k))))";
 
 /// The always-present boxed-value runtime: box/unbox/bool/truthy/print.
 /// Every name `from math import ...` may bind — exactly the set
@@ -2718,6 +2744,7 @@ fn runtime_helpers(uses_math: bool) -> Vec<Func> {
     b.push(")");
     // Sets aren't subscriptable (even though iteration uses $py_index).
     b.push("(if (ref.test (ref $SET) (local.get $r)) (then (call $raise_not_sub (local.get $r)) (unreachable)))");
+    b.push(INDEX_TYPE_CHECK);
     b.push("(call $py_index (local.get $r) (call $unbox (local.get $k)))");
     fs.push(Func {
         signature:
@@ -2727,12 +2754,20 @@ fn runtime_helpers(uses_math: bool) -> Vec<Func> {
         body: b,
     });
     let mut b = Body::new();
+    // A custom __setitem__ first: `g[i, j] = v` is g.__setitem__((i, j), v).
+    b.push(format!(
+        "(if (call $obj_has (local.get $r) {n}) (then (drop (call $dispatch_from (local.get $r) (struct.get $OBJECT 0 (ref.cast (ref $OBJECT) (local.get $r))) {n} (struct.new $LIST (i32.const 2) (array.new_fixed $ITEMS 2 (local.get $k) (local.get $v))))) (return)))",
+        n = str_lit("__setitem__")
+    ));
     b.push("(if (ref.test (ref $DICT) (local.get $r))");
     b.push_in(
         1,
         "(then (return (call $dict_set (local.get $r) (local.get $k) (local.get $v))))",
     );
     b.push(")");
+    // An instance without __setitem__ (checked above) can't take one.
+    b.push("(if (ref.test (ref $OBJECT) (local.get $r)) (then (call $raise_no_item_assign (local.get $r))))");
+    b.push(INDEX_TYPE_CHECK);
     b.push("(call $py_set_index (local.get $r) (call $unbox (local.get $k)) (local.get $v))");
     fs.push(Func {
         signature:

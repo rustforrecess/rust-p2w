@@ -587,6 +587,43 @@ pub fn groups() -> Vec<Group> {
             ],
         },
         Group {
+            title: "a[i, j] and __setitem__",
+            note: "`a[i, j]` is one tuple index, `a[(i, j)]`, as in \
+                   CPython: a dict takes it as a key, and a class \
+                   receives it in `__getitem__` / `__setitem__` (what a \
+                   grid or a numpy-style array uses). `g[i, j] = v` runs \
+                   `g.__setitem__((i, j), v)`. On a list of lists it is \
+                   CPython's TypeError: write `a[i][j]`. Slices inside \
+                   (`a[0, 1:3]`) are refused for now.",
+            probes: vec![
+                p(
+                    "g[1, 2] = 7.5",
+                    "class Grid:\n    def __init__(self, rows, cols):\n        self.cols = cols\n        self.cells = [0.0] * (rows * cols)\n    def __getitem__(self, at):\n        r, c = at\n        return self.cells[r * self.cols + c]\n    def __setitem__(self, at, value):\n        r, c = at\n        self.cells[r * self.cols + c] = value\ng = Grid(2, 3)\ng[1, 2] = 7.5\nprint(g[1, 2], g.cells)\n",
+                ),
+                p(
+                    "g[0, 1] += 2",
+                    "class Grid:\n    def __init__(self, rows, cols):\n        self.cols = cols\n        self.cells = [0.0] * (rows * cols)\n    def __getitem__(self, at):\n        r, c = at\n        return self.cells[r * self.cols + c]\n    def __setitem__(self, at, value):\n        r, c = at\n        self.cells[r * self.cols + c] = value\ng = Grid(2, 3)\ng[0, 1] += 2\nprint(g[0, 1])\n",
+                ),
+                p(
+                    "g[spot]",
+                    "class Grid:\n    def __init__(self, rows, cols):\n        self.cols = cols\n        self.cells = [0.0] * (rows * cols)\n    def __getitem__(self, at):\n        r, c = at\n        return self.cells[r * self.cols + c]\n    def __setitem__(self, at, value):\n        r, c = at\n        self.cells[r * self.cols + c] = value\ng = Grid(2, 3)\nspot = (1, 0)\ng[spot] = 4.0\nprint(g[1, 0])\n",
+                ),
+                p(
+                    "d[2, 3] = 'goal'",
+                    "d = {}\nd[0, 0] = 'start'\nd[2, 3] = 'goal'\nprint(d, d[2, 3])\n",
+                ),
+                p(
+                    "[[1, 2], [3, 4]][0, 1]",
+                    "a = [[1, 2], [3, 4]]\nprint(a[0, 1])\n",
+                ),
+                p(
+                    "no __setitem__",
+                    "class G:\n    pass\ng = G()\ng[0, 1] = 5\n",
+                ),
+                p("a[0, 1:3]", "a = [[1, 2, 3]]\nprint(a[0, 1:3])\n"),
+            ],
+        },
+        Group {
             title: "Trigonometry",
             note: "sin/cos/tan/asin/acos/atan/atan2/hypot through the same \
                    vendored libm as exp/log (bit-identical on WASM and \

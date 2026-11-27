@@ -215,6 +215,20 @@ A method's last parameters may have defaults, as in CPython: `Sensor('ir')` fill
 | `too many arguments` | trap | `TypeError: method called with the wrong number of arguments` |
 | `def f(self, path=[])` | compile error | `line 2: `path` can't default to a list: Python makes that list once and every call shares it. Write `path=None`, then inside the method: `if path is None: path …` |
 
+## a[i, j] and __setitem__
+
+`a[i, j]` is one tuple index, `a[(i, j)]`, as in CPython: a dict takes it as a key, and a class receives it in `__getitem__` / `__setitem__` (what a grid or a numpy-style array uses). `g[i, j] = v` runs `g.__setitem__((i, j), v)`. On a list of lists it is CPython's TypeError: write `a[i][j]`. Slices inside (`a[0, 1:3]`) are refused for now.
+
+| program | where | result |
+|---|---|---|
+| `g[1, 2] = 7.5` | value | `7.5 [0.0, 0.0, 0.0, 0.0, 0.0, 7.5]` |
+| `g[0, 1] += 2` | value | `2.0` |
+| `g[spot]` | value | `4.0` |
+| `d[2, 3] = 'goal'` | value | `{(0, 0): 'start', (2, 3): 'goal'} goal` |
+| `[[1, 2], [3, 4]][0, 1]` | trap | `TypeError: list indices must be integers or slices, not tuple` |
+| `no __setitem__` | trap | `TypeError: 'G' object does not support item assignment` |
+| `a[0, 1:3]` | compile error | `line 2: a slice inside `a[i, j]` (like `a[0, 1:3]`) isn't supported yet: take one item at a time, `a[0, j]`` |
+
 ## Trigonometry
 
 sin/cos/tan/asin/acos/atan/atan2/hypot through the same vendored libm as exp/log (bit-identical on WASM and native); radians/degrees are CPython's own one multiply by pi/180. Robots need these for heading and distance to x/y, the bearing to a target, and latitude/longitude to metres. `from math import pi` binds a float where the import runs, as in CPython. Known gap: outside a function's domain (asin(2.0), log(-1.0)) CPython raises ValueError; p2w returns nan.

@@ -71,6 +71,13 @@ pub const TYPE_UNSUPPORTED_OPERAND: Msg = m(
     "TypeError: unsupported operand type(s) for {op}: '{left}' and '{right}'",
 );
 
+/// A list or tuple index that isn't a whole number — often `a[0, 1]` on a
+/// list of lists, which is one tuple index in Python.
+pub const TYPE_INDEX_NOT_INT: Msg = m(
+    "type.index-not-int",
+    "TypeError: {seq} indices must be integers or slices, not {type}",
+);
+
 pub const TYPE_NO_ITEM_ASSIGN: Msg = m(
     "type.no-item-assign",
     "TypeError: '{type}' object does not support item assignment",
@@ -262,4 +269,5 @@ pub const ALL: &[&Msg] = &[
     &INT_OVERFLOW,
     &TYPE_FLOAT_RETURNED_NON_FLOAT,
     &TYPE_UNSUPPORTED_OPERAND,
+    &TYPE_INDEX_NOT_INT,
 ];

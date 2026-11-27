@@ -961,10 +961,9 @@ print(\"sum of evens:\", total)
         assert!(ir_eq.contains("icmp eq i32 %a, %b"), "identity: {ir_eq}");
         // A dunder the backend still doesn't dispatch stays an ERROR (never
         // silently ignored — the deferral line from CLASSES_DESIGN.md).
-        let e =
-            compile_to_llvm_ir("class V:\n    def __setitem__(self, k, v):\n        return 0\n")
-                .unwrap_err();
-        assert!(e.contains("__setitem__"), "{e}");
+        let e = compile_to_llvm_ir("class V:\n    def __delitem__(self, k):\n        return 0\n")
+            .unwrap_err();
+        assert!(e.contains("__delitem__"), "{e}");
         // ...and a dispatched dunder with the wrong arity is a clean error.
         let e_ar = compile_to_llvm_ir("class V:\n    def __eq__(self):\n        return True\n")
             .unwrap_err();

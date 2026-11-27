@@ -2012,6 +2012,17 @@ fn dict_set(o: usize, key: Value, val: Value) {
 /// Normalize an index (negative-from-end) and bounds-check, or trap. `seq`
 /// names the sequence kind in the message ("list"/"string"), matching the
 /// WASM raiser's split.
+/// A list or tuple index must be a whole number: `a[0, 1]` on a list of
+/// lists is one tuple index, and CPython says so in these words.
+fn index_must_be_int(target: Value, index: Value) {
+    if num(index).is_none() {
+        trap_named(
+            &messages::TYPE_INDEX_NOT_INT,
+            &[("seq", type_label(target)), ("type", type_label(index))],
+        );
+    }
+}
+
 fn norm_index(index: Value, n: i64, seq: &str) -> i64 {
     let i = match num(index) {
         Some(i) => i,
@@ -2082,6 +2093,7 @@ pub extern "C" fn p2w_index(target: Value, index: Value) -> Value {
             str_cp_at(target, i as usize)
         }
         T_LIST | T_TUPLE => {
+            index_must_be_int(target, index);
             let i = norm_index(index, coll_len(o) as i64, "list");
             owned(list_get(o, i as usize)) // hand the caller an owned ref
         }
@@ -2106,12 +2118,17 @@ pub extern "C" fn p2w_index(target: Value, index: Value) -> Value {
 /// `target[index] = value` — list element or dict entry.
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_setindex(target: Value, index: Value, value: Value) {
+    // An instance: its class's __setitem__ (key and value pass to it).
+    if is_obj(target) && unsafe { p2w_obj_setitem(target, index, value) } != 0 {
+        return;
+    }
     if !is_heap(target) {
         trap_msg(&messages::TYPE_NO_ITEM_ASSIGN, type_label(target));
     }
     let o = target as usize;
     match obj_tag(target) {
         T_LIST => {
+            index_must_be_int(target, index);
             let i = norm_index(index, coll_len(o) as i64, "list");
             p2w_release(list_get(o, i as usize)); // release the replaced element
             list_set_at(o, i as usize, value); // new value transferred in
@@ -4000,6 +4017,10 @@ unsafe extern "C" {
     /// (op codes above; `__eq__` includes reflected + identity fallback).
     /// BORROWS both operands; returns an owned value.
     fn p2w_obj_op(op: i32, a: Value, b: Value) -> Value;
+    /// `obj[key] = value` through the class's `__setitem__` — GENERATED per
+    /// module. BORROWS `obj`; `key` and `value` pass (owned) to the method.
+    /// Returns 1, or 0 when the class has none (nothing was consumed).
+    fn p2w_obj_setitem(obj: Value, key: Value, value: Value) -> i32;
     /// Class-variable fallback for an attribute miss — GENERATED per module
     /// (instance -> class-namespace chain; methods and true misses trap).
     /// BORROWS both; returns an owned value.
@@ -4726,6 +4747,13 @@ mod tests {
     #[unsafe(no_mangle)]
     extern "C" fn p2w_obj_op(_op: i32, _a: Value, _b: Value) -> Value {
         panic!("p2w_obj_op is module-generated; unit tests must not reach it");
+    }
+
+    // ...and item assignment on an instance references the module-generated
+    // p2w_obj_setitem (no instances in unit tests: none has the method).
+    #[unsafe(no_mangle)]
+    extern "C" fn p2w_obj_setitem(_o: Value, _k: Value, _v: Value) -> i32 {
+        0
     }
 
     // ...and attribute misses reference the module-generated p2w_classvar.

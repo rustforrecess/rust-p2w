@@ -39,6 +39,11 @@ const TABLE: &[Kid] = &[
         "Check this variable holds a list, text or a dict.",
     ),
     kid(
+        &msg::TYPE_INDEX_NOT_INT,
+        "A {seq} picks one item with one whole number, but this got {type}.",
+        "For a list of lists, pick the row, then the column: a[row][col].",
+    ),
+    kid(
         &msg::TYPE_NO_ITEM_ASSIGN,
         "You can't change one item inside {type}.",
         "Build a new value instead, or use a list if you need to change items.",
