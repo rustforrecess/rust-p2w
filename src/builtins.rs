@@ -72,16 +72,21 @@ pub const BUILTINS: &[Builtin] = &[
     b("on_frame", "web", &["handler"]),
     b("set_attr", "web", &["selector", "name", "value"]),
     b("set_text", "web", &["selector", "text"]),
-    // Position an element in page coordinates. The designer's drag gesture
-    // *proposes* this call rather than mutating hidden markup, so layout lives
-    // in the program where it can be read, stepped over and assessed.
+    // Position an element: (x, y) is its bottom-left corner, measured from the
+    // bottom-left of what holds it, with y counting UP as on the school
+    // coordinate plane (docs/STAGE3D.md, "The frame"). Hosts make the
+    // screen's y-down numbers; students never see them. The designer's drag
+    // gesture *proposes* this call rather than mutating hidden markup, so
+    // layout lives in the program where it can be read, stepped over and
+    // assessed.
     b("set_position", "web", &["selector", "x", "y"]),
     // Create an element at run time (SVG or HTML by tag) — THE enabling
     // primitive for dynamic widgets: drawing surfaces, growing tables, list
     // views. See acornstem/LESSON_PLAYER.md (step 5).
     b("add_element", "web", &["parent", "tag", "id"]),
     // Where the pointer was during the CURRENT event, relative to the event's
-    // target element (offsetX/offsetY) — what a draw/game handler needs.
+    // target element, y counting up from its bottom edge (as set_position's
+    // does) — what a draw/game handler needs.
     v("pointer_x", "web", &[]),
     v("pointer_y", "web", &[]),
     v("get_value", "web", &["selector"]),

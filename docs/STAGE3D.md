@@ -26,6 +26,12 @@ ROS REP 103, as in `ROBOT.md` and `LOCALIZATION.md`:
 from +x. That is the school coordinate plane (Common Core 5.G.A.1), the unit
 circle (HSF-TF.A.2), Python's `turtle` and a robot's map, all at once.
 
+**Page layout counts y up too (decided 2026-12-02).** `set_position(sel,
+x, y)` places an element's bottom-left corner, measured from the bottom-left
+of what holds it, and `pointer_y()` counts up from the element's bottom
+edge. Plots (`docs/PLOTTING.md`) use the same plane. No student-facing
+number anywhere is y-down.
+
 Y-up engines (Three.js, Godot, glTF) and y-down screens convert inside the
 host; students never see another frame. Units hold everywhere; a host's
 zoom decides how big a millimetre looks.
