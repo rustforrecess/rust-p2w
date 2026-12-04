@@ -197,6 +197,29 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// After an imported name: ` as other`, kept in the import entry as
+    /// `"numpy as np"` / `"math:sqrt as root"` until the front end rewrites
+    /// it away (`modules::lower_import_aliases`). Empty when there is none.
+    fn import_alias(&mut self) -> Result<String> {
+        if !matches!(self.peek(), Tok::Name(n) if n == "as") {
+            return Ok(String::new());
+        }
+        self.advance();
+        match self.peek().clone() {
+            Tok::Name(a)
+                if !STMT_KEYWORDS.contains(&a.as_str())
+                    && ![
+                        "as", "in", "is", "not", "and", "or", "lambda", "None", "True", "False",
+                    ]
+                    .contains(&a.as_str()) =>
+            {
+                self.advance();
+                Ok(format!(" as {a}"))
+            }
+            other => Err(self.err(format!("expected a name after `as`, found {other:?}"))),
+        }
+    }
+
     fn is_keyword(&self, kw: &str) -> bool {
         matches!(self.peek(), Tok::Name(n) if n == kw)
     }
@@ -393,15 +416,14 @@ impl<'a> Parser<'a> {
             loop {
                 match self.peek().clone() {
                     Tok::Name(n) if n == "as" => {
-                        return Err(self.err(
-                            "`import ... as ...` isn't supported yet — use the \
-                             imported name directly"
-                                .to_string(),
-                        ));
+                        return Err(self.err(format!(
+                            "name what to import before `as`, like `from {module} import sqrt as root`"
+                        )));
                     }
                     Tok::Name(n) => {
                         self.advance();
-                        names.push(format!("{module}:{n}"));
+                        let alias = self.import_alias()?;
+                        names.push(format!("{module}:{n}{alias}"));
                     }
                     other => {
                         return Err(self.err(format!("expected a name to import, found {other:?}")));
@@ -410,13 +432,6 @@ impl<'a> Parser<'a> {
                 match self.peek().clone() {
                     Tok::Comma => {
                         self.advance();
-                    }
-                    Tok::Name(n) if n == "as" => {
-                        return Err(self.err(
-                            "`import ... as ...` isn't supported yet — use the \
-                             imported name directly"
-                                .to_string(),
-                        ));
                     }
                     _ => break,
                 }
@@ -435,7 +450,8 @@ impl<'a> Parser<'a> {
                 match self.peek().clone() {
                     Tok::Name(m) => {
                         self.advance();
-                        names.push(m);
+                        let alias = self.import_alias()?;
+                        names.push(format!("{m}{alias}"));
                     }
                     other => {
                         return Err(self.err(format!(

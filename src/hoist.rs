@@ -907,6 +907,7 @@ fn lower_every(program: &mut [Stmt]) -> Result<(), CompileError> {
 
 pub fn hoist_nested_functions(mut program: Vec<Stmt>) -> Result<Vec<Stmt>, CompileError> {
     drop_docstrings(&mut program);
+    crate::modules::lower_import_aliases(&mut program)?;
     crate::modules::lower_modules(&mut program)?;
     crate::enums::lower_enums(&mut program)?;
     lower_every(&mut program)?;

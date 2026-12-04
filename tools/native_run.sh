@@ -538,6 +538,8 @@ run_case fmt_float 'x = 3.14159\nprint(f"{x:.2f}")\nprint(f"{2.5:.0f}")\nprint(f
 run_case round_exact 'print(round(2.675, 2))\nprint(round(25.0, -1))\nprint(round(-0.001, 2))\nprint(f"{2.675:.2f}")\nprint(f"{1e22:.2f}")\nprint(f"{0.1:.30f}")\nprint(f"{123456789.98765433:.5f}")\n' '2.67\n20.0\n-0.0\n2.67\n10000000000000000000000.00\n0.100000000000000005551115123126\n123456789.98765' || fails=$((fails+1))
 # Every float format type, from the exact value (CPython's text).
 run_case fmt_types 'x = 0.000123456\nprint(f"{x:.3e}", f"{x:g}", f"{x:E}", f"{6.02e23:.2e}")\nprint(f"{100.0:.3}", f"{3.14159:.3}", f"{9.9996:.3g}", f"{1234567.0:g}")\nprint(f"{0.125:.1%}", f"{7:%}", f"{5:.2e}", f"{-0.0:g}")\nprint(f"[{3.14159:>10.3e}]", f"[{0.5:*^9.1%}]", f"[{2.5:<8g}]")\n' '1.235e-04 0.000123456 1.234560E-04 6.02e+23\n1e+02 3.14 10 1.23457e+06\n12.5% 700.000000% 5.00e+00 -0\n[ 3.142e+00] [**50.0%**] [2.5     ]' || fails=$((fails+1))
+# import ... as ...: rewritten to the plain import in the front end.
+run_case import_alias 'import math as m\nfrom math import sqrt as root, pi\nfrom units import mm as millimetres\nprint(m.sqrt(2.0), m.pi == pi, root(16.0))\nprint(millimetres(5))\n' '1.4142135623730951 True 4.0\n5.0 mm' || fails=$((fails+1))
 run_case fmt_width 'n = 42\nprint(f"{n:5d}|")\nprint(f"{7:04d}")\nprint(f"{5:^5d}|")\n' '   42|\n0007\n  5  |' || fails=$((fails+1))
 run_case fmt_str 's = "hi"\nprint(f"[{s:>5}]")\nprint(f"[{s:5}]")\n' '[   hi]\n[hi   ]' || fails=$((fails+1))
 run_case set_sorted_display 'print({3, 1, 2})\nprint({2.5, 1, 3})\n' '{1, 2, 3}\n{1, 2.5, 3}' || fails=$((fails+1))

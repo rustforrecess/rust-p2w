@@ -711,10 +711,10 @@ fn scope_bindings(stmts: &[Stmt], out: &mut HashSet<String>) {
                 }
             }
             // `import m` binds `m`; `from m import x` (parser encoding
-            // "m:x") binds `x`.
+            // "m:x") binds `x`; either with ` as y` binds `y`.
             StmtKind::Import(names) => {
                 for n in names {
-                    out.insert(n.split_once(':').map_or(n.as_str(), |(_, x)| x).to_string());
+                    out.insert(crate::modules::import_binding(n).to_string());
                 }
             }
             _ => {}
@@ -2508,7 +2508,7 @@ fn walk_mojo(stmts: &[Stmt], out: &mut Vec<(usize, (usize, usize), String)>) {
             )),
             StmtKind::Import(names) => {
                 for n in names {
-                    if n == "random" {
+                    if n.split_once(" as ").map_or(n.as_str(), |(m, _)| m) == "random" {
                         out.push((
                             s.line,
                             s.span,

@@ -1700,6 +1700,12 @@ mod tests {
         assert!(json.contains("\"NAMES\":\"sqrt, pi\""), "{json}");
         // The bare call rides the existing pipeline, not a new block.
         assert!(json.contains("\"type\":\"python_call_value\""), "{json}");
+
+        // An alias stays in the field, so the generator writes it back.
+        let json = to_blockly_json("import math as m\nprint(m.sqrt(9.0))\n").unwrap();
+        assert!(json.contains("\"MODULE\":\"math as m\""), "{json}");
+        let json = to_blockly_json("from math import sqrt as root, pi\nprint(root(pi))\n").unwrap();
+        assert!(json.contains("\"NAMES\":\"sqrt as root, pi\""), "{json}");
     }
 }
 

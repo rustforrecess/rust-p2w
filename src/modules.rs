@@ -343,8 +343,199 @@ fn rename_uses_only(stmts: &mut [Stmt], map: &BTreeMap<String, String>) {
     }
 }
 
+/// The name an import entry binds in the program: `"numpy as np"` binds
+/// `np`, `"math:sqrt"` binds `sqrt`, `"math"` binds `math`. (The parser
+/// keeps an alias in the entry as ` as name`; see `lower_import_aliases`.)
+pub(crate) fn import_binding(entry: &str) -> &str {
+    if let Some((_, alias)) = entry.split_once(" as ") {
+        return alias;
+    }
+    entry.split_once(':').map_or(entry, |(_, x)| x)
+}
+
+/// The first line where the program uses `name` (reads it, calls it, or
+/// takes an attribute of it), if anywhere.
+fn first_use(stmts: &[Stmt], name: &str) -> Option<usize> {
+    fn in_expr(e: &Expr, name: &str) -> Option<usize> {
+        if let ExprKind::Name(n) | ExprKind::Call(n, _) = &e.kind
+            && n == name
+        {
+            return Some(e.line);
+        }
+        let mut found = None;
+        crate::lint::each_child_expr(e, &mut |c| {
+            if found.is_none() {
+                found = in_expr(c, name);
+            }
+        });
+        found
+    }
+    let mut found = None;
+    for s in stmts {
+        if found.is_some() {
+            break;
+        }
+        if let StmtKind::ClassDef { base: Some(b), .. } = &s.kind
+            && b == name
+        {
+            return Some(s.line);
+        }
+        crate::lint::stmt_exprs(s, &mut |e| {
+            if found.is_none() {
+                found = in_expr(e, name);
+            }
+        });
+        crate::lint::for_each_child_block(s, |b, _| {
+            if found.is_none() {
+                found = first_use(b, name);
+            }
+        });
+    }
+    found
+}
+
+/// `import numpy as np` and `from math import sqrt as root`, rewritten away
+/// before anything else reads the program: the import becomes the plain
+/// one (`import numpy`, `from math import sqrt`) and every use of the alias
+/// becomes the real name (`np.zeros` → `numpy.zeros`, `root(2)` →
+/// `sqrt(2)`). Everything downstream (the module splicer, both backends,
+/// the Stepper) sees only plain imports.
+///
+/// As in Python, an alias is the ONLY name the import binds: after
+/// `import math as m`, `math.pi` is a NameError in CPython, so it is
+/// refused here too (every p2w program must also run in CPython). The
+/// alias can't be rebound, and the real name can't be bound either, since
+/// the rewrite would make the two the same name.
+pub fn lower_import_aliases(program: &mut [Stmt]) -> Result<(), CompileError> {
+    // alias -> (real name the program will use, the import as written)
+    let mut map: BTreeMap<String, String> = BTreeMap::new();
+    let mut shown: BTreeMap<String, String> = BTreeMap::new();
+    let mut plain_bound: BTreeSet<String> = BTreeSet::new();
+    for s in program.iter_mut() {
+        let StmtKind::Import(names) = &mut s.kind else {
+            continue;
+        };
+        for n in names.iter_mut() {
+            let Some((entry, alias)) = n.split_once(" as ") else {
+                plain_bound.insert(import_binding(n).to_string());
+                continue;
+            };
+            let (entry, alias) = (entry.to_string(), alias.to_string());
+            let real = entry.split_once(':').map_or(entry.as_str(), |(_, x)| x);
+            let written = match entry.split_once(':') {
+                Some((m, x)) => format!("from {m} import {x} as {alias}"),
+                None => format!("import {entry} as {alias}"),
+            };
+            if let Some(other) = map.get(&alias)
+                && other != real
+            {
+                return Err(CompileError::at(
+                    s.line,
+                    format!(
+                        "`{alias}` already stands for `{other}`; pick a different name for `{real}`"
+                    ),
+                )
+                .with_kind(ErrorKind::NotSupported));
+            }
+            if alias != real {
+                map.insert(alias.clone(), real.to_string());
+                shown.insert(alias, written);
+            }
+            *n = entry;
+        }
+    }
+    // Aliases inside a block would need the rewrite scoped to it; keep
+    // them at the top, as modules are.
+    for s in program.iter() {
+        let mut nested = None;
+        crate::lint::for_each_child_block(s, |b, _| {
+            for t in b {
+                if let StmtKind::Import(names) = &t.kind
+                    && names.iter().any(|n| n.contains(" as "))
+                {
+                    nested.get_or_insert(t.line);
+                }
+            }
+        });
+        if let Some(line) = nested {
+            return Err(CompileError::at(
+                line,
+                "put an `import ... as ...` at the top of the program, not inside a block"
+                    .to_string(),
+            )
+            .with_kind(ErrorKind::NotSupported));
+        }
+    }
+    if map.is_empty() {
+        return Ok(());
+    }
+    let mut bound = Vec::new();
+    bound_names(program, &mut bound);
+    for (alias, real) in &map {
+        let written = &shown[alias];
+        if let Some((_, line)) = bound.iter().find(|(n, _)| n == alias) {
+            return Err(CompileError::at(
+                *line,
+                format!("`{alias}` is the name `{written}` gave; pick another name here"),
+            )
+            .with_kind(ErrorKind::NotSupported));
+        }
+        if plain_bound.contains(real) {
+            continue; // imported under its own name as well: both are fine
+        }
+        if let Some(line) = first_use(program, real) {
+            return Err(CompileError::at(
+                line,
+                format!(
+                    "`{real}` isn't a name in this program: `{written}` calls it `{alias}`, \
+                     so write `{alias}` here"
+                ),
+            )
+            .with_kind(ErrorKind::Name));
+        }
+        if let Some((_, line)) = bound.iter().find(|(n, _)| n == real) {
+            return Err(CompileError::at(
+                *line,
+                format!(
+                    "`{real}` here would be confused with `{alias}` (`{written}`); \
+                     pick another name here"
+                ),
+            )
+            .with_kind(ErrorKind::NotSupported));
+        }
+    }
+    rename_uses_only(program, &map);
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn import_aliases_compile_like_the_plain_import() {
+        for src in [
+            "import math as m\nprint(m.sqrt(2.0), m.pi)\n",
+            "from math import sqrt as root, pi\nprint(root(2.0) * pi)\n",
+            "import units as u\nprint(u.mm(5))\n",
+            "from units import mm as millimetres\nprint(millimetres(5))\n",
+            "import math as m\nimport math\nprint(m.pi, math.pi)\n",
+        ] {
+            crate::compile_to_wat(src).unwrap_or_else(|e| panic!("{src}: {e}"));
+            crate::compile_to_llvm_ir(src).unwrap_or_else(|e| panic!("{src}: {e}"));
+        }
+    }
+
+    #[test]
+    fn an_alias_is_the_only_name_bound() {
+        let err = |src: &str| crate::compile_to_wat(src).unwrap_err().to_string();
+        assert!(err("import math as m\nprint(math.pi)\n").contains("calls it `m`"));
+        assert!(
+            err("from math import sqrt as root\nprint(sqrt(2.0))\n").contains("calls it `root`")
+        );
+        assert!(err("import math as m\nm = 3\n").contains("pick another name"));
+        assert!(err("import math as m, random as m\n").contains("already stands for"));
+        assert!(err("def f():\n    import math as m\n    return m.pi\n").contains("at the top"));
+    }
+
     #[test]
     fn units_module_parses_and_uses_only_the_subset() {
         // Every Python-written module must compile on both backends.
