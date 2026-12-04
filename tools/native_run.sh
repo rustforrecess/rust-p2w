@@ -533,6 +533,9 @@ run_case default_int 'def scale(n: int, k: int = 3) -> int:\n    return n * k\np
 run_case kwargs 'def area(w, h):\n    return w * h\nprint(area(h=3, w=4))\n' '12' || fails=$((fails+1))
 run_case kwargs_mixed 'def f(a, b, c=10):\n    return a + b + c\nprint(f(1, c=2, b=3))\nprint(f(1, 2))\n' '6\n13' || fails=$((fails+1))
 run_case fmt_float 'x = 3.14159\nprint(f"{x:.2f}")\nprint(f"{2.5:.0f}")\nprint(f"{1.005:.2f}")\nprint(f"{-3.456:.1f}")\n' '3.14\n2\n1.00\n-3.5' || fails=$((fails+1))
+# round(x, n) and .nf round the float's EXACT value (2.675 is 2.67499…), and
+# a fixed format has no size limit (the old one saturated at 64 bits).
+run_case round_exact 'print(round(2.675, 2))\nprint(round(25.0, -1))\nprint(round(-0.001, 2))\nprint(f"{2.675:.2f}")\nprint(f"{1e22:.2f}")\nprint(f"{0.1:.30f}")\nprint(f"{123456789.98765433:.5f}")\n' '2.67\n20.0\n-0.0\n2.67\n10000000000000000000000.00\n0.100000000000000005551115123126\n123456789.98765' || fails=$((fails+1))
 run_case fmt_width 'n = 42\nprint(f"{n:5d}|")\nprint(f"{7:04d}")\nprint(f"{5:^5d}|")\n' '   42|\n0007\n  5  |' || fails=$((fails+1))
 run_case fmt_str 's = "hi"\nprint(f"[{s:>5}]")\nprint(f"[{s:5}]")\n' '[   hi]\n[hi   ]' || fails=$((fails+1))
 run_case set_sorted_display 'print({3, 1, 2})\nprint({2.5, 1, 3})\n' '{1, 2, 3}\n{1, 2.5, 3}' || fails=$((fails+1))

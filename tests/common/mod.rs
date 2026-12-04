@@ -108,6 +108,11 @@ pub fn probe(src: &str) -> Outcome {
     add_js_string_builtins(&mut linker);
     add_fmt_f64(&mut linker, rust_p2w::py_float_repr);
     add_parse_f64(&mut linker, rust_p2w::py_parse_float);
+    add_decimal(
+        &mut linker,
+        rust_p2w::py_format_fixed,
+        rust_p2w::py_round_float,
+    );
     define_string_literals(&mut linker, &mut store, &module);
     let instance = match linker.instantiate(&mut store, &module) {
         Ok(i) => i,
@@ -1159,7 +1164,7 @@ pub fn groups() -> Vec<Group> {
 #[path = "../../src/js_string_host.rs"]
 mod js_string_host;
 pub use js_string_host::{
-    add_fmt_f64, add_js_string_builtins, add_parse_f64, define_string_literals, js_str,
+    add_decimal, add_fmt_f64, add_js_string_builtins, add_parse_f64, define_string_literals, js_str,
 };
 
 /// Every host-module import (`robot_tilt`, ...) answering with the table's

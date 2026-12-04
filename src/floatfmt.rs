@@ -115,6 +115,20 @@ pub fn py_parse_float(s: &str) -> Option<f64> {
     s.replace('_', "").parse::<f64>().ok()
 }
 
+/// `format(f, ".{n}f")` exactly as CPython writes it: the float's exact value
+/// rounded half-to-even to `n` places (see `decimal.rs`).
+pub fn py_format_fixed(f: f64, n: u32) -> String {
+    let mut out = Vec::new();
+    crate::decimal::fixed(f, n, &mut |b| out.push(b));
+    String::from_utf8(out).unwrap_or_default()
+}
+
+/// `round(f, n)` exactly as CPython computes it, or `None` where CPython
+/// raises OverflowError (the rounded value is too large for a float).
+pub fn py_round_float(f: f64, n: i64) -> Option<f64> {
+    crate::decimal::round(f, n).ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::{py_float_repr, py_parse_float};

@@ -653,6 +653,17 @@ pub fn generate(stmts: &[Stmt]) -> Result<String> {
         module.raw.push(crate::math_wat::MATH_FUNCS.to_string());
         module.raw.push(crate::math_wat::MATH_DATA.to_string());
     }
+    if g.uses_decimal {
+        module.imports.push(
+            r#"(import "p2w:float" "fmt_fixed" (func $fmt_fixed (param f64) (param i32) (result externref)))"#
+                .into(),
+        );
+        module.imports.push(
+            r#"(import "p2w:float" "round_f64" (func $round_f64 (param f64) (param i32) (result f64)))"#
+                .into(),
+        );
+        module.funcs.extend(decimal_helpers());
+    }
     if g.uses_floordiv {
         module.funcs.push(py_floordiv_helper());
         module.funcs.push(floordiv_helper());
@@ -3429,82 +3440,6 @@ fn runtime_helpers(uses_math: bool) -> Vec<Func> {
         body: b,
     });
 
-    // $f64_to_fixed: format a float with `prec` decimal places (rounded ties to
-    // even via f64.nearest), e.g. (3.14159, 2) -> "3.14". Assembled from pieces
-    // with $py_add. (Values whose scaled magnitude exceeds i32 saturate.)
-    let mut b = Body::new();
-    b.push("(local.set $neg (f64.lt (local.get $x) (f64.const 0)))");
-    b.push("(if (local.get $neg) (then (local.set $x (f64.neg (local.get $x)))))");
-    // scale = 10^prec (f64 and i32)
-    b.push("(local.set $scale (f64.const 1))");
-    b.push("(local.set $sci (i32.const 1))");
-    b.push("(local.set $k (i32.const 0))");
-    b.push("(block $sd (loop $sl");
-    b.push_in(2, "(br_if $sd (i32.ge_s (local.get $k) (local.get $prec)))");
-    b.push_in(
-        2,
-        "(local.set $scale (f64.mul (local.get $scale) (f64.const 10)))",
-    );
-    b.push_in(
-        2,
-        "(local.set $sci (i32.mul (local.get $sci) (i32.const 10)))",
-    );
-    b.push_in(2, "(local.set $k (i32.add (local.get $k) (i32.const 1)))");
-    b.push_in(2, "(br $sl)))");
-    b.push("(local.set $scaled (i32.trunc_sat_f64_s (f64.nearest (f64.mul (local.get $x) (local.get $scale)))))");
-    b.push("(local.set $ip (i32.div_s (local.get $scaled) (local.get $sci)))");
-    b.push("(local.set $fp (i32.rem_s (local.get $scaled) (local.get $sci)))");
-    b.push("(local.set $res (call $i32_to_str (local.get $ip)))");
-    b.push("(if (i32.gt_s (local.get $prec) (i32.const 0))");
-    b.push_in(1, "(then");
-    // fracarr: prec digits, zero-padded, filled right-to-left
-    b.push_in(
-        2,
-        "(local.set $frac (array.new_default $U16S (local.get $prec)))",
-    );
-    b.push_in(
-        2,
-        "(local.set $k (i32.sub (local.get $prec) (i32.const 1)))",
-    );
-    b.push_in(2, "(block $fd (loop $fl");
-    b.push_in(3, "(br_if $fd (i32.lt_s (local.get $k) (i32.const 0)))");
-    b.push_in(
-        3,
-        "(array.set $U16S (ref.cast (ref $U16S) (local.get $frac)) (local.get $k) (i32.add (i32.const 48) (i32.rem_u (local.get $fp) (i32.const 10))))",
-    );
-    b.push_in(
-        3,
-        "(local.set $fp (i32.div_u (local.get $fp) (i32.const 10)))",
-    );
-    b.push_in(3, "(local.set $k (i32.sub (local.get $k) (i32.const 1)))");
-    b.push_in(3, "(br $fl)))");
-    b.push_in(
-        2,
-        format!("(local.set $res (call $py_add (call $py_add (local.get $res) {}) (call $finish (local.get $frac))))", str_lit(".")),
-    );
-    b.push_in(1, "))");
-    b.push(format!(
-        "(if (local.get $neg) (then (local.set $res (call $py_add {} (local.get $res)))))",
-        str_lit("-")
-    ));
-    b.push("(local.get $res)");
-    fs.push(Func {
-        signature: "(func $f64_to_fixed (param $x f64) (param $prec i32) (result (ref null any))"
-            .into(),
-        locals: vec![
-            "(local $neg i32)".into(),
-            "(local $scale f64)".into(),
-            "(local $sci i32)".into(),
-            "(local $scaled i32)".into(),
-            "(local $ip i32)".into(),
-            "(local $fp i32)".into(),
-            "(local $k i32)".into(),
-            "(local $res (ref null any))".into(),
-            "(local $frac (ref null any))".into(),
-        ],
-        body: b,
-    });
-
     // $str_pad: pad a string to `width` with `fill`, aligned (0=left/1=right/
     // 2=center). Returns the string unchanged if already wide enough.
     let mut b = Body::new();
@@ -3608,35 +3543,13 @@ fn runtime_helpers(uses_math: bool) -> Vec<Func> {
     });
 
     // $py_round1: round to the nearest integer, ties to even (f64.nearest is
-    // exactly Python's round()). $py_round2: round to n decimal places (float).
+    // exactly Python's round()). round(x, n) is $py_round2, in
+    // decimal_helpers(): it needs the float's exact value, so the host does it.
     let mut b = Body::new();
     b.push("(call $box (i32.trunc_sat_f64_s (f64.nearest (call $unbox_f64 (local.get $r)))))");
     fs.push(Func {
         signature: "(func $py_round1 (param $r (ref null any)) (result (ref null any))".into(),
         locals: vec![],
-        body: b,
-    });
-    let mut b = Body::new();
-    b.push("(local.set $x (call $unbox_f64 (local.get $r)))");
-    b.push("(local.set $scale (f64.const 1))");
-    b.push("(if (i32.ge_s (local.get $n) (i32.const 0))");
-    b.push_in(1, "(then");
-    b.push_in(2, "(local.set $i (i32.const 0))");
-    b.push_in(2, "(block $d (loop $l (br_if $d (i32.ge_s (local.get $i) (local.get $n))) (local.set $scale (f64.mul (local.get $scale) (f64.const 10))) (local.set $i (i32.add (local.get $i) (i32.const 1))) (br $l))))");
-    b.push_in(1, "(else");
-    b.push_in(2, "(local.set $i (i32.const 0))");
-    b.push_in(2, "(block $d2 (loop $l2 (br_if $d2 (i32.ge_s (local.get $i) (i32.sub (i32.const 0) (local.get $n)))) (local.set $scale (f64.mul (local.get $scale) (f64.const 0.1))) (local.set $i (i32.add (local.get $i) (i32.const 1))) (br $l2))))");
-    b.push(")");
-    b.push("(struct.new $FLOAT (f64.div (f64.nearest (f64.mul (local.get $x) (local.get $scale))) (local.get $scale)))");
-    fs.push(Func {
-        signature:
-            "(func $py_round2 (param $r (ref null any)) (param $n i32) (result (ref null any))"
-                .into(),
-        locals: vec![
-            "(local $x f64)".into(),
-            "(local $scale f64)".into(),
-            "(local $i i32)".into(),
-        ],
         body: b,
     });
 
@@ -6130,6 +6043,52 @@ fn runtime_helpers(uses_math: bool) -> Vec<Func> {
 
 /// `//` dispatch: floats floor-divide as f64 (zero divisor traps); ints use
 /// the `$i32_floordiv` helper.
+/// `round(x, n)` and `format(x, ".nf")` round the float's EXACT value
+/// (2.675 is 2.67499999999999982…, so both give 2.67, as CPython does). The
+/// guest has no exact decimal arithmetic, so the host does it
+/// (`p2w:float.round_f64` / `.fmt_fixed`, both from `decimal.rs`); emitted
+/// only when a program uses them, so hosts that never see either need not
+/// define them.
+fn decimal_helpers() -> Vec<Func> {
+    let mut fs = Vec::new();
+    // A finite float never rounds to an infinity; the host answers one when
+    // the rounded value is too large for a float (CPython: OverflowError).
+    let mut b = Body::new();
+    b.push("(local.set $x (call $unbox_f64 (local.get $r)))");
+    b.push("(local.set $y (call $round_f64 (local.get $x) (local.get $n)))");
+    b.push("(if (i32.and (f64.eq (f64.sub (local.get $x) (local.get $x)) (f64.const 0)) (f64.ne (f64.sub (local.get $y) (local.get $y)) (f64.const 0)))");
+    b.push_in(1, "(then (call $raise_round_overflow)))");
+    b.push("(struct.new $FLOAT (local.get $y))");
+    fs.push(Func {
+        signature:
+            "(func $py_round2 (param $r (ref null any)) (param $n i32) (result (ref null any))"
+                .into(),
+        locals: vec!["(local $x f64)".into(), "(local $y f64)".into()],
+        body: b,
+    });
+    let mut b = Body::new();
+    b.push("(call $write_char (i32.const 10))");
+    push_msg(&mut b, 0, &crate::messages::ROUND_OVERFLOW, |_, _, _| {});
+    b.push("(call $write_char (i32.const 10))");
+    b.push("unreachable");
+    fs.push(Func {
+        signature: "(func $raise_round_overflow".into(),
+        locals: vec![],
+        body: b,
+    });
+    let mut b = Body::new();
+    b.push(
+        "(struct.new $JSSTR (ref.as_non_null (call $fmt_fixed (local.get $x) (local.get $prec))))",
+    );
+    fs.push(Func {
+        signature: "(func $f64_to_fixed (param $x f64) (param $prec i32) (result (ref null any))"
+            .into(),
+        locals: vec![],
+        body: b,
+    });
+    fs
+}
+
 fn py_floordiv_helper() -> Func {
     let mut b = Body::new();
     b.push("(if (result (ref null any)) (call $either_float (local.get $a) (local.get $b))");
@@ -6720,6 +6679,9 @@ fn floormod_helper() -> Func {
 /// Module-wide codegen state.
 #[derive(Default)]
 struct Gen {
+    /// Set when `round(x, n)` or a `.nf` format is used — gates
+    /// `decimal_helpers()` and the `p2w:float.fmt_fixed`/`round_f64` imports.
+    uses_decimal: bool,
     uses_floordiv: bool,
     /// Names bound by `from math import ...` — resolved statically, so a
     /// bare `sqrt(x)` routes to gen_math_call. A user `def` of the same
@@ -7823,6 +7785,7 @@ impl Gen {
         let (is_float, prec, width, fill, align) =
             parse_format_spec(spec).map_err(|m| CompileError::at(line, m))?;
         if is_float {
+            self.uses_decimal = true;
             let base = format!("(call $f64_to_fixed (call $unbox_f64 {v}) (i32.const {prec}))");
             if width == 0 {
                 return Ok(base);
@@ -9684,6 +9647,7 @@ impl Gen {
                             let x = self.value_expr(cx, &args[0])?;
                             if args.len() == 2 {
                                 let nd = self.i32_expr(cx, &args[1])?;
+                                self.uses_decimal = true;
                                 return Ok(format!("(call $py_round2 {x} {nd})"));
                             }
                             return Ok(format!("(call $py_round1 {x})"));

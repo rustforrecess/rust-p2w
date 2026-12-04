@@ -189,6 +189,11 @@ const TABLE: &[Kid] = &[
         "Check for a loop that keeps growing it.",
     ),
     kid(
+        &msg::ROUND_OVERFLOW,
+        "Rounding made this number too big to store.",
+        "Round to fewer tens: a smaller negative number of places, like -2 instead of -308.",
+    ),
+    kid(
         &msg::TYPE_UNSUPPORTED_OPERAND,
         "`{op}` can't combine {left} with {right}.",
         "`@` multiplies matrices, like numpy arrays. To multiply plain numbers, use `*`.",

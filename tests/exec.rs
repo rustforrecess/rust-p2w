@@ -206,6 +206,11 @@ fn execute_io(src: &str, stdin: &str) -> (String, Result<i32, wasmtime::Error>) 
     common::add_js_string_builtins(&mut linker);
     common::add_fmt_f64(&mut linker, rust_p2w::py_float_repr);
     common::add_parse_f64(&mut linker, rust_p2w::py_parse_float);
+    common::add_decimal(
+        &mut linker,
+        rust_p2w::py_format_fixed,
+        rust_p2w::py_round_float,
+    );
     common::define_string_literals(&mut linker, &mut store, &module);
     let instance = linker
         .instantiate(&mut store, &module)

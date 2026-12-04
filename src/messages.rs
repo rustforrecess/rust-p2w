@@ -231,6 +231,13 @@ pub const INT_OVERFLOW: Msg = m(
     "OverflowError: this calculation went outside the range of whole numbers we can store (-2147483648 to 2147483647)",
 );
 
+/// `round(x, n)` of a finite float whose rounded value is past the largest
+/// float (round(1.7976931348623157e308, -308)): CPython's words.
+pub const ROUND_OVERFLOW: Msg = m(
+    "arith.round-overflow",
+    "OverflowError: rounded value too large to represent",
+);
+
 /// Every message above, in order: the registry (`codes.rs`) and its tests
 /// check each is registered with a stable number.
 pub const ALL: &[&Msg] = &[
@@ -270,4 +277,5 @@ pub const ALL: &[&Msg] = &[
     &TYPE_FLOAT_RETURNED_NON_FLOAT,
     &TYPE_UNSUPPORTED_OPERAND,
     &TYPE_INDEX_NOT_INT,
+    &ROUND_OVERFLOW,
 ];

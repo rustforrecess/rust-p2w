@@ -61,6 +61,7 @@ The **layer** says how a diagnostic relates to CPython, which is what makes code
 | 134 | `type.float-returned-non-float` | `TypeError` (as CPython) | `TypeError: __float__ returned non-float (type {type})` |
 | 135 | `type.unsupported-operand` | `TypeError` (as CPython) | `TypeError: unsupported operand type(s) for {op}: '{left}' and '{right}'` |
 | 136 | `type.index-not-int` | `TypeError` (as CPython) | `TypeError: {seq} indices must be integers or slices, not {type}` |
+| 137 | `arith.round-overflow` | `OverflowError` (as CPython) | `OverflowError: rounded value too large to represent` |
 
 ## Type-checker codes (`src/check.rs`)
 

@@ -4537,19 +4537,11 @@ fn round_value(v: &Value, ndigits: Option<i64>) -> Result<Value, String> {
     let x = as_num(v).ok_or_else(|| format!("round() needs a number, not {}", type_name(v)))?;
     match ndigits {
         None => Ok(Value::Int(x.round_ties_even() as i64)),
-        Some(nd) => {
-            let mut scale = 1.0_f64;
-            if nd >= 0 {
-                for _ in 0..nd {
-                    scale *= 10.0;
-                }
-            } else {
-                for _ in 0..(-nd) {
-                    scale *= 0.1;
-                }
-            }
-            Ok(Value::Float((x * scale).round_ties_even() / scale))
-        }
+        // The float's exact value, rounded (decimal.rs): the same code as the
+        // browser's host and the board, so 2.675 rounds to 2.67 here too.
+        Some(nd) => crate::decimal::round(x, nd)
+            .map(Value::Float)
+            .map_err(|()| crate::messages::ROUND_OVERFLOW.text.into()),
     }
 }
 

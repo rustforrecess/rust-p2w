@@ -149,6 +149,12 @@ static mut PEAK: i32 = 0;
 #[allow(dead_code)]
 mod messages;
 
+/// Exact decimal rounding (`round(x, n)`, `format(x, ".nf")`), shared with
+/// the compiler's hosts by path like `messages.rs`: no `std`, no allocation,
+/// so the board rounds 2.675 to 2.67 exactly as the browser and CPython do.
+#[path = "../../src/decimal.rs"]
+mod decimal;
+
 /// Object type tags (in the header's first word).
 const T_STR: u32 = 1;
 /// A boxed `f64`: layout `[tag][rc][f64 (8 bytes)]`. Floats can't be inline —
@@ -2701,17 +2707,10 @@ pub extern "C" fn p2w_round2(v: Value, ndigits: Value) -> Value {
         None => trap("round() needs a number"),
     };
     let n = num(ndigits).unwrap_or(0);
-    let mut scale = 1.0_f64;
-    if n >= 0 {
-        for _ in 0..n {
-            scale *= 10.0;
-        }
-    } else {
-        for _ in 0..(-n) {
-            scale *= 0.1;
-        }
+    match decimal::round(x, n) {
+        Ok(r) => float_alloc(r),
+        Err(()) => trap(messages::ROUND_OVERFLOW.text),
     }
-    float_alloc(libm::rint(x * scale) / scale)
 }
 
 /// `sum(iterable)` — numeric sum starting from 0 (int unless a float appears),
@@ -4134,7 +4133,7 @@ pub extern "C" fn p2w_input(prompt: Value) -> Value {
 
 /// `format(v, spec)` with the spec pre-parsed by the compiler (same contract
 /// as the WASM backend's `$f64_to_fixed`/`$str_pad`): float formatting uses
-/// `prec` decimals with ties-to-even rounding; `align` is 0=left / 1=right /
+/// `prec` decimals, the exact value rounded half-to-even (`decimal.rs`); `align` is 0=left / 1=right /
 /// 2=center / 3=auto (numbers right, everything else left). BORROWS `v`;
 /// returns an owned string.
 #[unsafe(no_mangle)]
@@ -4189,69 +4188,25 @@ pub extern "C" fn p2w_format(
     p as Value
 }
 
-/// Format `x` with exactly `prec` decimal places, rounding ties to even —
-/// mirrors the WASM `$f64_to_fixed` algorithm (scale by 10^prec, nearest,
-/// split int/frac; scaled magnitudes beyond i64 saturate). Returns an owned
-/// heap string.
+/// Format `x` with exactly `prec` decimal places: the float's exact value
+/// rounded half-to-even (`decimal.rs`), CPython's `format(x, ".nf")`. The
+/// text is measured first, then written straight into the new string, so
+/// any precision fits. Returns an owned heap string.
 fn to_fixed(x: f64, prec: i32) -> Value {
-    let neg = x < 0.0;
-    let x = if neg { -x } else { x };
-    let mut scale = 1.0f64;
-    let mut sci: i64 = 1;
-    for _ in 0..prec {
-        scale *= 10.0;
-        sci *= 10;
-    }
-    // `f64.nearest` (ties to even), by hand — core has no `round`.
-    let scaled_f = x * scale;
-    let t = scaled_f as i64; // truncating, saturating
-    let frac = scaled_f - t as f64;
-    let round_up = frac > 0.5 || (frac == 0.5 && t % 2 != 0);
-    let scaled = if round_up { t + 1 } else { t };
-    let ip = scaled / sci;
-    let fp = scaled % sci;
-    let mut buf = [0u8; 48];
-    let mut n = 0usize;
-    let push = |b: u8, buf: &mut [u8; 48], n: &mut usize| {
-        if *n < buf.len() {
-            buf[*n] = b;
-            *n += 1;
-        }
-    };
-    if neg {
-        push(b'-', &mut buf, &mut n);
-    }
-    // Integer digits (ip >= 0 here).
-    let mut tmp = [0u8; 20];
-    let mut k = 0usize;
-    let mut m = ip;
-    if m == 0 {
-        tmp[k] = b'0';
-        k += 1;
-    }
-    while m > 0 {
-        tmp[k] = b'0' + (m % 10) as u8;
-        m /= 10;
-        k += 1;
-    }
-    while k > 0 {
-        k -= 1;
-        push(tmp[k], &mut buf, &mut n);
-    }
-    if prec > 0 {
-        push(b'.', &mut buf, &mut n);
-        // prec fraction digits, zero-padded, filled right-to-left.
-        let mut fd = [0u8; 20];
-        let mut m = fp;
-        for i in (0..prec as usize).take(20) {
-            fd[prec as usize - 1 - i] = b'0' + (m % 10) as u8;
-            m /= 10;
-        }
-        for &d in fd.iter().take(prec as usize) {
-            push(d, &mut buf, &mut n);
-        }
-    }
-    str_alloc(&buf[..n])
+    let prec = prec.max(0) as u32;
+    let mut len = 0usize;
+    decimal::fixed(x, prec, &mut |_| len += 1);
+    let p = alloc(12 + len);
+    wr(p, T_STR);
+    wr(p + 4, 1);
+    live_inc();
+    wr(p + 8, len as u32);
+    let mut i = 0usize;
+    decimal::fixed(x, prec, &mut |b| {
+        wr_byte(p + 12 + i, b);
+        i += 1;
+    });
+    p as Value
 }
 
 // --- math + random ----------------------------------------------------------

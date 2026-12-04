@@ -157,11 +157,17 @@ the boundary.
 No standard covers motors, a tilt reading or an IR tag, so this is bespoke for
 the same reason as the domain capabilities below.
 
-### Float text — bespoke, three pure functions
+### Float text — bespoke, five pure functions
 
 `fmt_f64(f64) -> string`, `is_f64(string) -> i32` and
 `parse_f64(string) -> f64`, imported from the module **`p2w:float`** (WASM-GC
-backend only; the native runtime formats and parses for itself). They are
+backend only; the native runtime formats and parses for itself). Two more
+are imported only by a program that uses them: `fmt_fixed(f64, i32) ->
+string` for a `.nf` format and `round_f64(f64, i32) -> f64` for
+`round(x, n)`. Both round the float's exact value, as CPython does
+(`rust_p2w::py_format_fixed` / `py_round_float`, from `src/decimal.rs`), and
+`round_f64` answers an infinity when the rounded value is too large for a
+float, which the guest raises as OverflowError. They are
 not capabilities, since they reach nothing outside the program, so they do
 not import from `env` and do not appear in `capabilities()`; the
 `wasm:js-string` builtins sit outside `env` for the same reason. They exist

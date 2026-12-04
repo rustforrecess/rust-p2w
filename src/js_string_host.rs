@@ -46,6 +46,36 @@ pub fn add_fmt_f64<T: 'static>(linker: &mut Linker<T>, fmt: fn(f64) -> String) {
         .unwrap();
 }
 
+/// Define `p2w:float.fmt_fixed` and `.round_f64`: `f"{x:.2f}"` and
+/// `round(x, 2)`, rounding the float's exact value (`rust_p2w::
+/// py_format_fixed` / `py_round_float`, passed in for the same reason as
+/// `fmt`). A round too large for a float comes back as an infinity, which
+/// the guest turns into OverflowError: a finite float never rounds to one.
+pub fn add_decimal<T: 'static>(
+    linker: &mut Linker<T>,
+    fixed: fn(f64, u32) -> String,
+    round: fn(f64, i64) -> Option<f64>,
+) {
+    linker
+        .func_wrap(
+            FLOAT_MODULE,
+            "fmt_fixed",
+            move |mut c: Caller<'_, T>, v: f64, n: i32| -> Option<Rooted<ExternRef>> {
+                Some(js_new(&mut c, fixed(v, n.max(0) as u32)))
+            },
+        )
+        .unwrap();
+    linker
+        .func_wrap(
+            FLOAT_MODULE,
+            "round_f64",
+            move |_: Caller<'_, T>, v: f64, n: i32| -> f64 {
+                round(v, n as i64).unwrap_or(f64::INFINITY.copysign(v))
+            },
+        )
+        .unwrap();
+}
+
 /// Define `p2w:float.is_f64` and `.parse_f64`: `float("0.3")`. `parse` is the
 /// caller's CPython-exact parser (`rust_p2w::py_parse_float`). The guest
 /// asks `is_f64` first and calls `parse_f64` only for a yes, so "not a

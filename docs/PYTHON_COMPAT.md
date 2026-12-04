@@ -70,6 +70,18 @@ Differences:
   the host (`p2w:float.fmt_f64`), the same CPython-exact formatter that prints
   floats; before, it was "TypeError: str() of 'float' values isn't supported
   yet" in the browser while native worked.
+- **`round(x, n)` and `f"{x:.nf}"` round the exact value** on all three
+  surfaces (since 2026-12-04): 2.675 is stored as 2.67499999999999982…, so
+  `round(2.675, 2)` is `2.67` and `f"{2.675:.2f}"` is `"2.67"`, as in
+  CPython. Before, both computed `nearest(x × 10ⁿ) / 10ⁿ`, and the multiply
+  itself rounded 267.4999… up to a tie at 267.5, so they gave 2.68; the
+  fixed format also squeezed the scaled value into a machine integer, so
+  `f"{1e22:.2f}"` printed `21474836.47` in the browser. Now one routine
+  (`src/decimal.rs`, a small exact big integer, no allocation) serves the
+  browser's host, the board's runtime and the Stepper, and is checked
+  against CPython's own answers (`tests/decimal_cpython.rs`, regenerated
+  by `tools/gen_decimal_vectors.py`). `round(x, n)` past the largest float
+  raises CPython's `OverflowError: rounded value too large to represent`.
 - **Display matches CPython's `repr` exactly** on all three surfaces (browser,
   native, step debugger): the shortest string that round-trips (via `ryu`, with
   round-half-to-even), scientific notation when `decpt <= -4 || decpt > 16`
