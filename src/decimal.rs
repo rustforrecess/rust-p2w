@@ -352,6 +352,176 @@ pub fn round(x: f64, n: i64) -> Result<f64, ()> {
     if v.is_infinite() { Err(()) } else { Ok(v) }
 }
 
+/// A float has at most 767 significant digits; past that every digit is 0.
+const MAX_SIG_DIGITS: usize = 780;
+
+/// |x| (finite, not zero) to exactly `p` significant digits, the exact value
+/// rounded half-to-even. Writes the digits into `out` and returns the
+/// decimal exponent of the first one: x ≈ d.ddd × 10^exponent.
+fn significant(x: f64, p: usize, out: &mut [u8; MAX_SIG_DIGITS]) -> i32 {
+    let bits = x.to_bits();
+    let exp2 = ((bits >> 52) & 0x7ff) as i32;
+    let frac = bits & ((1u64 << 52) - 1);
+    let (m, q) = if exp2 == 0 {
+        (frac, -1074)
+    } else {
+        (frac | (1u64 << 52), exp2 - 1075)
+    };
+    // floor(log2 x), then floor(k × log10 2) by 78913 / 2^18: the true
+    // decimal exponent, or one off. The loop settles it, and also catches a
+    // rounding carry (9.9996 to 3 digits is 10.0, one place up).
+    let k = q + 63 - m.leading_zeros() as i32;
+    let mut e = ((k as i64 * 78913) >> 18) as i32;
+    for _ in 0..4 {
+        let big = scaled_round(x, p as i32 - 1 - e);
+        let mut len = 0usize;
+        big.emit_digits(0, &mut |d| {
+            if len < MAX_SIG_DIGITS {
+                out[len] = d;
+            }
+            len += 1;
+        });
+        if len == p {
+            return e;
+        }
+        if len > p {
+            e += 1;
+        } else {
+            e -= 1;
+        }
+    }
+    e
+}
+
+fn emit_all(bytes: &[u8], emit: &mut dyn FnMut(u8)) {
+    for &b in bytes {
+        emit(b);
+    }
+}
+
+/// `e+05`, `e-324`: the exponent with its sign and at least two digits.
+fn emit_exponent(e: i32, upper: bool, emit: &mut dyn FnMut(u8)) {
+    emit(if upper { b'E' } else { b'e' });
+    emit(if e < 0 { b'-' } else { b'+' });
+    let mut v = e.unsigned_abs();
+    let mut buf = [0u8; 4];
+    let mut n = 0;
+    while v > 0 || n < 2 {
+        buf[n] = b'0' + (v % 10) as u8;
+        v /= 10;
+        n += 1;
+    }
+    for i in (0..n).rev() {
+        emit(buf[i]);
+    }
+}
+
+/// CPython's float formats, exactly: `kind` is one of `f F e E g G %`, or
+/// `n` for a precision with no type (`f"{x:.3}"`: like `g`, but it keeps a
+/// `.0` and switches to an exponent one digit sooner). Every digit comes
+/// from the float's exact value, rounded half-to-even.
+pub fn format(x: f64, kind: u8, prec: u32, emit: &mut dyn FnMut(u8)) {
+    let upper = matches!(kind, b'F' | b'E' | b'G');
+    if !x.is_finite() {
+        if x.is_infinite() && x < 0.0 {
+            emit(b'-');
+        }
+        let word: &[u8] = match (x.is_nan(), upper) {
+            (true, false) => b"nan",
+            (true, true) => b"NAN",
+            (false, false) => b"inf",
+            (false, true) => b"INF",
+        };
+        emit_all(word, emit);
+        if kind == b'%' {
+            emit(b'%');
+        }
+        return;
+    }
+    match kind {
+        b'f' | b'F' => fixed(x, prec, emit),
+        // CPython multiplies first, as a float, then formats fixed.
+        b'%' => {
+            fixed(x * 100.0, prec, emit);
+            emit(b'%');
+        }
+        b'e' | b'E' => scientific(x, prec as usize, upper, emit),
+        _ => general(x, prec as usize, kind == b'n', upper, emit),
+    }
+}
+
+/// `e`: one digit, the point, `p` digits, the exponent.
+fn scientific(x: f64, p: usize, upper: bool, emit: &mut dyn FnMut(u8)) {
+    if x.is_sign_negative() {
+        emit(b'-');
+    }
+    let mut digits = [b'0'; MAX_SIG_DIGITS];
+    let want = (p + 1).min(MAX_SIG_DIGITS);
+    let e = if x == 0.0 {
+        0
+    } else {
+        significant(x.abs(), want, &mut digits)
+    };
+    emit(digits[0]);
+    if p > 0 {
+        emit(b'.');
+        emit_all(&digits[1..want], emit);
+        for _ in want..p + 1 {
+            emit(b'0');
+        }
+    }
+    emit_exponent(e, upper, emit);
+}
+
+/// `g` (and a bare precision, `dot0`): `p` significant digits without
+/// trailing zeros, written fixed unless the exponent is below -4 or at
+/// least `p` (`p - 1` for a bare precision, which also keeps a `.0`).
+fn general(x: f64, p: usize, dot0: bool, upper: bool, emit: &mut dyn FnMut(u8)) {
+    let p = p.max(1);
+    if x.is_sign_negative() {
+        emit(b'-');
+    }
+    let mut digits = [b'0'; MAX_SIG_DIGITS];
+    let want = p.min(MAX_SIG_DIGITS);
+    // CPython treats zero as the single digit 0 with the point after it.
+    let (mut len, decpt) = if x == 0.0 {
+        (1usize, 1i32)
+    } else {
+        (want, significant(x.abs(), want, &mut digits) + 1)
+    };
+    while len > 1 && digits[len - 1] == b'0' {
+        len -= 1;
+    }
+    let d = &digits[..len];
+    let limit = if dot0 { p as i32 - 1 } else { p as i32 };
+    if decpt <= -4 || decpt > limit {
+        emit(d[0]);
+        if len > 1 {
+            emit(b'.');
+            emit_all(&d[1..], emit);
+        }
+        emit_exponent(decpt - 1, upper, emit);
+    } else if decpt <= 0 {
+        emit_all(b"0.", emit);
+        for _ in 0..-decpt {
+            emit(b'0');
+        }
+        emit_all(d, emit);
+    } else if decpt as usize >= len {
+        emit_all(d, emit);
+        for _ in len..decpt as usize {
+            emit(b'0');
+        }
+        if dot0 {
+            emit_all(b".0", emit);
+        }
+    } else {
+        emit_all(&d[..decpt as usize], emit);
+        emit(b'.');
+        emit_all(&d[decpt as usize..], emit);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

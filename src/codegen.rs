@@ -655,7 +655,7 @@ pub fn generate(stmts: &[Stmt]) -> Result<String> {
     }
     if g.uses_decimal {
         module.imports.push(
-            r#"(import "p2w:float" "fmt_fixed" (func $fmt_fixed (param f64) (param i32) (result externref)))"#
+            r#"(import "p2w:float" "fmt_float" (func $fmt_float (param f64) (param i32) (param i32) (result externref)))"#
                 .into(),
         );
         module.imports.push(
@@ -6041,12 +6041,11 @@ fn runtime_helpers(uses_math: bool) -> Vec<Func> {
     fs
 }
 
-/// `//` dispatch: floats floor-divide as f64 (zero divisor traps); ints use
-/// the `$i32_floordiv` helper.
-/// `round(x, n)` and `format(x, ".nf")` round the float's EXACT value
-/// (2.675 is 2.67499999999999982…, so both give 2.67, as CPython does). The
-/// guest has no exact decimal arithmetic, so the host does it
-/// (`p2w:float.round_f64` / `.fmt_fixed`, both from `decimal.rs`); emitted
+/// `round(x, n)` and every float format (`.2f`, `.3e`, `g`, `%`, `.3`)
+/// work from the float's EXACT value (2.675 is 2.67499999999999982…, so
+/// both `round(2.675, 2)` and `f"{2.675:.2f}"` give 2.67, as CPython does).
+/// The guest has no exact decimal arithmetic, so the host does it
+/// (`p2w:float.round_f64` / `.fmt_float`, both from `decimal.rs`); emitted
 /// only when a program uses them, so hosts that never see either need not
 /// define them.
 fn decimal_helpers() -> Vec<Func> {
@@ -6077,18 +6076,22 @@ fn decimal_helpers() -> Vec<Func> {
         body: b,
     });
     let mut b = Body::new();
+    // `kind` is the format type's character code (`decimal::format`).
     b.push(
-        "(struct.new $JSSTR (ref.as_non_null (call $fmt_fixed (local.get $x) (local.get $prec))))",
+        "(struct.new $JSSTR (ref.as_non_null (call $fmt_float (local.get $x) (local.get $kind) (local.get $prec))))",
     );
     fs.push(Func {
-        signature: "(func $f64_to_fixed (param $x f64) (param $prec i32) (result (ref null any))"
-            .into(),
+        signature:
+            "(func $f64_fmt (param $x f64) (param $kind i32) (param $prec i32) (result (ref null any))"
+                .into(),
         locals: vec![],
         body: b,
     });
     fs
 }
 
+/// `//` dispatch: floats floor-divide as f64 (zero divisor traps); ints use
+/// the `$i32_floordiv` helper.
 fn py_floordiv_helper() -> Func {
     let mut b = Body::new();
     b.push("(if (result (ref null any)) (call $either_float (local.get $a) (local.get $b))");
@@ -6680,7 +6683,7 @@ fn floormod_helper() -> Func {
 #[derive(Default)]
 struct Gen {
     /// Set when `round(x, n)` or a `.nf` format is used — gates
-    /// `decimal_helpers()` and the `p2w:float.fmt_fixed`/`round_f64` imports.
+    /// `decimal_helpers()` and the `p2w:float.fmt_float`/`round_f64` imports.
     uses_decimal: bool,
     uses_floordiv: bool,
     /// Names bound by `from math import ...` — resolved statically, so a
@@ -7782,11 +7785,13 @@ impl Gen {
         spec: &str,
         line: usize,
     ) -> Result<String> {
-        let (is_float, prec, width, fill, align) =
+        let (float_kind, prec, width, fill, align) =
             parse_format_spec(spec).map_err(|m| CompileError::at(line, m))?;
-        if is_float {
+        if float_kind != 0 {
             self.uses_decimal = true;
-            let base = format!("(call $f64_to_fixed (call $unbox_f64 {v}) (i32.const {prec}))");
+            let base = format!(
+                "(call $f64_fmt (call $unbox_f64 {v}) (i32.const {float_kind}) (i32.const {prec}))"
+            );
             if width == 0 {
                 return Ok(base);
             }
@@ -10423,12 +10428,15 @@ fn emit_char(out: &mut Body, byte: u8) {
 }
 
 /// Parse a (subset of the) Python format mini-language into
-/// `(is_float, precision, width, fill_char_code, align)` where align is
+/// `(float_kind, precision, width, fill_char_code, align)` where align is
 /// 0=left, 1=right, 2=center. Supports `[[fill]align][0][width][.prec][type]`
-/// with type in `f`/`d`/`s` (or none).
+/// with type in `f F e E g G %` / `d` / `s` (or none). `float_kind` is 0
+/// for a non-float format, else the character `decimal::format` takes: the
+/// type itself, or `n` for a precision with no type (`f"{x:.3}"`, three
+/// significant digits as in CPython, not three places).
 pub(crate) fn parse_format_spec(
     spec: &str,
-) -> std::result::Result<(bool, i32, i32, i32, i32), String> {
+) -> std::result::Result<(i32, i32, i32, i32, i32), String> {
     let cs: Vec<char> = spec.chars().collect();
     let mut i = 0;
     let is_align = |c: char| matches!(c, '<' | '>' | '^');
@@ -10477,11 +10485,20 @@ pub(crate) fn parse_format_spec(
     if i != cs.len() {
         return Err(format!("unsupported format spec '{spec}'"));
     }
-    if !matches!(ty, '\0' | 'f' | 'd' | 's') {
+    if !matches!(
+        ty,
+        '\0' | 'f' | 'F' | 'e' | 'E' | 'g' | 'G' | '%' | 'd' | 's'
+    ) {
         return Err(format!("unsupported format type '{ty}' in '{spec}'"));
     }
-    let is_float = ty == 'f' || (prec.is_some() && ty != 'd' && ty != 's');
-    let prec_v = prec.unwrap_or(if ty == 'f' { 6 } else { 0 });
+    let float_kind = match ty {
+        'f' | 'F' | 'e' | 'E' | 'g' | 'G' | '%' => ty as i32,
+        '\0' if prec.is_some() => 'n' as i32,
+        _ => 0,
+    };
+    let is_float = float_kind != 0;
+    // CPython's default precision is 6 for every float type.
+    let prec_v = prec.unwrap_or(if is_float { 6 } else { 0 });
     let align_code = match align {
         Some('<') => 0,
         Some('^') => 2,
@@ -10492,7 +10509,7 @@ pub(crate) fn parse_format_spec(
         _ if ty == 's' => 0,
         _ => 3,
     };
-    Ok((is_float, prec_v, width, fill as i32, align_code))
+    Ok((float_kind, prec_v, width, fill as i32, align_code))
 }
 
 thread_local! {

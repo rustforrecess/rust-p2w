@@ -110,7 +110,7 @@ pub fn probe(src: &str) -> Outcome {
     add_parse_f64(&mut linker, rust_p2w::py_parse_float);
     add_decimal(
         &mut linker,
-        rust_p2w::py_format_fixed,
+        rust_p2w::py_format_float,
         rust_p2w::py_round_float,
     );
     define_string_literals(&mut linker, &mut store, &module);

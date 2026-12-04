@@ -4132,21 +4132,21 @@ pub extern "C" fn p2w_input(prompt: Value) -> Value {
 }
 
 /// `format(v, spec)` with the spec pre-parsed by the compiler (same contract
-/// as the WASM backend's `$f64_to_fixed`/`$str_pad`): float formatting uses
-/// `prec` decimals, the exact value rounded half-to-even (`decimal.rs`); `align` is 0=left / 1=right /
+/// as the WASM backend's `$f64_fmt`/`$str_pad`): a float format (`float_kind`
+/// is the type character, 0 for none) uses the exact value (`decimal.rs`); `align` is 0=left / 1=right /
 /// 2=center / 3=auto (numbers right, everything else left). BORROWS `v`;
 /// returns an owned string.
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_format(
     v: Value,
-    as_fixed: i32,
+    float_kind: i32,
     prec: i32,
     width: i32,
     fill: i32,
     align: i32,
 ) -> Value {
-    let s = if as_fixed != 0 {
-        to_fixed(p2w_unbox_float(v), prec)
+    let s = if float_kind != 0 {
+        float_text(p2w_unbox_float(v), float_kind as u8, prec)
     } else {
         p2w_str_of(v)
     };
@@ -4188,21 +4188,22 @@ pub extern "C" fn p2w_format(
     p as Value
 }
 
-/// Format `x` with exactly `prec` decimal places: the float's exact value
-/// rounded half-to-even (`decimal.rs`), CPython's `format(x, ".nf")`. The
-/// text is measured first, then written straight into the new string, so
-/// any precision fits. Returns an owned heap string.
-fn to_fixed(x: f64, prec: i32) -> Value {
+/// A float format (`kind` is the type character: `f F e E g G %`, or `n`
+/// for a precision with no type), from the float's exact value
+/// (`decimal::format`), CPython's text exactly. The text is measured first,
+/// then written straight into the new string, so any precision fits.
+/// Returns an owned heap string.
+fn float_text(x: f64, kind: u8, prec: i32) -> Value {
     let prec = prec.max(0) as u32;
     let mut len = 0usize;
-    decimal::fixed(x, prec, &mut |_| len += 1);
+    decimal::format(x, kind, prec, &mut |_| len += 1);
     let p = alloc(12 + len);
     wr(p, T_STR);
     wr(p + 4, 1);
     live_inc();
     wr(p + 8, len as u32);
     let mut i = 0usize;
-    decimal::fixed(x, prec, &mut |b| {
+    decimal::format(x, kind, prec, &mut |b| {
         wr_byte(p + 12 + i, b);
         i += 1;
     });

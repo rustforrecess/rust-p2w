@@ -5277,6 +5277,16 @@ mod tests {
         assert_eq!(run_to_end("x = 5\nprint(x)\n"), "5\n");
     }
 
+    /// round(x, n) works from the float's exact value, as on the other two
+    /// surfaces: 2.675 is 2.67499…, so it rounds down.
+    #[test]
+    fn round_uses_the_exact_value() {
+        assert_eq!(
+            run_to_end("print(round(2.675, 2), round(25.0, -1), round(-0.001, 2))\n"),
+            "2.67 20.0 -0.0\n"
+        );
+    }
+
     #[test]
     fn a_plain_function_alias_steps_like_calling_it_directly() {
         assert_eq!(

@@ -57,7 +57,7 @@ fn js_string_polyfill_honors_the_contract() {
     common::add_parse_f64(&mut linker, rust_p2w::py_parse_float);
     common::add_decimal(
         &mut linker,
-        rust_p2w::py_format_fixed,
+        rust_p2w::py_format_float,
         rust_p2w::py_round_float,
     );
     common::define_string_literals(&mut linker, &mut store, &module);

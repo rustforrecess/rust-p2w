@@ -70,6 +70,12 @@ Differences:
   the host (`p2w:float.fmt_f64`), the same CPython-exact formatter that prints
   floats; before, it was "TypeError: str() of 'float' values isn't supported
   yet" in the browser while native worked.
+- **Float formats `f F e E g G %` and a bare precision** (`f"{x:.3e}"`,
+  `f"{x:g}"`, `f"{r:.1%}"`, `f"{x:.3}"`) work on the browser and the board
+  since 2026-12-04, CPython's text exactly; before, every type but `f`, `d`
+  and `s` was refused. `f"{x:.3}"` means three *significant* digits, as in
+  CPython (`3.14`); p2w used to read it as `.3f` (`3.142`). The step
+  debugger still has no format specs at all.
 - **`round(x, n)` and `f"{x:.nf}"` round the exact value** on all three
   surfaces (since 2026-12-04): 2.675 is stored as 2.67499999999999982…, so
   `round(2.675, 2)` is `2.67` and `f"{2.675:.2f}"` is `"2.67"`, as in

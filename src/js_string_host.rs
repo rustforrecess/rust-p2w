@@ -46,22 +46,22 @@ pub fn add_fmt_f64<T: 'static>(linker: &mut Linker<T>, fmt: fn(f64) -> String) {
         .unwrap();
 }
 
-/// Define `p2w:float.fmt_fixed` and `.round_f64`: `f"{x:.2f}"` and
-/// `round(x, 2)`, rounding the float's exact value (`rust_p2w::
-/// py_format_fixed` / `py_round_float`, passed in for the same reason as
+/// Define `p2w:float.fmt_float` and `.round_f64`: `f"{x:.2f}"` (any float
+/// format) and `round(x, 2)`, from the float's exact value (`rust_p2w::
+/// py_format_float` / `py_round_float`, passed in for the same reason as
 /// `fmt`). A round too large for a float comes back as an infinity, which
 /// the guest turns into OverflowError: a finite float never rounds to one.
 pub fn add_decimal<T: 'static>(
     linker: &mut Linker<T>,
-    fixed: fn(f64, u32) -> String,
+    format: fn(f64, u8, u32) -> String,
     round: fn(f64, i64) -> Option<f64>,
 ) {
     linker
         .func_wrap(
             FLOAT_MODULE,
-            "fmt_fixed",
-            move |mut c: Caller<'_, T>, v: f64, n: i32| -> Option<Rooted<ExternRef>> {
-                Some(js_new(&mut c, fixed(v, n.max(0) as u32)))
+            "fmt_float",
+            move |mut c: Caller<'_, T>, v: f64, kind: i32, n: i32| -> Option<Rooted<ExternRef>> {
+                Some(js_new(&mut c, format(v, kind as u8, n.max(0) as u32)))
             },
         )
         .unwrap();

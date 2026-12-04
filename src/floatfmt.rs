@@ -115,11 +115,13 @@ pub fn py_parse_float(s: &str) -> Option<f64> {
     s.replace('_', "").parse::<f64>().ok()
 }
 
-/// `format(f, ".{n}f")` exactly as CPython writes it: the float's exact value
-/// rounded half-to-even to `n` places (see `decimal.rs`).
-pub fn py_format_fixed(f: f64, n: u32) -> String {
+/// `format(f, spec)` for a float format, exactly as CPython writes it:
+/// `kind` is the type (`f F e E g G %`, or `n` for a precision with no
+/// type) and `n` the precision. Every digit comes from the float's exact
+/// value, rounded half-to-even (see `decimal.rs`).
+pub fn py_format_float(f: f64, kind: u8, n: u32) -> String {
     let mut out = Vec::new();
-    crate::decimal::fixed(f, n, &mut |b| out.push(b));
+    crate::decimal::format(f, kind, n, &mut |b| out.push(b));
     String::from_utf8(out).unwrap_or_default()
 }
 

@@ -3896,12 +3896,11 @@ impl<'a> FuncEmitter<'a> {
                             e.line
                         ));
                     };
-                    let (isf, prec, width, fill, align) =
+                    let (kind, prec, width, fill, align) =
                         parse_format_spec(spec).map_err(|m| format!("line {}: {m}", e.line))?;
                     let (v, o) = self.expr_borrow(&args[0])?;
                     let r = self.call_value(&format!(
-                        "call i32 @p2w_format(i32 {v}, i32 {}, i32 {prec}, i32 {width}, i32 {fill}, i32 {align})",
-                        i32::from(isf)
+                        "call i32 @p2w_format(i32 {v}, i32 {kind}, i32 {prec}, i32 {width}, i32 {fill}, i32 {align})"
                     ));
                     self.release_if_owned(&v, o);
                     return Ok((r, Repr::Boxed));
