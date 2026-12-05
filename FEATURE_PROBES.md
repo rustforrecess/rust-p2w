@@ -6,7 +6,7 @@ Regenerate with `P2W_BLESS=1 cargo test --test upstream_gap`. **A row moving is 
 
 See `UPSTREAM_GAP.md` for what these gaps mean and which of upstream p2w's designs are worth taking.
 
-## Rejected (23)
+## Rejected (22)
 
 | feature | message |
 |---|---|
@@ -31,10 +31,9 @@ See `UPSTREAM_GAP.md` for what these gaps mean and which of upstream p2w's desig
 | `bytes literal` | expected a new line, but found a piece of text (a string) |
 | `integer past 2^31` | the number 4000000000 is too big — whole numbers from -2147483648 to 2147483647 … |
 | `percent formatting` | `%` after text is Python's old way of filling in values, which this subset doesn… |
-| `divmod` | unknown function 'divmod' |
 | `type()` | unknown function 'type' |
 
-## Compiles (19)
+## Compiles (20)
 
 - `with / context manager`
 - `global`
@@ -44,6 +43,7 @@ See `UPSTREAM_GAP.md` for what these gaps mean and which of upstream p2w's desig
 - `bind a function to a name`
 - `pass a function as an argument`
 - `sorted(key=...)`
+- `divmod`
 - `isinstance()`
 - `inheritance`
 - `super()`

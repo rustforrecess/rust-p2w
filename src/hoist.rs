@@ -910,6 +910,7 @@ pub fn hoist_nested_functions(mut program: Vec<Stmt>) -> Result<Vec<Stmt>, Compi
     crate::modules::lower_import_aliases(&mut program)?;
     crate::modules::lower_modules(&mut program)?;
     crate::modules::lower_slice_class(&mut program)?;
+    crate::modules::lower_prelude_functions(&mut program)?;
     crate::modules::lower_properties(&mut program)?;
     crate::enums::lower_enums(&mut program)?;
     lower_every(&mut program)?;

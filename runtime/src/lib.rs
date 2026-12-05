@@ -1594,8 +1594,31 @@ pub extern "C" fn p2w_floordiv(a: Value, b: Value) -> Value {
     }
     match (num(a), num(b)) {
         (Some(_), Some(0)) => trap(messages::ZERO_DIVISION.text),
-        (Some(x), Some(y)) => make_int(x.div_euclid(y)),
+        (Some(x), Some(y)) => make_int(floor_div(x, y)),
         _ => trap_num2(a, b),
+    }
+}
+
+/// Python's `//` on ints: the quotient rounded DOWN (toward minus
+/// infinity), so `7 // -2` is -4. Not Euclidean division, which agrees only
+/// for a positive divisor (`div_euclid` gave -3 here).
+fn floor_div(x: i64, y: i64) -> i64 {
+    let q = x / y;
+    if x % y != 0 && ((x < 0) != (y < 0)) {
+        q - 1
+    } else {
+        q
+    }
+}
+
+/// Python's `%` on ints: the remainder with the DIVISOR's sign, so
+/// `7 % -2` is -1, and always `x == (x // y) * y + x % y`.
+fn floor_mod(x: i64, y: i64) -> i64 {
+    let r = x % y;
+    if r != 0 && ((r < 0) != (y < 0)) {
+        r + y
+    } else {
+        r
     }
 }
 
@@ -1615,7 +1638,7 @@ pub extern "C" fn p2w_mod(a: Value, b: Value) -> Value {
     }
     match (num(a), num(b)) {
         (Some(_), Some(0)) => trap(messages::ZERO_DIVISION.text),
-        (Some(x), Some(y)) => make_int(x.rem_euclid(y)),
+        (Some(x), Some(y)) => make_int(floor_mod(x, y)),
         _ => trap_num2(a, b),
     }
 }

@@ -5810,6 +5810,19 @@ mod tests {
         );
     }
 
+    /// `//` and `%` round toward minus infinity, so a negative divisor gives
+    /// CPython's signs; divmod is the pair (a prelude function).
+    #[test]
+    fn floor_division_signs_and_divmod() {
+        assert_eq!(
+            vm_run(
+                "print(7 // -2, 7 % -2, -7 // 2, -7 % 2, -7 // -2, -7 % -2)\n\
+                 print(divmod(7, -2), divmod(-7.5, 2), divmod(10, 0.75))\n"
+            ),
+            "-4 -1 -4 1 3 -1\n(-4, -1) (-4.0, 0.5) (13.0, 0.25)\n"
+        );
+    }
+
     /// print evaluates every argument before writing any, as CPython does:
     /// the list shows after the pop.
     #[test]

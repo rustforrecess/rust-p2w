@@ -441,6 +441,33 @@ fn normalise_slice_calls(stmts: &mut [Stmt]) -> Result<(), CompileError> {
     err.map_or(Ok(()), Err)
 }
 
+/// Built-in functions written in Python (`stdlib/_<name>.py`): each is
+/// spliced in, like the `slice` class, when a program calls it and doesn't
+/// define its own, under the internal name `builtins.<name>`.
+const PRELUDE_FUNCTIONS: &[(&str, &str)] = &[("divmod", include_str!("../stdlib/_divmod.py"))];
+
+/// Splice the prelude functions a program uses (see PRELUDE_FUNCTIONS).
+pub fn lower_prelude_functions(program: &mut Vec<Stmt>) -> Result<(), CompileError> {
+    let mut bound = Vec::new();
+    bound_names(program, &mut bound);
+    for (name, source) in PRELUDE_FUNCTIONS {
+        if bound.iter().any(|(n, _)| n == name) || !uses(program, name) {
+            continue;
+        }
+        let map = BTreeMap::from([(name.to_string(), format!("builtins.{name}"))]);
+        rename_uses_only(program, &map);
+        let tokens = crate::lexer::lex(source)?;
+        let mut stmts = crate::parser::parse(&tokens)?;
+        rename(&mut stmts, &map);
+        stmts.retain(
+            |s| !matches!(&s.kind, StmtKind::Expr(e) if matches!(e.kind, ExprKind::Str(_))),
+        );
+        stmts.append(program);
+        *program = stmts;
+    }
+    Ok(())
+}
+
 /// `@property` methods, read as attributes. Every read `obj.name` of a
 /// property's name becomes the method call `obj.name()`, which every
 /// backend already dispatches on the object's class at run time; the

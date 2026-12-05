@@ -51,6 +51,7 @@ pub const BUILTINS: &[Builtin] = &[
     v("max", "math", &["a", "b"]),
     v("sum", "math", &["items"]),
     v("round", "math", &["x", "ndigits"]),
+    v("divmod", "math", &["a", "b"]),
     // --- sequence / inspection ---
     v("len", "sequence", &["x"]),
     v("range", "sequence", &["start", "stop", "step"]),
