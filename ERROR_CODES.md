@@ -67,6 +67,8 @@ The **layer** says how a diagnostic relates to CPython, which is what makes code
 | 140 | `type.obj-not-iterable` | `TypeError` (as CPython) | `TypeError: '{type}' object is not iterable` |
 | 141 | `iter.needs-exceptions` | p2w only | `TypeError: going through a '{type}' would end with an exception (StopIteration or IndexError), which p2w can't catch yet; give the class an __iter__ that returns iter(...) of a list` |
 | 142 | `type.iter-non-iterator` | `TypeError` (as CPython) | `TypeError: iter() returned non-iterator of type '{type}'` |
+| 143 | `type.fill-char` | `TypeError` (as CPython) | `TypeError: The fill character must be exactly one character long` |
+| 144 | `type.strip-arg` | `TypeError` (as CPython) | `TypeError: strip arg must be None or str` |
 
 ## Type-checker codes (`src/check.rs`)
 

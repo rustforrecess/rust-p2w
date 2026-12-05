@@ -554,6 +554,10 @@ run_case iteration 'class Rows:\n    def __init__(self, rows):\n        self.row
 run_case floor_signs 'a = 7\nb = -2\nprint(a // b, a % b, -7 // 2, -7 % 2, -7 // -2, -7 % -2, 7 // 2, 7 % 2)\n\ndef f(x: int, y: int) -> int:\n    return x // y\n\ndef g(x: int, y: int) -> int:\n    return x % y\n\nprint(f(7, -2), g(7, -2), f(-7, 2), g(-7, 2), f(-7, -2), g(-7, -2))\nprint(7.5 // -2, 7.5 % -2)\n' '-4 -1 -4 1 3 -1 3 1\n-4 -1 -4 1 3 -1\n-4.0 -0.5' || fails=$((fails+1))
 # divmod (a prelude function) is (a // b, a % b).
 run_case divmod 'print(divmod(7, 2), divmod(7, -2), divmod(-7.5, 2), divmod(10, 0.75))\nq, r = divmod(17, 5)\nprint(q, r)\n\ndef f():\n    return divmod(9, 4)\n\nprint(f())\n' '(3, 1) (-4, -1) (-4.0, 0.5) (13.0, 0.25)\n3 2\n(2, 1)' || fails=$((fails+1))
+
+# strip(chars), ljust/rjust/center (characters, not bytes), copy,
+# is_integer, math.is*.
+run_case small_builtins 'print("--x".lstrip("-"), "xxhixx".strip("x"), "abcba".strip("ab"), "hi".strip(None), "[" + "ññx".strip("ñ") + "]")\nprint("ab".center(5), "abc".center(7, "-"), "x".ljust(3, "."), "x".rjust(3, "."), "é".center(4, "ñ"))\nxs = [1, 2]\nys = xs.copy()\nys.append(3)\nprint(xs, ys)\nprint((2.5).is_integer(), (3.0).is_integer())\nimport math\nprint(math.isfinite(1.0), math.isinf(-float("inf")), math.isnan(float("nan")), math.isfinite(3))\n' 'x hi c hi [x]\n  ab  --abc-- x.. ..x ñéññ\n[1, 2] [1, 2, 3]\nFalse True\nTrue True True True' || fails=$((fails+1))
 run_case fmt_width 'n = 42\nprint(f"{n:5d}|")\nprint(f"{7:04d}")\nprint(f"{5:^5d}|")\n' '   42|\n0007\n  5  |' || fails=$((fails+1))
 run_case fmt_str 's = "hi"\nprint(f"[{s:>5}]")\nprint(f"[{s:5}]")\n' '[   hi]\n[hi   ]' || fails=$((fails+1))
 run_case set_sorted_display 'print({3, 1, 2})\nprint({2.5, 1, 3})\n' '{1, 2, 3}\n{1, 2.5, 3}' || fails=$((fails+1))

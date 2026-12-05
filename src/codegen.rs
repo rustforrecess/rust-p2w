@@ -1894,7 +1894,8 @@ fn random_helpers() -> Vec<Func> {
 
 pub(crate) const MATH_FNS: &[&str] = &[
     "sqrt", "fabs", "floor", "ceil", "trunc", "exp", "log", "log2", "log10", "pow", "sin", "cos",
-    "tan", "asin", "acos", "atan", "atan2", "hypot", "radians", "degrees",
+    "tan", "asin", "acos", "atan", "atan2", "hypot", "radians", "degrees", "isfinite", "isinf",
+    "isnan",
 ];
 
 /// `math.radians` / `math.degrees` multiply by these — CPython's `degToRad`
@@ -6102,6 +6103,135 @@ fn runtime_helpers(uses_math: bool) -> Vec<Func> {
         body: b,
     });
 
+    // $str_has_unit: is code unit `c` one of the characters of `chars`?
+    let mut b = Body::new();
+    b.push("(local.set $n (call $slen (local.get $chars)))");
+    b.push("(block $d (loop $l (br_if $d (i32.ge_s (local.get $i) (local.get $n)))");
+    b.push_in(1, "(if (i32.eq (call $sat (local.get $chars) (local.get $i)) (local.get $c)) (then (return (i32.const 1))))");
+    b.push_in(
+        1,
+        "(local.set $i (i32.add (local.get $i) (i32.const 1))) (br $l)))",
+    );
+    b.push("(i32.const 0)");
+    fs.push(Func {
+        signature: "(func $str_has_unit (param $chars (ref null any)) (param $c i32) (result i32)"
+            .into(),
+        locals: vec!["(local $n i32)".into(), "(local $i i32)".into()],
+        body: b,
+    });
+
+    // $str_stripc: `s.strip(chars)` / lstrip / rstrip (mode 0 both, 1 left,
+    // 2 right). `chars` None is the whitespace strip.
+    let mut b = Body::new();
+    b.push("(if (i32.eqz (call $is_str (local.get $s))) (then (return (call $call_method (local.get $s) (local.get $name) (local.get $args)))))");
+    b.push("(if (ref.test (ref $NONE_T) (local.get $chars)) (then");
+    b.push_in(1, "(if (i32.eq (local.get $mode) (i32.const 1)) (then (return (call $str_lstrip (local.get $s) (local.get $name) (local.get $args)))))");
+    b.push_in(1, "(if (i32.eq (local.get $mode) (i32.const 2)) (then (return (call $str_rstrip (local.get $s) (local.get $name) (local.get $args)))))");
+    b.push_in(
+        1,
+        "(return (call $str_strip (local.get $s) (local.get $name) (local.get $args)))))",
+    );
+    b.push("(if (i32.eqz (call $is_str (local.get $chars))) (then (call $raise_strip_arg) (unreachable)))");
+    b.push("(local.set $start (i32.const 0))");
+    b.push("(local.set $end (call $slen (local.get $s)))");
+    b.push("(if (i32.ne (local.get $mode) (i32.const 2)) (then (block $d (loop $l");
+    b.push_in(
+        1,
+        "(br_if $d (i32.ge_s (local.get $start) (local.get $end)))",
+    );
+    b.push_in(1, "(br_if $d (i32.eqz (call $str_has_unit (local.get $chars) (call $sat (local.get $s) (local.get $start)))))");
+    b.push_in(
+        1,
+        "(local.set $start (i32.add (local.get $start) (i32.const 1))) (br $l)))))",
+    );
+    b.push("(if (i32.ne (local.get $mode) (i32.const 1)) (then (block $d (loop $l");
+    b.push_in(
+        1,
+        "(br_if $d (i32.le_s (local.get $end) (local.get $start)))",
+    );
+    b.push_in(1, "(br_if $d (i32.eqz (call $str_has_unit (local.get $chars) (call $sat (local.get $s) (i32.sub (local.get $end) (i32.const 1))))))");
+    b.push_in(
+        1,
+        "(local.set $end (i32.sub (local.get $end) (i32.const 1))) (br $l)))))",
+    );
+    b.push("(call $str_sub (local.get $s) (local.get $start) (i32.sub (local.get $end) (local.get $start)))");
+    fs.push(Func {
+        signature: "(func $str_stripc (param $s (ref null any)) (param $chars (ref null any)) (param $mode i32) (param $name (ref null any)) (param $args (ref null any)) (result (ref null any))".into(),
+        locals: vec!["(local $start i32)".into(), "(local $end i32)".into()],
+        body: b,
+    });
+
+    // $str_just: ljust (kind 0) / rjust (1) / center (2), padded with `fill`
+    // (None = a space). CPython's center puts an odd extra fill on the left
+    // when the width is odd: left = pad // 2 + (pad & width & 1).
+    let mut b = Body::new();
+    b.push("(if (i32.eqz (call $is_str (local.get $s))) (then (return (call $call_method (local.get $s) (local.get $name) (local.get $args)))))");
+    b.push("(local.set $fc (i32.const 32))");
+    b.push("(if (i32.eqz (ref.test (ref $NONE_T) (local.get $fill))) (then");
+    b.push_in(1, "(if (i32.or (i32.eqz (call $is_str (local.get $fill))) (i32.ne (call $slen (local.get $fill)) (i32.const 1))) (then (call $raise_fill_char) (unreachable)))");
+    b.push_in(
+        1,
+        "(local.set $fc (call $sat (local.get $fill) (i32.const 0)))))",
+    );
+    b.push("(if (i32.lt_s (local.get $kind) (i32.const 2)) (then (return (call $str_pad (local.get $s) (local.get $width) (local.get $fc) (local.get $kind)))))");
+    b.push("(local.set $n (call $slen (local.get $s)))");
+    b.push("(if (i32.le_s (local.get $width) (local.get $n)) (then (return (local.get $s))))");
+    b.push("(local.set $pad (i32.sub (local.get $width) (local.get $n)))");
+    b.push("(local.set $left (i32.add (i32.div_s (local.get $pad) (i32.const 2)) (i32.and (local.get $pad) (i32.and (local.get $width) (i32.const 1)))))");
+    b.push("(call $str_pad (call $str_pad (local.get $s) (i32.add (local.get $n) (local.get $left)) (local.get $fc) (i32.const 1)) (local.get $width) (local.get $fc) (i32.const 0))");
+    fs.push(Func {
+        signature: "(func $str_just (param $s (ref null any)) (param $width i32) (param $fill (ref null any)) (param $kind i32) (param $name (ref null any)) (param $args (ref null any)) (result (ref null any))".into(),
+        locals: vec!["(local $fc i32)".into(), "(local $n i32)".into(), "(local $pad i32)".into(), "(local $left i32)".into()],
+        body: b,
+    });
+    let mut b = Body::new();
+    b.push("(call $write_char (i32.const 10))");
+    push_msg(&mut b, 0, &crate::messages::TYPE_FILL_CHAR, |_, _, _| {});
+    b.push("(call $write_char (i32.const 10))");
+    b.push("unreachable");
+    fs.push(Func {
+        signature: "(func $raise_fill_char".into(),
+        locals: vec![],
+        body: b,
+    });
+    let mut b = Body::new();
+    b.push("(call $write_char (i32.const 10))");
+    push_msg(&mut b, 0, &crate::messages::TYPE_STRIP_ARG, |_, _, _| {});
+    b.push("(call $write_char (i32.const 10))");
+    b.push("unreachable");
+    fs.push(Func {
+        signature: "(func $raise_strip_arg".into(),
+        locals: vec![],
+        body: b,
+    });
+
+    // $py_copy: `xs.copy()` of a list or set (a fresh one, same items);
+    // anything else dispatches the method (an instance's own copy()).
+    let mut b = Body::new();
+    b.push(
+        "(if (ref.test (ref $LIST) (local.get $r)) (then (return (call $py_list (local.get $r)))))",
+    );
+    b.push(
+        "(if (ref.test (ref $SET) (local.get $r)) (then (return (call $py_set (local.get $r)))))",
+    );
+    b.push("(call $call_method (local.get $r) (local.get $name) (local.get $args))");
+    fs.push(Func {
+        signature: "(func $py_copy (param $r (ref null any)) (param $name (ref null any)) (param $args (ref null any)) (result (ref null any))".into(),
+        locals: vec![],
+        body: b,
+    });
+
+    // $float_is_integer: `x.is_integer()` — a finite float with no fraction.
+    let mut b = Body::new();
+    b.push("(if (i32.eqz (ref.test (ref $FLOAT) (local.get $r))) (then (return (call $call_method (local.get $r) (local.get $name) (local.get $args)))))");
+    b.push("(local.set $x (struct.get $FLOAT 0 (ref.cast (ref $FLOAT) (local.get $r))))");
+    b.push("(call $bool (i32.and (f64.eq (f64.sub (local.get $x) (local.get $x)) (f64.const 0)) (f64.eq (f64.floor (local.get $x)) (local.get $x))))");
+    fs.push(Func {
+        signature: "(func $float_is_integer (param $r (ref null any)) (param $name (ref null any)) (param $args (ref null any)) (result (ref null any))".into(),
+        locals: vec!["(local $x f64)".into()],
+        body: b,
+    });
+
     // $str_lstrip / $str_rstrip: one-sided whitespace trim.
     for (fname, left) in [("$str_lstrip", true), ("$str_rstrip", false)] {
         let mut b = Body::new();
@@ -8103,6 +8233,17 @@ impl Gen {
             "radians" => Ok(float(&format!("f64.mul (f64.const {:?})", RAD_PER_DEG))),
             "degrees" => Ok(float(&format!("f64.mul (f64.const {:?})", DEG_PER_RAD))),
             "fabs" => Ok(float("f64.abs")),
+            // isfinite / isinf / isnan answer a bool, not a float.
+            "isfinite" | "isinf" | "isnan" => {
+                let t = cx.scratch_local("f64");
+                let v = format!("(local.tee ${t} (call $unbox_f64 {x}))");
+                let test = match method {
+                    "isfinite" => format!("(f64.eq (f64.sub {v} (local.get ${t})) (f64.const 0))"),
+                    "isinf" => format!("(f64.eq (f64.abs {v}) (f64.const inf))"),
+                    _ => format!("(f64.ne {v} (local.get ${t}))"),
+                };
+                Ok(format!("(call $bool {test})"))
+            }
             "floor" => Ok(to_int("f64.floor")),
             "ceil" => Ok(to_int("f64.ceil")),
             "trunc" => Ok(to_int("f64.trunc")),
@@ -9398,6 +9539,51 @@ impl Gen {
                         let argl = self.list_of(cx, args)?;
                         return Ok(format!(
                             "(call $str_{method} {r} {} {argl})",
+                            str_lit(method)
+                        ));
+                    }
+                    "strip" | "lstrip" | "rstrip" if args.len() == 1 => {
+                        let r = self.value_expr(cx, recv)?;
+                        let chars = self.value_expr(cx, &args[0])?;
+                        let argl = self.list_of(cx, args)?;
+                        let mode = match method.as_str() {
+                            "lstrip" => 1,
+                            "rstrip" => 2,
+                            _ => 0,
+                        };
+                        return Ok(format!(
+                            "(call $str_stripc {r} {chars} (i32.const {mode}) {} {argl})",
+                            str_lit(method)
+                        ));
+                    }
+                    "ljust" | "rjust" | "center" if (1..=2).contains(&args.len()) => {
+                        let r = self.value_expr(cx, recv)?;
+                        let w = self.value_expr(cx, &args[0])?;
+                        let fill = match args.get(1) {
+                            Some(f) => self.value_expr(cx, f)?,
+                            None => "(global.get $NONE)".to_string(),
+                        };
+                        let argl = self.list_of(cx, args)?;
+                        let kind = match method.as_str() {
+                            "ljust" => 0,
+                            "rjust" => 1,
+                            _ => 2,
+                        };
+                        return Ok(format!(
+                            "(call $str_just {r} (call $unbox {w}) {fill} (i32.const {kind}) {} {argl})",
+                            str_lit(method)
+                        ));
+                    }
+                    "copy" if args.is_empty() => {
+                        let r = self.value_expr(cx, recv)?;
+                        let argl = self.list_of(cx, args)?;
+                        return Ok(format!("(call $py_copy {r} {} {argl})", str_lit(method)));
+                    }
+                    "is_integer" if args.is_empty() => {
+                        let r = self.value_expr(cx, recv)?;
+                        let argl = self.list_of(cx, args)?;
+                        return Ok(format!(
+                            "(call $float_is_integer {r} {} {argl})",
                             str_lit(method)
                         ));
                     }

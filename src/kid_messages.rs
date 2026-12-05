@@ -214,6 +214,16 @@ const TABLE: &[Kid] = &[
         "Return iter(...) of it: return iter(self.items).",
     ),
     kid(
+        &msg::TYPE_FILL_CHAR,
+        "The padding has to be one single character.",
+        "Use a string of length 1, like \"*\" or \" \".",
+    ),
+    kid(
+        &msg::TYPE_STRIP_ARG,
+        "strip() takes the characters to remove as one string.",
+        "Put them in quotes, like strip(\"-\"), or leave the brackets empty.",
+    ),
+    kid(
         &msg::ROUND_OVERFLOW,
         "Rounding made this number too big to store.",
         "Round to fewer tens: a smaller negative number of places, like -2 instead of -308.",

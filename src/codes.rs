@@ -153,6 +153,8 @@ pub const CODES: &[Code] = &[
     c("type.obj-not-iterable", 140, Runtime, Python("TypeError")),
     c("iter.needs-exceptions", 141, Runtime, P2w),
     c("type.iter-non-iterator", 142, Runtime, Python("TypeError")),
+    c("type.fill-char", 143, Runtime, Python("TypeError")),
+    c("type.strip-arg", 144, Runtime, Python("TypeError")),
     // --- type-checker codes (201-299) --------------------------------------
     c("type.str-plus-number", 201, TypeCheck, Python("TypeError")),
     c(

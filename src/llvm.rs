@@ -89,6 +89,9 @@ declare i32 @p2w_math_log2(i32)
 declare i32 @p2w_math_log10(i32)
 declare i32 @p2w_math_sqrt(i32)
 declare i32 @p2w_math_fabs(i32)
+declare i32 @p2w_math_isfinite(i32)
+declare i32 @p2w_math_isinf(i32)
+declare i32 @p2w_math_isnan(i32)
 declare i32 @p2w_math_floor(i32)
 declare i32 @p2w_math_ceil(i32)
 declare i32 @p2w_math_trunc(i32)
@@ -4752,6 +4755,9 @@ impl<'a> FuncEmitter<'a> {
                 "log10" => "p2w_math_log10",
                 "sqrt" => "p2w_math_sqrt",
                 "fabs" => "p2w_math_fabs",
+                "isfinite" => "p2w_math_isfinite",
+                "isinf" => "p2w_math_isinf",
+                "isnan" => "p2w_math_isnan",
                 "floor" => "p2w_math_floor",
                 "ceil" => "p2w_math_ceil",
                 "trunc" => "p2w_math_trunc",

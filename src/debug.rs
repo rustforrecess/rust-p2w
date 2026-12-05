@@ -4687,6 +4687,9 @@ fn math_call(func: &str, args: &[Value]) -> Result<Value, String> {
         "floor" => Value::Int(x.floor() as i64),
         "ceil" => Value::Int(x.ceil() as i64),
         "trunc" => Value::Int(x.trunc() as i64),
+        "isfinite" => Value::Bool(x.is_finite()),
+        "isinf" => Value::Bool(x.is_infinite()),
+        "isnan" => Value::Bool(x.is_nan()),
         _ => return Err(format!("math has no function '{func}'")),
     })
 }
@@ -5158,6 +5161,33 @@ fn str_count_sub(s: &str, sub: &str) -> i64 {
 /// always >= 0x80 and never equals an ASCII letter, so this generalizes
 /// correctly to non-ASCII text too, same as `runtime/src/lib.rs`'s
 /// `str_case_shift` et al. Returns `None` if `method` isn't a string method.
+/// `s.ljust(w, fill)` / `rjust` / `center`. Width counts characters.
+/// CPython's center puts the odd extra fill on the left when the width is
+/// odd: left = pad // 2 + (pad & width & 1).
+fn str_just(s: &str, method: &str, w: &Value, fill: Option<&Value>) -> Result<Value, String> {
+    let w = as_int(w).ok_or_else(|| expected_number(w))?;
+    let fill = match fill {
+        None | Some(Value::None) => ' ',
+        Some(Value::Str(f)) if f.chars().count() == 1 => f.chars().next().unwrap(),
+        Some(_) => return Err(crate::messages::TYPE_FILL_CHAR.text.to_string()),
+    };
+    let n = s.chars().count() as i64;
+    if w <= n {
+        return Ok(Value::Str(s.to_string()));
+    }
+    let pad = w - n;
+    let left = match method {
+        "ljust" => 0,
+        "rjust" => pad,
+        _ => pad / 2 + (pad & w & 1),
+    };
+    let mut out = String::new();
+    out.extend(std::iter::repeat_n(fill, left as usize));
+    out.push_str(s);
+    out.extend(std::iter::repeat_n(fill, (pad - left) as usize));
+    Ok(Value::Str(out))
+}
+
 fn str_method_val(s: &str, method: &str, args: &[Value]) -> Option<Result<Value, String>> {
     let r: Result<Value, String> = match (method, args) {
         ("upper", []) | ("lower", []) => {
@@ -5176,7 +5206,31 @@ fn str_method_val(s: &str, method: &str, args: &[Value]) -> Option<Result<Value,
                 .collect();
             Ok(Value::Str(String::from_utf8(bytes).unwrap()))
         }
-        ("strip", []) | ("lstrip", []) | ("rstrip", []) => {
+        ("strip", [Value::Str(set)])
+        | ("lstrip", [Value::Str(set)])
+        | ("rstrip", [Value::Str(set)]) => {
+            let mut out = s;
+            if method != "rstrip" {
+                out = out.trim_start_matches(|c| set.contains(c));
+            }
+            if method != "lstrip" {
+                out = out.trim_end_matches(|c| set.contains(c));
+            }
+            Ok(Value::Str(out.to_string()))
+        }
+        ("strip", [a]) | ("lstrip", [a]) | ("rstrip", [a]) if !matches!(a, Value::None) => {
+            Err(crate::messages::TYPE_STRIP_ARG.text.to_string())
+        }
+        ("ljust", [w]) | ("rjust", [w]) | ("center", [w]) => str_just(s, method, w, None),
+        ("ljust", [w, f]) | ("rjust", [w, f]) | ("center", [w, f]) => {
+            str_just(s, method, w, Some(f))
+        }
+        ("strip", [])
+        | ("lstrip", [])
+        | ("rstrip", [])
+        | ("strip", [_])
+        | ("lstrip", [_])
+        | ("rstrip", [_]) => {
             let (left, right) = (method != "rstrip", method != "lstrip");
             let b = s.as_bytes();
             let (mut start, mut end) = (0usize, b.len());
@@ -5620,6 +5674,7 @@ fn container_method(recv: &mut Value, method: &str, args: Vec<Value>) -> Result<
                     .position(|x| py_eq(x, v))
                     .map(|i| Value::Int(i as i64))
                     .ok_or_else(|| crate::messages::VALUE_NOT_IN_SEQUENCE.text.to_string()),
+                ("copy", []) => Ok(Value::list(items.clone())),
                 _ => Err(unsupported()),
             }
         }
@@ -5689,6 +5744,10 @@ fn container_method(recv: &mut Value, method: &str, args: Vec<Value>) -> Result<
         }
         Value::Str(s) => {
             str_method_val(s.as_str(), method, &args).unwrap_or_else(|| Err(unsupported()))
+        }
+        // `x.is_integer()`: a finite float with no fraction.
+        Value::Float(f) if method == "is_integer" && args.is_empty() => {
+            Ok(Value::Bool(f.is_finite() && f.trunc() == *f))
         }
         _ => Err(unsupported()),
     }
@@ -7469,5 +7528,43 @@ mod tests {
         );
         assert_eq!(status, Status::Finished, "{out}");
         assert_eq!(out, "20 20 20\n20 7 7\n20 7 7\n30 7 7\n30 7 8\n");
+    }
+
+    #[test]
+    fn small_builtins_match_cpython() {
+        // strip(chars), ljust/rjust/center (width in characters, CPython's
+        // odd-width centring), list/set copy, float.is_integer, math.is*.
+        let src = r#"import math
+print("  x ".strip(), "x--".rstrip("-"), "--x".lstrip("-"), "xxhixx".strip("x"), "abcba".strip("ab"), "x  ".rstrip(), "hi".strip(None))
+print("ab".center(5), "ab".center(6, "*"), "abc".center(6), "abc".center(7, "-"), "x".ljust(3, "."), "x".rjust(3, "."), "long".center(2))
+print("[" + "ab".ljust(5) + "]", "[" + "ab".rjust(5) + "]")
+xs = [1, 2]
+ys = xs.copy()
+ys.append(3)
+s = {1, 2}
+t = s.copy()
+t.add(3)
+print(xs, ys, s, t)
+print((2.5).is_integer(), (3.0).is_integer(), (-4.0).is_integer(), float("inf").is_integer())
+print(math.isfinite(1.0), math.isfinite(float("inf")), math.isinf(-float("inf")), math.isinf(2.0), math.isnan(float("nan")), math.isnan(1.0), math.isfinite(3))
+print("é".center(4, "ñ"), "[" + "ññx".strip("ñ") + "]", "aé".rjust(4, "é"))
+"#;
+        let want = r#"x x x hi c x hi
+  ab  **ab**  abc   --abc-- x.. ..x long
+[ab   ] [   ab]
+[1, 2] [1, 2, 3] {1, 2} {1, 2, 3}
+False True True False
+True False True False True False True
+ñéññ [x] ééaé
+"#;
+        assert_eq!(vm_run(src), want);
+        assert_eq!(
+            vm_err("x = 'x'.strip(5)").as_deref(),
+            Some(crate::messages::TYPE_STRIP_ARG.text)
+        );
+        assert_eq!(
+            vm_err("x = 'x'.center(3, 'ab')").as_deref(),
+            Some(crate::messages::TYPE_FILL_CHAR.text)
+        );
     }
 }

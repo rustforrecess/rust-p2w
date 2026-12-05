@@ -713,6 +713,63 @@ fn str_strip(v: Value, left: bool, right: bool) -> Value {
     str_alloc_sized(end - start, |i| str_byte(v, start + i))
 }
 
+/// `s.strip(chars)` / `lstrip(chars)` / `rstrip(chars)` — drop leading
+/// and/or trailing CODE POINTS that occur in `chars`. `chars` None is the
+/// whitespace strip. BORROWS both.
+fn str_strip_chars(v: Value, chars: Value, left: bool, right: bool) -> Value {
+    if chars == V_NONE {
+        return str_strip(v, left, right);
+    }
+    if !(is_heap(chars) && obj_tag(chars) == T_STR) {
+        trap_msg(&messages::TYPE_STRIP_ARG, type_label(chars));
+    }
+    let set = str_as_str(chars);
+    let mut s = str_as_str(v);
+    if left {
+        s = s.trim_start_matches(|c| set.contains(c));
+    }
+    if right {
+        s = s.trim_end_matches(|c| set.contains(c));
+    }
+    str_alloc(s.as_bytes())
+}
+
+/// `s.ljust(w, fill)` (kind 0) / `rjust` (1) / `center` (2). Width counts
+/// code points. CPython's center puts the odd extra fill on the left when
+/// the width is odd: left = pad // 2 + (pad & width & 1). BORROWS all.
+fn str_just(v: Value, width: Value, fill: Value, kind: u8) -> Value {
+    let fill: &[u8] = if fill == V_NONE {
+        b" "
+    } else if is_heap(fill) && obj_tag(fill) == T_STR && str_cp_len(fill) == 1 {
+        str_as_str(fill).as_bytes()
+    } else {
+        trap(messages::TYPE_FILL_CHAR.text);
+    };
+    let w = as_int(width);
+    let n = str_cp_len(v) as i64;
+    if w <= n {
+        return str_alloc(str_as_str(v).as_bytes());
+    }
+    let pad = (w - n) as usize;
+    let left = match kind {
+        0 => 0,
+        1 => pad,
+        _ => pad / 2 + (pad & w as usize & 1),
+    };
+    let body = str_as_str(v).as_bytes();
+    let fw = fill.len();
+    let lb = left * fw;
+    str_alloc_sized(body.len() + pad * fw, |i| {
+        if i < lb {
+            fill[i % fw]
+        } else if i < lb + body.len() {
+            body[i - lb]
+        } else {
+            fill[(i - lb - body.len()) % fw]
+        }
+    })
+}
+
 /// `str.capitalize()` — first byte upper, the rest lower. BORROWS `v`.
 fn str_capitalize(v: Value) -> Value {
     str_alloc_sized(str_len(v), |i| {
@@ -3543,6 +3600,17 @@ pub unsafe extern "C" fn p2w_method0(recv: Value, name: *const u8, name_len: i32
             return v;
         }
     }
+    if is_heap(recv) && unsafe { name_eq(name, name_len, b"copy") } {
+        match obj_tag(recv) {
+            T_LIST => return p2w_list_of(recv),
+            T_SET => return p2w_set_of(recv),
+            _ => {}
+        }
+    }
+    if is_float(recv) && unsafe { name_eq(name, name_len, b"is_integer") } {
+        let x = as_f64(recv);
+        return make_bool(x.is_finite() && libm::trunc(x) == x);
+    }
     if is_heap(recv) && obj_tag(recv) == T_STR {
         if unsafe { name_eq(name, name_len, b"upper") } {
             return str_case_shift(recv, true);
@@ -3657,6 +3725,24 @@ pub unsafe extern "C" fn p2w_method1(
             let w = as_int(a).max(0) as usize;
             p2w_release(a);
             return str_zfill(recv, w);
+        }
+        for (m, l, r) in [
+            (&b"strip"[..], true, true),
+            (b"lstrip", true, false),
+            (b"rstrip", false, true),
+        ] {
+            if unsafe { name_eq(name, name_len, m) } {
+                let out = str_strip_chars(recv, a, l, r);
+                p2w_release(a);
+                return out;
+            }
+        }
+        for (m, kind) in [(&b"ljust"[..], 0), (b"rjust", 1), (b"center", 2)] {
+            if unsafe { name_eq(name, name_len, m) } {
+                let out = str_just(recv, a, V_NONE, kind);
+                p2w_release(a);
+                return out;
+            }
         }
     }
     // `count`/`index` apply to strings AND list/tuple (structural-equality
@@ -3816,6 +3902,16 @@ pub unsafe extern "C" fn p2w_method2(
         p2w_release(a);
         p2w_release(b);
         return r;
+    }
+    if is_heap(recv) && obj_tag(recv) == T_STR {
+        for (m, kind) in [(&b"ljust"[..], 0), (b"rjust", 1), (b"center", 2)] {
+            if unsafe { name_eq(name, name_len, m) } {
+                let out = str_just(recv, a, b, kind);
+                p2w_release(a);
+                p2w_release(b);
+                return out;
+            }
+        }
     }
     if is_heap(recv) && obj_tag(recv) == T_LIST && unsafe { name_eq(name, name_len, b"insert") } {
         let idx = as_int(a);
@@ -4420,6 +4516,24 @@ pub extern "C" fn p2w_math_log2(v: Value) -> Value {
 pub extern "C" fn p2w_math_log10(v: Value) -> Value {
     math1(v, libm::log10)
 }
+fn math_test(v: Value, f: fn(f64) -> bool) -> Value {
+    match fnum(v) {
+        Some(x) => make_bool(f(x)),
+        None => trap_msg(&messages::TYPE_EXPECTED_NUMBER, type_label(v)),
+    }
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn p2w_math_isfinite(v: Value) -> Value {
+    math_test(v, f64::is_finite)
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn p2w_math_isinf(v: Value) -> Value {
+    math_test(v, f64::is_infinite)
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn p2w_math_isnan(v: Value) -> Value {
+    math_test(v, f64::is_nan)
+}
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_math_sqrt(v: Value) -> Value {
     math1(v, libm::sqrt)
@@ -4789,6 +4903,31 @@ mod tests {
         let mut s = Vec::new();
         write_float(x, &mut |b| s.push(b));
         String::from_utf8(s).unwrap()
+    }
+
+    /// strip(chars) and the justify family count CODE POINTS: a multi-byte
+    /// fill or strip character is one character, never its bytes.
+    #[test]
+    fn strip_chars_and_justify_count_characters() {
+        let _g = heap_guard();
+        let s = |t: &str| unsafe { p2w_str(t.as_ptr(), t.len() as i32) };
+        let check = |v: Value, want: &str| {
+            assert_eq!(str_as_str(v), want);
+            p2w_release(v);
+        };
+        let (x, set) = (s("ññxñ"), s("ñ"));
+        check(str_strip_chars(x, set, true, true), "x");
+        check(str_strip_chars(x, set, false, true), "ññx");
+        check(str_strip_chars(x, V_NONE, true, true), "ññxñ");
+        let (e, fill) = (s("é"), s("ñ"));
+        check(str_just(e, p2w_int(4), fill, 2), "ñéññ");
+        check(str_just(e, p2w_int(3), fill, 1), "ññé");
+        check(str_just(e, p2w_int(1), fill, 0), "é");
+        let ab = s("ab");
+        check(str_just(ab, p2w_int(5), V_NONE, 2), "  ab ");
+        for v in [x, set, e, fill, ab] {
+            p2w_release(v);
+        }
     }
 
     #[test]

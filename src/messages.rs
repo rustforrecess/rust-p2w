@@ -271,6 +271,17 @@ pub const TYPE_ITER_NON_ITERATOR: Msg = m(
     "TypeError: iter() returned non-iterator of type '{type}'",
 );
 
+/// `s.ljust(5, "ab")`: a fill that isn't exactly one character. CPython's
+/// words.
+pub const TYPE_FILL_CHAR: Msg = m(
+    "type.fill-char",
+    "TypeError: The fill character must be exactly one character long",
+);
+
+/// `s.strip(5)`: the characters to strip must be a string (or None).
+/// CPython's words.
+pub const TYPE_STRIP_ARG: Msg = m("type.strip-arg", "TypeError: strip arg must be None or str");
+
 /// Every message above, in order: the registry (`codes.rs`) and its tests
 /// check each is registered with a stable number.
 pub const ALL: &[&Msg] = &[
@@ -316,4 +327,6 @@ pub const ALL: &[&Msg] = &[
     &TYPE_OBJ_NOT_ITERABLE,
     &ITER_NEEDS_EXCEPTIONS,
     &TYPE_ITER_NON_ITERATOR,
+    &TYPE_FILL_CHAR,
+    &TYPE_STRIP_ARG,
 ];
