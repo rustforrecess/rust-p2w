@@ -62,6 +62,11 @@ The **layer** says how a diagnostic relates to CPython, which is what makes code
 | 135 | `type.unsupported-operand` | `TypeError` (as CPython) | `TypeError: unsupported operand type(s) for {op}: '{left}' and '{right}'` |
 | 136 | `type.index-not-int` | `TypeError` (as CPython) | `TypeError: {seq} indices must be integers or slices, not {type}` |
 | 137 | `arith.round-overflow` | `OverflowError` (as CPython) | `OverflowError: rounded value too large to represent` |
+| 138 | `iter.stop` | `StopIteration` (as CPython) | `StopIteration` |
+| 139 | `type.not-an-iterator` | `TypeError` (as CPython) | `TypeError: '{type}' object is not an iterator` |
+| 140 | `type.obj-not-iterable` | `TypeError` (as CPython) | `TypeError: '{type}' object is not iterable` |
+| 141 | `iter.needs-exceptions` | p2w only | `TypeError: going through a '{type}' would end with an exception (StopIteration or IndexError), which p2w can't catch yet; give the class an __iter__ that returns iter(...) of a list` |
+| 142 | `type.iter-non-iterator` | `TypeError` (as CPython) | `TypeError: iter() returned non-iterator of type '{type}'` |
 
 ## Type-checker codes (`src/check.rs`)
 

@@ -238,6 +238,39 @@ pub const ROUND_OVERFLOW: Msg = m(
     "OverflowError: rounded value too large to represent",
 );
 
+/// `next(it)` on an iterator with nothing left (and no default): CPython
+/// prints the bare class name.
+pub const STOP_ITERATION: Msg = m("iter.stop", "StopIteration");
+
+/// `next(x)` on something that is iterable but not an iterator (a list).
+pub const TYPE_NOT_AN_ITERATOR: Msg = m(
+    "type.not-an-iterator",
+    "TypeError: '{type}' object is not an iterator",
+);
+
+/// A loop, iter() or list() over an instance with no __iter__ (and no
+/// __getitem__): CPython's words.
+pub const TYPE_OBJ_NOT_ITERABLE: Msg = m(
+    "type.obj-not-iterable",
+    "TypeError: '{type}' object is not iterable",
+);
+
+/// Going through an instance whose iteration would end by an exception p2w
+/// can't raise or catch yet: its __iter__ gives an object with __next__
+/// (ended by StopIteration), or it has only __getitem__ (ended by
+/// IndexError). CPython runs these; p2w says why it can't, and what works.
+pub const ITER_NEEDS_EXCEPTIONS: Msg = m(
+    "iter.needs-exceptions",
+    "TypeError: going through a '{type}' would end with an exception (StopIteration or IndexError), which p2w can't catch yet; give the class an __iter__ that returns iter(...) of a list",
+);
+
+/// An __iter__ that returns something that isn't an iterator (a list, or
+/// an instance without __next__): CPython's words.
+pub const TYPE_ITER_NON_ITERATOR: Msg = m(
+    "type.iter-non-iterator",
+    "TypeError: iter() returned non-iterator of type '{type}'",
+);
+
 /// Every message above, in order: the registry (`codes.rs`) and its tests
 /// check each is registered with a stable number.
 pub const ALL: &[&Msg] = &[
@@ -278,4 +311,9 @@ pub const ALL: &[&Msg] = &[
     &TYPE_UNSUPPORTED_OPERAND,
     &TYPE_INDEX_NOT_INT,
     &ROUND_OVERFLOW,
+    &STOP_ITERATION,
+    &TYPE_NOT_AN_ITERATOR,
+    &TYPE_OBJ_NOT_ITERABLE,
+    &ITER_NEEDS_EXCEPTIONS,
+    &TYPE_ITER_NON_ITERATOR,
 ];

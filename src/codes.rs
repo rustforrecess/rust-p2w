@@ -148,6 +148,11 @@ pub const CODES: &[Code] = &[
         Runtime,
         Python("OverflowError"),
     ),
+    c("iter.stop", 138, Runtime, Python("StopIteration")),
+    c("type.not-an-iterator", 139, Runtime, Python("TypeError")),
+    c("type.obj-not-iterable", 140, Runtime, Python("TypeError")),
+    c("iter.needs-exceptions", 141, Runtime, P2w),
+    c("type.iter-non-iterator", 142, Runtime, Python("TypeError")),
     // --- type-checker codes (201-299) --------------------------------------
     c("type.str-plus-number", 201, TypeCheck, Python("TypeError")),
     c(
@@ -295,10 +300,11 @@ mod tests {
         for m in crate::messages::ALL {
             let entry = lookup(m.key).unwrap_or_else(|| panic!("{} unregistered", m.key));
             assert_eq!(entry.source, Source::Runtime, "{}", m.key);
-            // A Python-layer message must print the exception it claims.
+            // A Python-layer message must print the exception it claims
+            // (alone, when CPython has no message for it: `StopIteration`).
             if let Layer::Python(name) = entry.layer {
                 assert!(
-                    m.text.starts_with(&format!("{name}:")),
+                    m.text.starts_with(&format!("{name}:")) || m.text == name,
                     "{} claims {name} but prints {:?}",
                     m.key,
                     m.text

@@ -1875,6 +1875,8 @@ fn free_object(o: usize) {
                 dealloc(d);
             }
         }
+        // An iterator owns a reference to its container (p2w_iter).
+        T_ITER => p2w_release(rd(o + 8) as Value),
         T_FILE => {
             // Mirrors CPython: a file object's refcount hitting zero closes
             // it, same as relying on `__del__` as a safety net — `.close()`
@@ -3295,8 +3297,22 @@ fn element_at(c: Value, i: usize) -> Value {
     }
 }
 
+/// `iter(c)`, and what a for loop walks. An iterator is its own iterator
+/// (so a loop consumes it, and after a `break` `next()` goes on from there,
+/// as in CPython); an instance gives what its __iter__ returns, which must
+/// be an iterator. What could only end by an exception p2w can't catch yet
+/// (an instance with __next__, ended by StopIteration, or __getitem__
+/// alone, ended by IndexError) is refused with that reason. Returns an
+/// owned iterator.
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_iter(c: Value) -> Value {
+    if is_heap(c) && obj_tag(c) == T_ITER {
+        p2w_retain(c);
+        return c;
+    }
+    if is_obj(c) {
+        return iter_of_instance(c);
+    }
     if !(is_heap(c) && matches!(obj_tag(c), T_STR | T_LIST | T_DICT | T_SET | T_TUPLE)) {
         trap_msg(&messages::TYPE_FOR_NOT_ITERABLE, type_label(c));
     }
@@ -3307,9 +3323,110 @@ pub extern "C" fn p2w_iter(c: Value) -> Value {
     wr(o, T_ITER);
     wr(o + 4, 1);
     live_inc();
+    // The iterator OWNS a reference to its container: `iter([1, 2])` may
+    // outlive the list it was made from (freed with the iterator, below).
+    p2w_retain(c);
     wr(o + 8, c as u32); // container
     wr(o + 12, 0); // index
     o as Value
+}
+
+fn iter_of_instance(c: Value) -> Value {
+    let has = |op: i32, v: Value| unsafe { p2w_obj_iterop(op, v) } != 0;
+    if !has(4, c) {
+        if has(2, c) || has(3, c) {
+            trap_msg(&messages::ITER_NEEDS_EXCEPTIONS, type_label(c));
+        }
+        trap_msg(&messages::TYPE_OBJ_NOT_ITERABLE, type_label(c));
+    }
+    let r = unsafe { p2w_obj_iterop(0, c) };
+    if is_heap(r) && obj_tag(r) == T_ITER {
+        return r;
+    }
+    if is_obj(r) && has(2, r) {
+        trap_msg(&messages::ITER_NEEDS_EXCEPTIONS, type_label(c));
+    }
+    trap_msg(&messages::TYPE_ITER_NON_ITERATOR, type_label(r))
+}
+
+/// `next(it)` / `next(it, default)`: the iterator's next item, else the
+/// default, else StopIteration. An instance runs its own __next__ (one call
+/// needs no exception). BORROWS both; returns an owned value.
+#[unsafe(no_mangle)]
+pub extern "C" fn p2w_next(it: Value, dflt: Value, has_default: i32) -> Value {
+    if is_heap(it) && obj_tag(it) == T_ITER {
+        if p2w_iter_has(it) {
+            return p2w_iter_next(it);
+        }
+        if has_default != 0 {
+            p2w_retain(dflt);
+            return dflt;
+        }
+        trap(messages::STOP_ITERATION.text);
+    }
+    if is_obj(it) && unsafe { p2w_obj_iterop(2, it) } != 0 {
+        return unsafe { p2w_obj_iterop(1, it) };
+    }
+    trap_msg(&messages::TYPE_NOT_AN_ITERATOR, type_label(it))
+}
+
+/// What a builtin that takes an iterable (list, sum, sorted, ...) walks: an
+/// iterator's or instance's items as a fresh list (an iterator is used up,
+/// as consuming it in CPython leaves it); anything else as it is. BORROWS
+/// `x`; returns an owned value.
+#[unsafe(no_mangle)]
+pub extern "C" fn p2w_as_seq(x: Value) -> Value {
+    let it = if is_obj(x) || (is_heap(x) && obj_tag(x) == T_ITER) {
+        p2w_iter(x)
+    } else {
+        p2w_retain(x);
+        return x;
+    };
+    let l = p2w_list_new();
+    while p2w_iter_has(it) {
+        list_push(l as usize, p2w_iter_next(it)); // owned element -> the list
+    }
+    p2w_release(it);
+    l
+}
+
+/// `any(seq)` / `all(seq)` over a container (the compiler hands an iterator
+/// or instance over as a list first): the truth of the items, stopping at
+/// the first that decides it. BORROWS `seq`.
+#[unsafe(no_mangle)]
+pub extern "C" fn p2w_any(seq: Value) -> Value {
+    any_all(seq, true)
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn p2w_all(seq: Value) -> Value {
+    any_all(seq, false)
+}
+fn any_all(seq: Value, want: bool) -> Value {
+    let it = p2w_iter(seq);
+    let mut found = !want;
+    while p2w_iter_has(it) {
+        let v = p2w_iter_next(it);
+        let t = p2w_truthy(v);
+        p2w_release(v);
+        if t == want {
+            found = want;
+            break;
+        }
+    }
+    p2w_release(it);
+    make_bool(found)
+}
+
+/// The name CPython gives an iterator over this container.
+fn iter_type_name(it: Value) -> &'static str {
+    let c = rd(it as usize + 8) as Value;
+    match obj_tag(c) {
+        T_TUPLE => "tuple_iterator",
+        T_STR => "str_ascii_iterator",
+        T_DICT => "dict_keyiterator",
+        T_SET => "set_iterator",
+        _ => "list_iterator",
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -3492,7 +3609,9 @@ pub unsafe extern "C" fn p2w_method1(
             return r;
         }
         if unsafe { name_eq(name, name_len, b"join") } {
-            let r = str_join(recv, a);
+            let items = p2w_as_seq(a); // an iterator's or instance's items
+            let r = str_join(recv, items);
+            p2w_release(items);
             p2w_release(a);
             return r;
         }
@@ -3860,6 +3979,13 @@ fn write_value(v: Value, out: &mut impl FnMut(u8)) {
             }
             p2w_release(s);
         }
+        // `<list_iterator object>` (CPython adds an address no program can
+        // rely on).
+        T_ITER => {
+            write_bytes(b"<", out);
+            write_bytes(iter_type_name(v).as_bytes(), out);
+            write_bytes(b" object>", out);
+        }
         _ => write_bytes(b"<object>", out),
     }
 }
@@ -4041,6 +4167,12 @@ unsafe extern "C" {
     /// — GENERATED per module (the spliced `slice` class). BORROWS the
     /// bounds; returns an owned instance, or 0 when the program has none.
     fn p2w_make_slice(start: Value, stop: Value, step: Value) -> Value;
+    /// Iteration on an instance — GENERATED per module. op 0 calls
+    /// `__iter__`, op 1 `__next__` (BORROW obj; return owned); ops 2, 3, 4
+    /// answer whether the class has `__next__`, `__getitem__`, `__iter__`
+    /// (1 or 0). Asked first, so a method's result is never mistaken for
+    /// "no method".
+    fn p2w_obj_iterop(op: i32, obj: Value) -> Value;
     /// `obj[key] = value` through the class's `__setitem__` — GENERATED per
     /// module. BORROWS `obj`; `key` and `value` pass (owned) to the method.
     /// Returns 1, or 0 when the class has none (nothing was consumed).
@@ -4525,6 +4657,7 @@ fn type_label(v: Value) -> &'static str {
         T_DICT => "dict",
         T_SET => "set",
         T_TUPLE => "tuple",
+        T_ITER => iter_type_name(v),
         _ => "object",
     }
 }
@@ -4734,6 +4867,13 @@ mod tests {
     // instances in unit tests: answer "no slice class").
     #[unsafe(no_mangle)]
     extern "C" fn p2w_make_slice(_a: Value, _b: Value, _c: Value) -> Value {
+        0
+    }
+
+    // ...and iterating an instance asks the module (no instances in unit
+    // tests: "no such method").
+    #[unsafe(no_mangle)]
+    extern "C" fn p2w_obj_iterop(_op: i32, _o: Value) -> Value {
         0
     }
 

@@ -484,6 +484,10 @@ pub fn generate(stmts: &[Stmt]) -> Result<String> {
     module
         .types
         .push("(type $TUPLE (struct (field i32) (field (ref null $ITEMS))))".into());
+    // An iterator: (sequence, position, kind) — see $py_iter.
+    module
+        .types
+        .push("(type $ITER (struct (field (ref null any)) (field (mut i32)) (field i32)))".into());
     // An open file: just the host-side handle. `(mut i32)` specifically —
     // type canonicalization here is STRUCTURAL (see the $BOOL/$NONE_T note
     // above), and `$INT` already claims plain non-mut `(field i32)`; reusing
@@ -1052,6 +1056,26 @@ fn raise_helpers() -> Vec<Func> {
         ("(ref.test (ref $SET) (local.get $r))", "set"),
         ("(ref.test (ref $DICT) (local.get $r))", "dict"),
         ("(ref.test (ref $NONE_T) (local.get $r))", "NoneType"),
+        (
+            "(call $iter_kind_is (local.get $r) (i32.const 0))",
+            "list_iterator",
+        ),
+        (
+            "(call $iter_kind_is (local.get $r) (i32.const 1))",
+            "tuple_iterator",
+        ),
+        (
+            "(call $iter_kind_is (local.get $r) (i32.const 2))",
+            "str_ascii_iterator",
+        ),
+        (
+            "(call $iter_kind_is (local.get $r) (i32.const 3))",
+            "dict_keyiterator",
+        ),
+        (
+            "(call $iter_kind_is (local.get $r) (i32.const 4))",
+            "set_iterator",
+        ),
     ] {
         b.push(format!("(if {test}"));
         b.push_in(1, "(then");
@@ -1071,6 +1095,15 @@ fn raise_helpers() -> Vec<Func> {
     push_text(&mut b, 0, "object");
     fs.push(Func {
         signature: "(func $type_name (param $r (ref null any))".into(),
+        locals: vec![],
+        body: b,
+    });
+    let mut b = Body::new();
+    b.push("(if (i32.eqz (ref.test (ref $ITER) (local.get $r))) (then (return (i32.const 0))))");
+    b.push("(i32.eq (struct.get $ITER 2 (ref.cast (ref $ITER) (local.get $r))) (local.get $k))");
+    fs.push(Func {
+        signature: "(func $iter_kind_is (param $r (ref null any)) (param $k i32) (result i32)"
+            .into(),
         locals: vec![],
         body: b,
     });
@@ -1405,6 +1438,181 @@ fn raise_helpers() -> Vec<Func> {
     b.push("unreachable");
     fs.push(Func {
         signature: "(func $raise_not_iterable (param $r (ref null any))".into(),
+        locals: vec![],
+        body: b,
+    });
+    // --- Iterators -------------------------------------------------------
+    //
+    // `iter(x)` of a list, tuple, str, dict or set is an $ITER: the sequence
+    // (a dict's keys and a set's items as a list), a position, and the kind,
+    // which only names it (`list_iterator`, ...). A loop consumes one lazily,
+    // so after a `break`, `next(it)` goes on where the loop stopped, as in
+    // CPython. An instance is gone through via its __iter__. What would end
+    // only by an exception p2w can't catch yet (an object with __next__,
+    // which raises StopIteration, or __getitem__ alone, ended by IndexError)
+    // is refused with that reason ($raise_iter_needs_exc).
+    for (fname, msg, slot) in [
+        (
+            "$raise_stop_iteration",
+            &crate::messages::STOP_ITERATION,
+            false,
+        ),
+        (
+            "$raise_not_iterator",
+            &crate::messages::TYPE_NOT_AN_ITERATOR,
+            true,
+        ),
+        (
+            "$raise_obj_not_iterable",
+            &crate::messages::TYPE_OBJ_NOT_ITERABLE,
+            true,
+        ),
+        (
+            "$raise_iter_needs_exc",
+            &crate::messages::ITER_NEEDS_EXCEPTIONS,
+            true,
+        ),
+        (
+            "$raise_iter_non_iterator",
+            &crate::messages::TYPE_ITER_NON_ITERATOR,
+            true,
+        ),
+    ] {
+        let mut b = Body::new();
+        b.push("(call $write_char (i32.const 10))");
+        push_msg(&mut b, 0, msg, type_of_r);
+        b.push("(call $write_char (i32.const 10))");
+        b.push("unreachable");
+        let param = if slot {
+            " (param $r (ref null any))"
+        } else {
+            ""
+        };
+        fs.push(Func {
+            signature: format!("(func {fname}{param}"),
+            locals: vec![],
+            body: b,
+        });
+    }
+    let empty = "(struct.new $LIST (i32.const 0) (array.new_fixed $ITEMS 0))";
+    let iter_name = str_lit("__iter__");
+    let next_name = str_lit("__next__");
+    let getitem_name = str_lit("__getitem__");
+
+    // $loop_src: what a loop actually walks. An instance is replaced by
+    // what its __iter__ returns, which must be an iterator, as CPython
+    // requires: an $ITER (iter(...) of something). An instance with
+    // __next__ could only be ended by StopIteration; anything else is
+    // CPython's "iter() returned non-iterator".
+    let mut b = Body::new();
+    b.push("(if (i32.eqz (ref.test (ref $OBJECT) (local.get $x))) (then (return (local.get $x))))");
+    b.push(format!(
+        "(if (call $obj_has (local.get $x) {iter_name}) (then"
+    ));
+    b.push_in(
+        1,
+        format!("(local.set $y (call $call_method (local.get $x) {iter_name} {empty}))"),
+    );
+    b.push_in(
+        1,
+        "(if (ref.test (ref $ITER) (local.get $y)) (then (return (local.get $y))))",
+    );
+    b.push_in(1, format!("(if (i32.and (ref.test (ref $OBJECT) (local.get $y)) (call $obj_has (local.get $y) {next_name})) (then (call $raise_iter_needs_exc (local.get $x)) (unreachable)))"));
+    b.push_in(
+        1,
+        "(call $raise_iter_non_iterator (local.get $y)) (unreachable)))",
+    );
+    b.push(format!("(if (i32.or (call $obj_has (local.get $x) {next_name}) (call $obj_has (local.get $x) {getitem_name})) (then (call $raise_iter_needs_exc (local.get $x)) (unreachable)))"));
+    b.push("(call $raise_obj_not_iterable (local.get $x))");
+    b.push("unreachable");
+    fs.push(Func {
+        signature: "(func $loop_src (param $x (ref null any)) (result (ref null any))".into(),
+        locals: vec!["(local $y (ref null any))".into()],
+        body: b,
+    });
+
+    // $as_seq: what a builtin that takes an iterable (list, sum, sorted, ...)
+    // walks: $loop_src, then an iterator's remaining items as a list (the
+    // iterator is used up, as consuming it in CPython leaves it).
+    let mut b = Body::new();
+    b.push("(local.set $x (call $loop_src (local.get $x)))");
+    b.push("(if (i32.eqz (ref.test (ref $ITER) (local.get $x))) (then (return (local.get $x))))");
+    b.push("(local.set $it (ref.cast (ref $ITER) (local.get $x)))");
+    b.push(format!("(local.set $l (ref.cast (ref $LIST) {empty}))"));
+    b.push("(block $done (loop $next");
+    b.push_in(1, "(br_if $done (i32.ge_s (struct.get $ITER 1 (local.get $it)) (call $py_iter_len (struct.get $ITER 0 (local.get $it)))))");
+    b.push_in(1, "(drop (call $list_append (local.get $l) (call $py_index (struct.get $ITER 0 (local.get $it)) (struct.get $ITER 1 (local.get $it)))))");
+    b.push_in(1, "(struct.set $ITER 1 (local.get $it) (i32.add (struct.get $ITER 1 (local.get $it)) (i32.const 1)))");
+    b.push_in(1, "(br $next)))");
+    b.push("(local.get $l)");
+    fs.push(Func {
+        signature: "(func $as_seq (param $x (ref null any)) (result (ref null any))".into(),
+        locals: vec![
+            "(local $it (ref null $ITER))".into(),
+            "(local $l (ref null $LIST))".into(),
+        ],
+        body: b,
+    });
+
+    // $iter_has / $iter_item: a loop's test and its next item. An $ITER
+    // advances its own position; anything else is walked by index.
+    let mut b = Body::new();
+    b.push("(if (ref.test (ref $ITER) (local.get $x)) (then (return (i32.lt_s (struct.get $ITER 1 (ref.cast (ref $ITER) (local.get $x))) (call $py_iter_len (struct.get $ITER 0 (ref.cast (ref $ITER) (local.get $x))))))))");
+    b.push("(i32.lt_s (local.get $i) (call $py_iter_len (local.get $x)))");
+    fs.push(Func {
+        signature: "(func $iter_has (param $x (ref null any)) (param $i i32) (result i32)".into(),
+        locals: vec![],
+        body: b,
+    });
+    let mut b = Body::new();
+    b.push("(if (ref.test (ref $ITER) (local.get $x)) (then");
+    b.push_in(1, "(local.set $it (ref.cast (ref $ITER) (local.get $x)))");
+    b.push_in(1, "(local.set $v (call $py_index (struct.get $ITER 0 (local.get $it)) (struct.get $ITER 1 (local.get $it))))");
+    b.push_in(1, "(struct.set $ITER 1 (local.get $it) (i32.add (struct.get $ITER 1 (local.get $it)) (i32.const 1)))");
+    b.push_in(1, "(return (local.get $v))))");
+    b.push("(call $py_index (local.get $x) (local.get $i))");
+    fs.push(Func {
+        signature:
+            "(func $iter_item (param $x (ref null any)) (param $i i32) (result (ref null any))"
+                .into(),
+        locals: vec![
+            "(local $it (ref null $ITER))".into(),
+            "(local $v (ref null any))".into(),
+        ],
+        body: b,
+    });
+
+    // $py_iter: `iter(x)`.
+    let mut b = Body::new();
+    b.push("(if (ref.test (ref $ITER) (local.get $x)) (then (return (local.get $x))))");
+    b.push("(local.set $x (call $loop_src (local.get $x)))");
+    b.push("(if (ref.test (ref $ITER) (local.get $x)) (then (return (local.get $x))))");
+    b.push("(if (ref.test (ref $LIST) (local.get $x)) (then (return (struct.new $ITER (local.get $x) (i32.const 0) (i32.const 0)))))");
+    b.push("(if (ref.test (ref $TUPLE) (local.get $x)) (then (return (struct.new $ITER (local.get $x) (i32.const 0) (i32.const 1)))))");
+    b.push("(if (call $is_str (local.get $x)) (then (return (struct.new $ITER (local.get $x) (i32.const 0) (i32.const 2)))))");
+    b.push("(if (ref.test (ref $DICT) (local.get $x)) (then (return (struct.new $ITER (call $py_list (local.get $x)) (i32.const 0) (i32.const 3)))))");
+    b.push("(if (ref.test (ref $SET) (local.get $x)) (then (return (struct.new $ITER (call $py_list (local.get $x)) (i32.const 0) (i32.const 4)))))");
+    b.push("(call $raise_not_iterable (local.get $x))");
+    b.push("unreachable");
+    fs.push(Func {
+        signature: "(func $py_iter (param $x (ref null any)) (result (ref null any))".into(),
+        locals: vec![],
+        body: b,
+    });
+
+    // $py_next: `next(it)` / `next(it, default)`. An instance's __next__
+    // runs (one call needs no exception); an exhausted iterator gives the
+    // default, or StopIteration.
+    let mut b = Body::new();
+    b.push("(if (ref.test (ref $ITER) (local.get $x)) (then");
+    b.push_in(1, "(if (call $iter_has (local.get $x) (i32.const 0)) (then (return (call $iter_item (local.get $x) (i32.const 0)))))");
+    b.push_in(1, "(if (local.get $has) (then (return (local.get $dflt))))");
+    b.push_in(1, "(call $raise_stop_iteration) (unreachable)))");
+    b.push(format!("(if (call $obj_has (local.get $x) {next_name}) (then (return (call $call_method (local.get $x) {next_name} {empty}))))"));
+    b.push("(call $raise_not_iterator (local.get $x))");
+    b.push("unreachable");
+    fs.push(Func {
+        signature: "(func $py_next (param $x (ref null any)) (param $dflt (ref null any)) (param $has i32) (result (ref null any))".into(),
         locals: vec![],
         body: b,
     });
@@ -3264,6 +3472,23 @@ fn runtime_helpers(uses_math: bool) -> Vec<Func> {
     b.push("(if (ref.test (ref $DICT) (local.get $r)) (then (return (call $dict_to_str (ref.cast (ref $DICT) (local.get $r))))))");
     b.push("(if (ref.test (ref $SET) (local.get $r)) (then (return (call $set_to_str (ref.cast (ref $SET) (local.get $r))))))");
     b.push("(if (ref.test (ref $OBJECT) (local.get $r)) (then (return (call $object_to_str (local.get $r) (i32.const 1)))))");
+    // An iterator shows as `<list_iterator object>` (CPython adds an
+    // address, which no program can rely on).
+    for (k, name) in [
+        "list_iterator",
+        "tuple_iterator",
+        "str_ascii_iterator",
+        "dict_keyiterator",
+        "set_iterator",
+    ]
+    .iter()
+    .enumerate()
+    {
+        b.push(format!(
+            "(if (call $iter_kind_is (local.get $r) (i32.const {k})) (then (return {})))",
+            str_lit(&format!("<{name} object>"))
+        ));
+    }
     b.push("(call $raise_no_str (local.get $r))");
     b.push("unreachable");
     fs.push(Func {
@@ -3973,6 +4198,8 @@ fn runtime_helpers(uses_math: bool) -> Vec<Func> {
         "(then (return (call $print_dict (ref.cast (ref $DICT) (local.get $r)))))",
     );
     b.push(")");
+    // An iterator: its `<list_iterator object>` text.
+    b.push("(if (ref.test (ref $ITER) (local.get $r)) (then (call $write_str (call $unwrap (call $to_str (local.get $r)))) (return)))");
     // $OBJECT: print via str()/__repr__ (slice 3), default `<Name object>`.
     b.push("(if (ref.test (ref $OBJECT) (local.get $r))");
     b.push_in(
@@ -8279,11 +8506,13 @@ impl Gen {
         let it = cx.scratch_local(VAL);
         let idx = format!(".f{n}");
         cx.locals.push((idx.clone(), "i32".to_string()));
+        // $loop_src / $iter_has / $iter_item: an instance goes through its
+        // __iter__, an iterator is consumed lazily, anything else by index.
         let set_var = if cx.writes_global(var) {
             self.ensure_global(var);
-            format!("(global.set $g_{var} (call $py_index (local.get ${it}) (local.get ${idx})))")
+            format!("(global.set $g_{var} (call $iter_item (local.get ${it}) (local.get ${idx})))")
         } else {
-            format!("(local.set ${var} (call $py_index (local.get ${it}) (local.get ${idx})))")
+            format!("(local.set ${var} (call $iter_item (local.get ${it}) (local.get ${idx})))")
         };
 
         cx.loops.push((format!("$b{n}"), format!("$c{n}")));
@@ -8292,14 +8521,14 @@ impl Gen {
         cx.loops.pop();
         r?;
 
-        out.push(format!("(local.set ${it} {it_wat})"));
+        out.push(format!("(local.set ${it} (call $loop_src {it_wat}))"));
         out.push(format!("(local.set ${idx} (i32.const 0))"));
         out.push(format!("(block $b{n}"));
         out.push_in(1, format!("(loop $l{n}"));
         out.push_in(
             2,
             format!(
-                "(br_if $b{n} (i32.ge_s (local.get ${idx}) (call $py_iter_len (local.get ${it}))))"
+                "(br_if $b{n} (i32.eqz (call $iter_has (local.get ${it}) (local.get ${idx}))))"
             ),
         );
         out.push_in(2, set_var);
@@ -8473,19 +8702,19 @@ impl Gen {
         let idx = cx.scratch_local("i32");
         let n = cx.fresh();
         let mut b = Body::new();
-        b.push(format!("(local.set ${it} {it_wat})"));
+        b.push(format!("(local.set ${it} (call $loop_src {it_wat}))"));
         b.push(format!("(local.set ${idx} (i32.const 0))"));
         b.push(format!("(block $b{n}"));
         b.push_in(1, format!("(loop $l{n}"));
         b.push_in(
             2,
             format!(
-                "(br_if $b{n} (i32.ge_s (local.get ${idx}) (call $py_iter_len (local.get ${it}))))"
+                "(br_if $b{n} (i32.eqz (call $iter_has (local.get ${it}) (local.get ${idx}))))"
             ),
         );
         b.push_in(
             2,
-            format!("(local.set ${var} (call $py_index (local.get ${it}) (local.get ${idx})))"),
+            format!("(local.set ${var} (call $iter_item (local.get ${it}) (local.get ${idx})))"),
         );
         b.append(inner, 2);
         b.push_in(
@@ -9196,7 +9425,7 @@ impl Gen {
                     }
                     "join" if args.len() == 1 => {
                         let r = self.value_expr(cx, recv)?;
-                        let it = self.value_expr(cx, &args[0])?;
+                        let it = format!("(call $as_seq {})", self.value_expr(cx, &args[0])?);
                         let argl = self.list_of(cx, args)?;
                         return Ok(format!(
                             "(call $str_join {r} {it} {} {argl})",
@@ -9574,8 +9803,21 @@ impl Gen {
                             };
                             return Ok(format!("(call $range_list {start} {end} {step})"));
                         }
+                        "iter" if args.len() == 1 => {
+                            let x = self.value_expr(cx, &args[0])?;
+                            return Ok(format!("(call $py_iter {x})"));
+                        }
+                        "next" if (1..=2).contains(&args.len()) => {
+                            let x = self.value_expr(cx, &args[0])?;
+                            let (d, has) = if args.len() == 2 {
+                                (self.value_expr(cx, &args[1])?, 1)
+                            } else {
+                                ("(global.get $NONE)".to_string(), 0)
+                            };
+                            return Ok(format!("(call $py_next {x} {d} (i32.const {has}))"));
+                        }
                         "enumerate" if (1..=2).contains(&args.len()) => {
-                            let seq = self.value_expr(cx, &args[0])?;
+                            let seq = format!("(call $as_seq {})", self.value_expr(cx, &args[0])?);
                             let start = if args.len() == 2 {
                                 self.i32_expr(cx, &args[1])?
                             } else {
@@ -9584,12 +9826,12 @@ impl Gen {
                             return Ok(format!("(call $enumerate {seq} {start})"));
                         }
                         "zip" if args.len() == 2 => {
-                            let a = self.value_expr(cx, &args[0])?;
-                            let b = self.value_expr(cx, &args[1])?;
+                            let a = format!("(call $as_seq {})", self.value_expr(cx, &args[0])?);
+                            let b = format!("(call $as_seq {})", self.value_expr(cx, &args[1])?);
                             return Ok(format!("(call $zip2 {a} {b})"));
                         }
                         "sum" if args.len() == 1 => {
-                            let seq = self.value_expr(cx, &args[0])?;
+                            let seq = format!("(call $as_seq {})", self.value_expr(cx, &args[0])?);
                             return Ok(format!("(call $py_sum {seq})"));
                         }
                         // sorted(seq) / sorted(seq, reverse=<bool>) /
@@ -9602,7 +9844,7 @@ impl Gen {
                         // is always a direct call, same shape as any other
                         // resolved call.
                         "sorted" if (1..=3).contains(&args.len()) => {
-                            let seq = self.value_expr(cx, &args[0])?;
+                            let seq = format!("(call $as_seq {})", self.value_expr(cx, &args[0])?);
                             let mut rev_arg: Option<&Expr> = None;
                             let mut key_arg: Option<&Expr> = None;
                             for a in &args[1..] {
@@ -9725,18 +9967,18 @@ impl Gen {
                             ));
                         }
                         "any" if args.len() == 1 => {
-                            let seq = self.value_expr(cx, &args[0])?;
+                            let seq = format!("(call $as_seq {})", self.value_expr(cx, &args[0])?);
                             return Ok(format!("(call $py_any {seq})"));
                         }
                         "all" if args.len() == 1 => {
-                            let seq = self.value_expr(cx, &args[0])?;
+                            let seq = format!("(call $as_seq {})", self.value_expr(cx, &args[0])?);
                             return Ok(format!("(call $py_all {seq})"));
                         }
                         // set() / set(iterable) (also the desugar target of set
                         // literals and set comprehensions).
                         "set" if args.len() <= 1 => {
                             let it = if args.len() == 1 {
-                                self.value_expr(cx, &args[0])?
+                                format!("(call $as_seq {})", self.value_expr(cx, &args[0])?)
                             } else {
                                 "(ref.null eq)".to_string()
                             };
@@ -9746,7 +9988,7 @@ impl Gen {
                         // materialize any iterable via the same len+index walk.
                         "list" | "tuple" if args.len() <= 1 => {
                             let it = if args.len() == 1 {
-                                self.value_expr(cx, &args[0])?
+                                format!("(call $as_seq {})", self.value_expr(cx, &args[0])?)
                             } else {
                                 "(ref.null eq)".to_string()
                             };
@@ -9775,7 +10017,7 @@ impl Gen {
                         // min/max: one iterable, or several positional args.
                         "min" | "max" if !args.is_empty() => {
                             let seq = if args.len() == 1 {
-                                self.value_expr(cx, &args[0])?
+                                format!("(call $as_seq {})", self.value_expr(cx, &args[0])?)
                             } else {
                                 self.list_of(cx, args)?
                             };

@@ -189,6 +189,31 @@ const TABLE: &[Kid] = &[
         "Check for a loop that keeps growing it.",
     ),
     kid(
+        &msg::STOP_ITERATION,
+        "There was nothing left to take with next().",
+        "Give next() a second value to use when the items run out: next(it, None).",
+    ),
+    kid(
+        &msg::TYPE_NOT_AN_ITERATOR,
+        "next() needs an iterator, and a {type} isn't one.",
+        "Make one first: it = iter(your_list), then next(it).",
+    ),
+    kid(
+        &msg::TYPE_OBJ_NOT_ITERABLE,
+        "A for loop can't go through a {type}.",
+        "Give the class an __iter__ method that returns iter(...) of a list.",
+    ),
+    kid(
+        &msg::ITER_NEEDS_EXCEPTIONS,
+        "This loop would only stop with an error, and p2w can't catch errors yet.",
+        "Have __iter__ return iter(...) of a list.",
+    ),
+    kid(
+        &msg::TYPE_ITER_NON_ITERATOR,
+        "__iter__ has to give back an iterator, and a {type} isn't one.",
+        "Return iter(...) of it: return iter(self.items).",
+    ),
+    kid(
         &msg::ROUND_OVERFLOW,
         "Rounding made this number too big to store.",
         "Round to fewer tens: a smaller negative number of places, like -2 instead of -308.",

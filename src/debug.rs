@@ -62,7 +62,46 @@ pub enum Value {
     /// table, the same reason `Value::Object` is `Rc`-shared, just simpler
     /// since nothing else can alias a given open handle.
     File(usize),
+    /// An iterator, `iter(x)`: the items it will give, and how many it has
+    /// given. Shared, so a loop and `next()` see the same position.
+    Iter(Rc<std::cell::RefCell<VmIter>>),
     None,
+}
+
+/// An iterator's state. The items are taken when it is made (the step
+/// debugger's for-each walks a snapshot too); `name` is CPython's type name.
+#[derive(Debug)]
+pub struct VmIter {
+    items: Vec<Value>,
+    pos: usize,
+    name: &'static str,
+}
+
+impl VmIter {
+    /// A fresh iterator over `items`, as a value.
+    fn value(items: Vec<Value>, name: &'static str) -> Value {
+        Value::Iter(Rc::new(std::cell::RefCell::new(VmIter {
+            items,
+            pos: 0,
+            name,
+        })))
+    }
+
+    /// The next item, if any, moving past it.
+    fn next(&mut self) -> Option<Value> {
+        let v = self.items.get(self.pos).cloned();
+        if v.is_some() {
+            self.pos += 1;
+        }
+        v
+    }
+
+    /// Everything not yet given, leaving it used up.
+    fn rest(&mut self) -> Vec<Value> {
+        let out = self.items[self.pos..].to_vec();
+        self.pos = self.items.len();
+        out
+    }
 }
 
 /// One open file's state. Lines keep their trailing `\n` (matching real
@@ -156,6 +195,7 @@ impl Value {
             Value::Dict(d) => !d.borrow().is_empty(),
             Value::Object(_) => true, // instances are truthy (CPython default)
             Value::File(_) => true,
+            Value::Iter(_) => true,
             Value::None => false,
         }
     }
@@ -183,6 +223,8 @@ impl Value {
             Value::Object(o) => obj(self)
                 .unwrap_or_else(|| format!("<{} object>", crate::modules::display_name(&o.class))),
             Value::File(_) => "<file object>".to_string(),
+            // CPython adds an address, which no program can rely on.
+            Value::Iter(it) => format!("<{} object>", it.borrow().name),
             Value::Int(n) => n.to_string(),
             // CPython-exact float repr (shortest round-trip + sci-notation
             // thresholds); Rust's own `{:?}` disagrees on 16-digit ties and
@@ -1827,6 +1869,7 @@ fn fill_msg(m: &crate::messages::Msg, vals: &[(&str, &str)]) -> String {
 fn type_label(v: &Value) -> String {
     match v {
         Value::Object(o) => crate::modules::display_name(&o.class).to_string(),
+        Value::Iter(it) => it.borrow().name.to_string(),
         _ => type_name(v).to_string(),
     }
 }
@@ -1879,6 +1922,7 @@ fn type_name(v: &Value) -> &'static str {
     match v {
         Value::Object(_) => "object",
         Value::File(_) => "file",
+        Value::Iter(it) => it.borrow().name,
         Value::Int(_) => "int",
         Value::Float(_) => "float",
         Value::Bool(_) => "bool",
@@ -2024,6 +2068,26 @@ enum Task {
     MethodOnName(String, String, usize),
     /// Pop the iterable value and start a for-each loop.
     ForEachSetup(String, Rc<Vec<Stmt>>),
+    /// Pop what an instance's __iter__ returned (the loop's own instance
+    /// underneath it is gone); it must be an iterator — then loop over it.
+    ForEachIterResult(String, Rc<Vec<Stmt>>, String),
+    /// A live for-each over an iterator: one item per pass, taken from the
+    /// shared iterator (so after a `break`, `next()` goes on from there).
+    ForEachIter {
+        var: String,
+        it: Value,
+        body: Rc<Vec<Stmt>>,
+    },
+    /// Pop what an instance's __iter__ returned for `iter(x)`; check it.
+    IterResult(String),
+    /// A builtin that walks an iterable got an instance at `pos`: pop what
+    /// its __iter__ returned, put its items there, and call `name` again.
+    IterArgThen {
+        name: String,
+        args: Vec<Value>,
+        pos: usize,
+        owner_type: String,
+    },
     /// A live for-each loop (also a break/continue marker).
     ForEachHead {
         var: String,
@@ -2073,7 +2137,10 @@ impl Task {
     fn is_loop(&self) -> bool {
         matches!(
             self,
-            Task::WhileHead(..) | Task::ForHead { .. } | Task::ForEachHead { .. }
+            Task::WhileHead(..)
+                | Task::ForHead { .. }
+                | Task::ForEachHead { .. }
+                | Task::ForEachIter { .. }
         )
     }
 }
@@ -2563,6 +2630,8 @@ impl Vm {
                             | "__mul__"
                             | "__eq__"
                             | "__ne__"
+                            | "__iter__"
+                            | "__next__"
                             | "__lt__"
                             | "__le__"
                             | "__gt__"
@@ -3024,7 +3093,27 @@ impl Vm {
                 }
             }
             Task::ForEachSetup(var, body) => {
-                let items = match self.pop_op()? {
+                let v = self.pop_op()?;
+                if let Value::Iter(_) = v {
+                    self.push_task(Task::ForEachIter { var, it: v, body });
+                    return Ok(());
+                }
+                if let Value::Object(o) = &v {
+                    let ty = type_label(&v);
+                    match self.resolve_method(&o.class, "__iter__") {
+                        Some((owner, _)) => {
+                            self.push_task(Task::ForEachIterResult(var, body, ty));
+                            return self.call_method_frame(
+                                &owner,
+                                "__iter__",
+                                v.clone(),
+                                Vec::new(),
+                            );
+                        }
+                        None => return Err(self.not_iterable(&v)),
+                    }
+                }
+                let items = match v {
                     Value::List(v) | Value::Set(v) => v.borrow().clone(),
                     Value::Tuple(v) => v,
                     Value::Str(s) => s.chars().map(|c| Value::Str(c.to_string())).collect(),
@@ -3042,6 +3131,46 @@ impl Vm {
                     idx: 0,
                     body,
                 });
+            }
+            Task::ForEachIterResult(var, body, ty) => {
+                let r = self.pop_op()?;
+                self.check_iterator(&r, &ty)?;
+                self.push_task(Task::ForEachIter { var, it: r, body });
+            }
+            Task::ForEachIter { var, it, body } => {
+                let next = match &it {
+                    Value::Iter(state) => state.borrow_mut().next(),
+                    _ => None,
+                };
+                if let Some(v) = next {
+                    self.set_var(var.clone(), v);
+                    self.push_task(Task::ForEachIter {
+                        var,
+                        it: it.clone(),
+                        body: body.clone(),
+                    });
+                    self.push_task(Task::Next(body, 0));
+                }
+            }
+            Task::IterResult(ty) => {
+                let r = self.pop_op()?;
+                self.check_iterator(&r, &ty)?;
+                self.push_op(r);
+            }
+            Task::IterArgThen {
+                name,
+                mut args,
+                pos,
+                owner_type,
+            } => {
+                let r = self.pop_op()?;
+                self.check_iterator(&r, &owner_type)?;
+                args[pos] = Value::list(to_elements(&r)?);
+                let argc = args.len();
+                for a in args {
+                    self.push_op(a);
+                }
+                self.do_call(&name, argc)?;
             }
             Task::ForEachHead {
                 var,
@@ -3586,6 +3715,89 @@ impl Vm {
             self.push_op(obj);
             return Ok(());
         }
+        // iter(x) / next(it[, default]).
+        if name == "iter" && args.len() == 1 {
+            let x = args.remove(0);
+            return match &x {
+                Value::Iter(_) => {
+                    self.push_op(x);
+                    Ok(())
+                }
+                Value::Object(o) => match self.resolve_method(&o.class, "__iter__") {
+                    Some((owner, _)) => {
+                        self.push_task(Task::IterResult(type_label(&x)));
+                        self.call_method_frame(&owner, "__iter__", x.clone(), Vec::new())
+                    }
+                    None => Err(self.not_iterable(&x)),
+                },
+                _ => {
+                    let name = match &x {
+                        Value::Tuple(_) => "tuple_iterator",
+                        Value::Str(_) => "str_ascii_iterator",
+                        Value::Dict(_) => "dict_keyiterator",
+                        Value::Set(_) => "set_iterator",
+                        _ => "list_iterator",
+                    };
+                    let items = to_elements(&x).map_err(|_| {
+                        fill_msg(
+                            &crate::messages::TYPE_FOR_NOT_ITERABLE,
+                            &[("type", &type_label(&x))],
+                        )
+                    })?;
+                    self.push_op(VmIter::value(items, name));
+                    Ok(())
+                }
+            };
+        }
+        if name == "next" && (1..=2).contains(&args.len()) {
+            let x = args[0].clone();
+            if let Value::Iter(state) = &x {
+                let v = state.borrow_mut().next();
+                return match (v, args.get(1)) {
+                    (Some(v), _) => {
+                        self.push_op(v);
+                        Ok(())
+                    }
+                    (None, Some(d)) => {
+                        self.push_op(d.clone());
+                        Ok(())
+                    }
+                    (None, None) => Err(crate::messages::STOP_ITERATION.text.to_string()),
+                };
+            }
+            if let Value::Object(o) = &x
+                && let Some((owner, _)) = self.resolve_method(&o.class, "__next__")
+            {
+                return self.call_method_frame(&owner, "__next__", x.clone(), Vec::new());
+            }
+            return Err(fill_msg(
+                &crate::messages::TYPE_NOT_AN_ITERATOR,
+                &[("type", &type_label(&x))],
+            ));
+        }
+        // A builtin that walks an iterable, handed an instance: its __iter__
+        // runs as a frame, then the call is made again with the items.
+        let walks: &[usize] = match name {
+            "list" | "tuple" | "set" | "sum" | "sorted" | "any" | "all" | "enumerate" => &[0],
+            "min" | "max" if args.len() == 1 => &[0],
+            "zip" => &[0, 1],
+            _ => &[],
+        };
+        for &pos in walks {
+            if let Some(x @ Value::Object(o)) = args.get(pos) {
+                let x = x.clone();
+                let Some((owner, _)) = self.resolve_method(&o.class, "__iter__") else {
+                    return Err(self.not_iterable(&x));
+                };
+                self.push_task(Task::IterArgThen {
+                    name: name.to_string(),
+                    args: args.clone(),
+                    pos,
+                    owner_type: type_label(&x),
+                });
+                return self.call_method_frame(&owner, "__iter__", x, Vec::new());
+            }
+        }
         // len()/str() on an instance dispatch __len__ / __str__-then-__repr__.
         if name == "len"
             && args.len() == 1
@@ -3904,6 +4116,43 @@ impl Vm {
         Ok(())
     }
 
+    /// Going through an instance with no __iter__: CPython's "not iterable",
+    /// or, when it has __next__ or __getitem__ (whose iteration ends with an
+    /// exception p2w can't catch yet), why it can't.
+    fn not_iterable(&self, v: &Value) -> String {
+        if let Value::Object(o) = v
+            && (self.resolve_method(&o.class, "__next__").is_some()
+                || self.resolve_method(&o.class, "__getitem__").is_some())
+        {
+            return fill_msg(
+                &crate::messages::ITER_NEEDS_EXCEPTIONS,
+                &[("type", &type_label(v))],
+            );
+        }
+        fill_msg(
+            &crate::messages::TYPE_OBJ_NOT_ITERABLE,
+            &[("type", &type_label(v))],
+        )
+    }
+
+    /// What an instance's __iter__ returned must be an iterator, as CPython
+    /// requires; an instance with __next__ could only end by StopIteration.
+    fn check_iterator(&self, r: &Value, owner_type: &str) -> Result<(), String> {
+        match r {
+            Value::Iter(_) => Ok(()),
+            Value::Object(o) if self.resolve_method(&o.class, "__next__").is_some() => {
+                Err(fill_msg(
+                    &crate::messages::ITER_NEEDS_EXCEPTIONS,
+                    &[("type", owner_type)],
+                ))
+            }
+            _ => Err(fill_msg(
+                &crate::messages::TYPE_ITER_NON_ITERATOR,
+                &[("type", &type_label(r))],
+            )),
+        }
+    }
+
     /// A container holding instances shows each one's __repr__, as in
     /// CPython: schedule ReprOf for each (in display order) and then
     /// AssembleRepr. False (nothing scheduled) for anything else.
@@ -4211,6 +4460,7 @@ fn check_set_elem(v: &Value) -> Result<(), String> {
 /// `set()`, `list()`, and `tuple()`.
 fn to_elements(v: &Value) -> Result<Vec<Value>, String> {
     match v {
+        Value::Iter(it) => Ok(it.borrow_mut().rest()),
         Value::List(x) | Value::Set(x) => Ok(x.borrow().clone()),
         Value::Tuple(x) => Ok(x.clone()),
         Value::Str(s) => Ok(s.chars().map(|c| Value::Str(c.to_string())).collect()),
@@ -4597,6 +4847,11 @@ fn builtin_extra(name: &str, args: &[Value]) -> Result<Option<Value>, String> {
             }
             acc
         }
+        // any()/all(): the truth of the items. An iterator handed in is used
+        // up entirely (to_elements), as on the other surfaces; CPython stops
+        // at the item that decides (docs/PYTHON_COMPAT.md, "Iteration").
+        ("any", [v]) => Value::Bool(to_elements(v)?.iter().any(Value::truthy)),
+        ("all", [v]) => Value::Bool(to_elements(v)?.iter().all(Value::truthy)),
         ("min", a) if !a.is_empty() => min_max_values(a, true)?,
         ("max", a) if !a.is_empty() => min_max_values(a, false)?,
         ("sorted", [v]) => sorted_values(v, false)?,
@@ -5487,6 +5742,19 @@ mod tests {
             vm_run(src),
             "[False, True, False] [True, True, False] [False, True, True] [False, False, True]\n\
              ne called\na non-empty list is true\nTrue True False\n"
+        );
+    }
+
+    /// Iteration without exceptions: iter() and next() on the built-in
+    /// sequences, an instance gone through via its __iter__, builtins that
+    /// walk iterables, and an iterator a `break` leaves part-used. CPython's
+    /// output, minus the address CPython puts in an iterator's repr.
+    #[test]
+    fn iteration_matches_cpython() {
+        let src = "class Rows:\n    def __init__(self, rows):\n        self.rows = rows\n\n    def __iter__(self):\n        return iter(self.rows)\n\n\nr = Rows([3, 1, 2])\nit = iter([10, 20, 30, 40])\nfor x in it:\n    if x == 20:\n        break\nprint(next(it), next(it), next(it, \"done\"))\ndoubled = []\nfor x in r:\n    doubled.append(x * 2)\nprint(doubled, sorted(r), min(r), max(r), sum(r))\nprint(list(enumerate(r)), list(zip(r, \"abc\")), any(r), all(r), set(r), tuple(r))\nprint(\"-\".join(iter([\"a\", \"b\"])), list(iter({\"k\": 1, \"j\": 2})), list(iter((1, 2))), list(iter(\"hi\")))\nd = iter({\"a\": 1})\nprint(next(d), next(d, None))\nprint(iter([1]), iter((1,)), iter(\"x\"), iter({}), iter({1}))\nprint(list(iter(iter([5]))), [iter([1])], str(iter({1})))\n";
+        assert_eq!(
+            vm_run(src),
+            "30 40 done\n[6, 2, 4] [1, 2, 3] 1 3 6\n[(0, 3), (1, 1), (2, 2)] [(3, 'a'), (1, 'b'), (2, 'c')] True True {1, 2, 3} (3, 1, 2)\na-b ['k', 'j'] [1, 2] ['h', 'i']\na None\n<list_iterator object> <tuple_iterator object> <str_ascii_iterator object> <dict_keyiterator object> <set_iterator object>\n[5] [<list_iterator object>] <set_iterator object>\n"
         );
     }
 

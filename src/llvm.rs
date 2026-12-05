@@ -192,6 +192,10 @@ declare i32 @p2w_sum(i32)
 declare i32 @p2w_min(i32)
 declare i32 @p2w_max(i32)
 declare i32 @p2w_sorted(i32, i32)
+declare i32 @p2w_next(i32, i32, i32)
+declare i32 @p2w_as_seq(i32)
+declare i32 @p2w_any(i32)
+declare i32 @p2w_all(i32)
 declare i32 @p2w_sorted_by_key(i32, i32)
 declare i32 @p2w_float_of(i32)
 declare i32 @p2w_range_list(i32, i32, i32)
@@ -291,6 +295,9 @@ pub fn emit_llvm_ir(stmts: &[Stmt]) -> Result<String, String> {
                         | "__setitem__"
                         | "__enter__"
                         | "__exit__"
+                        // Dispatched through the generated p2w_obj_iterop.
+                        | "__iter__"
+                        | "__next__"
                 ) || expected.is_some();
                 if m.name.starts_with("__") && m.name.ends_with("__") && !allowed_dunder {
                     return Err(format!(
@@ -869,6 +876,71 @@ fn emit_class_glue(classes: &ClassTable, dispatchers: &[(String, usize)]) -> (St
                 b.push_str(&format!("k{i}_{}:\n  br label %miss\n", checks.len()));
             }
             b.push_str("miss:\n  %t = call i32 @p2w_no_such_attribute()\n  ret i32 %t\n}\n");
+        }
+        defs.push_str(&b);
+        defs.push('\n');
+    }
+
+    // --- p2w_obj_iterop: iteration on an instance (the runtime's p2w_iter /
+    // p2w_next / p2w_as_seq). op 0 calls __iter__, op 1 __next__ (obj is
+    // BORROWED — retained for the method, which consumes self); ops 2, 3, 4
+    // answer whether the class has __next__, __getitem__, __iter__. ALWAYS
+    // defined — the runtime links against it.
+    {
+        let mut b = String::from("define i32 @p2w_obj_iterop(i32 %op, i32 %o) {\nentry:\n");
+        if classes.decls.is_empty() {
+            b.push_str("  ret i32 0\n}\n");
+        } else {
+            b.push_str("  %cid = call i32 @p2w_class_id(i32 %o)\n");
+            b.push_str(
+                "  switch i32 %op, label %no [ i32 0, label %op0 i32 1, label %op1 i32 2, label %op2 i32 3, label %op3 i32 4, label %op4 ]\n",
+            );
+            let owners = |m: &str| -> Vec<(usize, String)> {
+                classes
+                    .decls
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, d)| classes.resolve(&d.name, m).map(|(o, _)| (i, o)))
+                    .collect()
+            };
+            for (op, m) in [(0, "__iter__"), (1, "__next__")] {
+                let with = owners(m);
+                b.push_str(&format!("op{op}:\n"));
+                if with.is_empty() {
+                    b.push_str("  br label %no\n");
+                    continue;
+                }
+                let arms: Vec<String> = with
+                    .iter()
+                    .map(|(i, _)| format!("i32 {i}, label %c{op}_{i}"))
+                    .collect();
+                b.push_str(&format!(
+                    "  switch i32 %cid, label %no [ {} ]\n",
+                    arms.join(" ")
+                ));
+                for (i, owner) in &with {
+                    b.push_str(&format!(
+                        "c{op}_{i}:\n  call void @p2w_retain(i32 %o)\n  %r{op}_{i} = call i32 @m_{owner}_{m}(i32 %o)\n  ret i32 %r{op}_{i}\n"
+                    ));
+                }
+            }
+            for (op, m) in [(2, "__next__"), (3, "__getitem__"), (4, "__iter__")] {
+                let with = owners(m);
+                b.push_str(&format!("op{op}:\n"));
+                if with.is_empty() {
+                    b.push_str("  br label %no\n");
+                    continue;
+                }
+                let arms: Vec<String> = with
+                    .iter()
+                    .map(|(i, _)| format!("i32 {i}, label %yes"))
+                    .collect();
+                b.push_str(&format!(
+                    "  switch i32 %cid, label %no [ {} ]\n",
+                    arms.join(" ")
+                ));
+            }
+            b.push_str("yes:\n  ret i32 1\nno:\n  ret i32 0\n}\n");
         }
         defs.push_str(&b);
         defs.push('\n');
@@ -3542,7 +3614,7 @@ impl<'a> FuncEmitter<'a> {
                     let r = match args.len() {
                         0 => self.call_value("call i32 @p2w_set_new()"),
                         1 => {
-                            let (v, o) = self.expr_borrow(&args[0])?;
+                            let (v, o) = self.seq_arg(&args[0])?;
                             let r = self.call_value(&format!("call i32 @p2w_set_of(i32 {v})"));
                             self.release_if_owned(&v, o);
                             r
@@ -3561,7 +3633,7 @@ impl<'a> FuncEmitter<'a> {
                     let r = match args.len() {
                         0 => self.call_value(&format!("call i32 @{new_fn}()")),
                         1 => {
-                            let (v, o) = self.expr_borrow(&args[0])?;
+                            let (v, o) = self.seq_arg(&args[0])?;
                             let r = self.call_value(&format!("call i32 @{of_fn}(i32 {v})"));
                             self.release_if_owned(&v, o);
                             r
@@ -3642,8 +3714,36 @@ impl<'a> FuncEmitter<'a> {
                     self.release_if_owned(&v, o);
                     return Ok((r, Repr::Boxed));
                 }
-                if name == "sum" && args.len() == 1 {
+                // iter(x) / next(it[, default]): the runtime's iterator
+                // (p2w_iter is what a for loop walks, too).
+                if name == "iter" && args.len() == 1 {
                     let (v, o) = self.expr_borrow(&args[0])?;
+                    let r = self.call_value(&format!("call i32 @p2w_iter(i32 {v})"));
+                    self.release_if_owned(&v, o);
+                    return Ok((r, Repr::Boxed));
+                }
+                if name == "next" && (1..=2).contains(&args.len()) {
+                    let (v, o) = self.expr_borrow(&args[0])?;
+                    let (d, downed, has) = if args.len() == 2 {
+                        let (d, dow) = self.expr_borrow(&args[1])?;
+                        (d, dow, 1)
+                    } else {
+                        (self.call_value("call i32 @p2w_none()"), true, 0)
+                    };
+                    let r = self
+                        .call_value(&format!("call i32 @p2w_next(i32 {v}, i32 {d}, i32 {has})"));
+                    self.release_if_owned(&d, downed);
+                    self.release_if_owned(&v, o);
+                    return Ok((r, Repr::Boxed));
+                }
+                if (name == "any" || name == "all") && args.len() == 1 {
+                    let (v, o) = self.seq_arg(&args[0])?;
+                    let r = self.call_value(&format!("call i32 @p2w_{name}(i32 {v})"));
+                    self.release_if_owned(&v, o);
+                    return Ok((r, Repr::Boxed));
+                }
+                if name == "sum" && args.len() == 1 {
+                    let (v, o) = self.seq_arg(&args[0])?;
                     let r = self.call_value(&format!("call i32 @p2w_sum(i32 {v})"));
                     self.release_if_owned(&v, o);
                     return Ok((r, Repr::Boxed));
@@ -3671,7 +3771,7 @@ impl<'a> FuncEmitter<'a> {
                 }
                 // enumerate(iterable[, start]) — list of (index, element) tuples.
                 if name == "enumerate" && (1..=2).contains(&args.len()) {
-                    let (v, o) = self.expr_borrow(&args[0])?;
+                    let (v, o) = self.seq_arg(&args[0])?;
                     let start = if args.len() == 2 {
                         self.expr_int(&args[1])?
                     } else {
@@ -3684,8 +3784,8 @@ impl<'a> FuncEmitter<'a> {
                 }
                 // zip(a, b) — list of paired tuples, truncated to the shorter.
                 if name == "zip" && args.len() == 2 {
-                    let (a, ao) = self.expr_borrow(&args[0])?;
-                    let (b, bo) = self.expr_borrow(&args[1])?;
+                    let (a, ao) = self.seq_arg(&args[0])?;
+                    let (b, bo) = self.seq_arg(&args[1])?;
                     let r = self.call_value(&format!("call i32 @p2w_zip2(i32 {a}, i32 {b})"));
                     self.release_if_owned(&b, bo);
                     self.release_if_owned(&a, ao);
@@ -3769,7 +3869,7 @@ impl<'a> FuncEmitter<'a> {
                         }
                     }
                     let Some(key_expr) = key_arg else {
-                        let (v, o) = self.expr_borrow(&args[0])?;
+                        let (v, o) = self.seq_arg(&args[0])?;
                         let rev = match rev_arg {
                             Some(ve) => self.expr_borrow(ve)?,
                             None => (self.call_value("call i32 @p2w_none()"), true),
@@ -3884,7 +3984,7 @@ impl<'a> FuncEmitter<'a> {
                 if (name == "min" || name == "max") && !args.is_empty() {
                     let f = if name == "min" { "p2w_min" } else { "p2w_max" };
                     let r = if args.len() == 1 {
-                        let (v, o) = self.expr_borrow(&args[0])?;
+                        let (v, o) = self.seq_arg(&args[0])?;
                         let r = self.call_value(&format!("call i32 @{f}(i32 {v})"));
                         self.release_if_owned(&v, o);
                         r
@@ -4495,6 +4595,16 @@ impl<'a> FuncEmitter<'a> {
 
     /// Evaluate an expression to a boxed tagged-`i32` value — the representation
     /// every runtime ABI call expects. Coerces unboxed reprs at the boundary.
+    /// An argument a builtin walks as an iterable (list, sum, sorted, ...):
+    /// an iterator's or instance's items as a fresh list (p2w_as_seq), so the
+    /// builtin sees a container. Always OWNED (the caller releases it).
+    fn seq_arg(&mut self, e: &Expr) -> Result<(String, bool), String> {
+        let (v, o) = self.expr_borrow(e)?;
+        let s = self.call_value(&format!("call i32 @p2w_as_seq(i32 {v})"));
+        self.release_if_owned(&v, o);
+        Ok((s, true))
+    }
+
     fn expr(&mut self, e: &Expr) -> Result<String, String> {
         let (op, repr) = self.expr_typed(e)?;
         Ok(self.as_boxed(op, repr))

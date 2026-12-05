@@ -100,6 +100,29 @@ Differences:
   A bare `e` with no exponent digits isn't consumed, so `1else` still reads as
   `1`, `else`.
 
+## Iteration (since 2026-12-05)
+
+- **`iter()`, `next()`, and `for` over an instance work without exceptions.**
+  An instance is gone through via its `__iter__`, which must return an
+  iterator as CPython requires (`return iter(self.rows)`); `iter()` of a
+  list, tuple, str, dict or set gives one, and a `for` loop uses it up
+  lazily, so after a `break`, `next(it)` goes on from there. `next(it)` with
+  nothing left is CPython's `StopIteration` (`next(it, default)` gives the
+  default). Builtins that walk an iterable (`list`, `sum`, `sorted`, `min`,
+  `max`, `any`, `all`, `enumerate`, `zip`, `set`, `tuple`, `str.join`) take
+  instances and iterators too.
+- **What waits for exceptions** (SUBSET_POLICY.md, under review): a class
+  whose own `__next__` ends the loop by raising `StopIteration`, and a class
+  with only `__getitem__` (Python goes through it until `IndexError`). Each is
+  refused with that reason, not run wrongly. One call `next(obj)` of an
+  instance's `__next__` works.
+- **A builtin uses up the whole iterator** it is handed. `any(it)` and
+  `all(it)` therefore take every remaining item, where CPython stops at the
+  one that decides; `next(it)` afterwards differs. (`list`, `sum`, `sorted`
+  and the rest use everything in CPython too.)
+- **An iterator's repr has no address**: `<list_iterator object>`, where
+  CPython writes `<list_iterator object at 0x…>`.
+
 ## Reference cycles (native backend only)
 
 Memory is managed by precise reference counting with no garbage collector, so a
