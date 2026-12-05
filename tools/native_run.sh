@@ -542,6 +542,10 @@ run_case fmt_types 'x = 0.000123456\nprint(f"{x:.3e}", f"{x:g}", f"{x:E}", f"{6.
 run_case import_alias 'import math as m\nfrom math import sqrt as root, pi\nfrom units import mm as millimetres\nprint(m.sqrt(2.0), m.pi == pi, root(16.0))\nprint(millimetres(5))\n' '1.4142135623730951 True 4.0\n5.0 mm' || fails=$((fails+1))
 # obj[1:3] and obj[i, 1:3] hand __getitem__ a slice (the spliced class).
 run_case getitem_slices 'class G:\n    def __getitem__(self, key):\n        return key\n\ng = G()\nprint(g[1:3], g[::-1], g[0, 2:])\nk = g[:4]\nprint(isinstance(k, slice), k.stop, k.indices(10), slice(3))\nprint([1, 2, 3][None:2])\n' 'slice(1, 3, None) slice(None, None, -1) (0, slice(2, None, None))\nTrue 4 (0, 4, 1) slice(None, 3, None)\n[1, 2]' || fails=$((fails+1))
+# print evaluates every argument before writing any, as CPython does.
+run_case print_order 'l = [1, 2, 3]\nprint(l, l.pop())\nx = [9]\n\ndef rebind():\n    global x\n    x = [7]\n    return 0\n\nprint(x, rebind(), x)\n' '[1, 2] 3\n[9] 0 [7]' || fails=$((fails+1))
+# A comparison's value is the dunder's; comparisons reflect; __ne__ dispatches.
+run_case cmp_dunders 'class V:\n    def __init__(self, xs):\n        self.xs = xs\n\n    def __eq__(self, other):\n        return [x == other for x in self.xs]\n\n    def __gt__(self, other):\n        return [x > other for x in self.xs]\n\n\nclass N:\n    def __ne__(self, other):\n        return "ne"\n\n\nv = V([1, 2, 3])\nprint(v == 2, 2 < v, N() != 5, v != 2)\n' '[False, True, False] [False, False, True] ne False' || fails=$((fails+1))
 run_case fmt_width 'n = 42\nprint(f"{n:5d}|")\nprint(f"{7:04d}")\nprint(f"{5:^5d}|")\n' '   42|\n0007\n  5  |' || fails=$((fails+1))
 run_case fmt_str 's = "hi"\nprint(f"[{s:>5}]")\nprint(f"[{s:5}]")\n' '[   hi]\n[hi   ]' || fails=$((fails+1))
 run_case set_sorted_display 'print({3, 1, 2})\nprint({2.5, 1, 3})\n' '{1, 2, 3}\n{1, 2.5, 3}' || fails=$((fails+1))

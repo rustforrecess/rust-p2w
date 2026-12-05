@@ -534,17 +534,24 @@ const DUNDER_OPS: &[(&str, i32, usize)] = &[
     ("__truediv__", 10, 2),
     ("__neg__", 11, 1),
     ("__matmul__", 12, 2),
+    ("__ne__", 13, 2),
 ];
 
 /// Reflected operators: `2 * v` with no `int.__mul__(v)` runs `v.__rmul__(2)`.
 /// (forward op code, reflected name). Tried when the LEFT operand's class has
-/// no forward dunder.
+/// no forward dunder. Comparisons reflect into each other, as in CPython:
+/// `2 < v` with no `int.__lt__(v)` is `v.__gt__(2)`, and `!=` into `__ne__`.
 const REFLECTED_OPS: &[(i32, &str)] = &[
     (0, "__radd__"),
     (1, "__rsub__"),
     (2, "__rmul__"),
     (10, "__rtruediv__"),
     (12, "__rmatmul__"),
+    (4, "__gt__"),
+    (5, "__ge__"),
+    (6, "__lt__"),
+    (7, "__le__"),
+    (13, "__ne__"),
 ];
 
 /// The required parameter count (incl. self) for a dispatched operator
@@ -934,7 +941,14 @@ fn emit_class_glue(classes: &ClassTable, dispatchers: &[(String, usize)]) -> (St
             // Arithmetic (+ - * / and unary -) falls back to the shared
             // "expected a number" message; the rest keep `bad`.
             let arithmetic = matches!(*code, 0 | 1 | 2 | 10 | 11);
-            let fallback = if *code == 12 { "badmat" } else { "badnum" };
+            // `!=` with no __ne__ on either side is `not (a == b)`, CPython's
+            // default; other comparisons keep the unsupported-operand trap.
+            let fallback = match *code {
+                12 => "badmat",
+                13 => "nefromeq",
+                0 | 1 | 2 | 10 | 11 => "badnum",
+                _ => "bad",
+            };
             let miss = if is_eq {
                 format!("refl{code}")
             } else if reflected.is_some() {
@@ -1029,6 +1043,12 @@ fn emit_class_glue(classes: &ClassTable, dispatchers: &[(String, usize)]) -> (St
         );
         b.push_str(
             "badmat:\n  %tm = call i32 @p2w_matmul_unsupported(i32 %a, i32 %b)\n  ret i32 %tm\n",
+        );
+        b.push_str(
+            "nefromeq:\n  %eqv = call i32 @p2w_obj_op(i32 3, i32 %a, i32 %b)\n  \
+             %eqt = call i1 @p2w_truthy(i32 %eqv)\n  call void @p2w_release(i32 %eqv)\n  \
+             %net = xor i1 %eqt, true\n  %ne32 = zext i1 %net to i32\n  \
+             %neb = call i32 @p2w_bool(i32 %ne32)\n  ret i32 %neb\n",
         );
         b.push_str("bad:\n  %t = call i32 @p2w_unsupported_operand()\n  ret i32 %t\n}\n");
     }
@@ -2923,13 +2943,22 @@ impl<'a> FuncEmitter<'a> {
             self.release_if_owned(&v, o);
             return Ok(());
         }
-        for (i, arg) in args.iter().enumerate() {
+        // CPython evaluates every argument before it writes anything:
+        // `print(xs, xs.pop())` shows the list after the pop. Each is held
+        // OWNED until written: a later argument may rebind a variable an
+        // earlier one would only have borrowed, and free its value.
+        let mut values = Vec::with_capacity(args.len());
+        for arg in args {
+            values.push(self.expr(arg)?);
+        }
+        for (i, v) in values.iter().enumerate() {
             if i > 0 {
                 self.line("call void @p2w_write_char(i32 32)"); // separator space
             }
-            let (v, o) = self.expr_borrow(arg)?;
             self.line(&format!("call void @p2w_write(i32 {v})"));
-            self.release_if_owned(&v, o);
+        }
+        for v in &values {
+            self.release(v);
         }
         self.line("call void @p2w_write_char(i32 10)"); // trailing newline
         Ok(())

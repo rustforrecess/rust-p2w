@@ -1693,12 +1693,23 @@ pub extern "C" fn p2w_ge(a: Value, b: Value) -> Value {
     compare(a, b, |x, y| x >= y, |x, y| x >= y)
 }
 
+/// `a == b` as a value: an instance's __eq__ answers with whatever it
+/// returns (NumPy's is an array), as in CPython. `in` and dict keys only
+/// need its truth (`value_eq`).
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_eq(a: Value, b: Value) -> Value {
+    if is_obj(a) || is_obj(b) {
+        return unsafe { p2w_obj_op(OP_EQ, a, b) };
+    }
     make_bool(value_eq(a, b))
 }
+/// `a != b`: __ne__ (direct, then reflected), else `not (a == b)` — the
+/// generated dispatch's fallback, CPython's default.
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_ne(a: Value, b: Value) -> Value {
+    if is_obj(a) || is_obj(b) {
+        return unsafe { p2w_obj_op(OP_NE, a, b) };
+    }
     make_bool(!value_eq(a, b))
 }
 
@@ -2265,6 +2276,7 @@ const OP_GETITEM: i32 = 9;
 const OP_TRUEDIV: i32 = 10;
 const OP_NEG: i32 = 11;
 const OP_MATMUL: i32 = 12;
+const OP_NE: i32 = 13;
 
 /// A fresh instance of class `class_id` with `slots` value slots and
 /// `floats` float fields, all unset. Layout:

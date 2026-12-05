@@ -4414,6 +4414,90 @@ fn runtime_helpers(uses_math: bool) -> Vec<Func> {
         body: b,
     });
 
+    // $cmp_value / $cmp_cond: a comparison with an instance on either side,
+    // as CPython runs it. op: 0 ==, 1 !=, 2 <, 3 <=, 4 >, 5 >=. The left
+    // operand's dunder answers first, then the right operand's reflected
+    // one (`2 < v` is `v.__gt__(2)`), and its result is the VALUE of the
+    // comparison, whatever it is (NumPy's `==` returns an array). With
+    // neither, `==`/`!=` fall to $py_eq (identity for instances; `!=` is
+    // `not ==`, CPython's default) and the ordering ones to their helpers.
+    // $cmp_cond is the same in a condition: the result's truth, and no
+    // boxing at all when neither side is an instance.
+    let cmp_ops: [(&str, &str, &str); 6] = [
+        (
+            "__eq__",
+            "__eq__",
+            "(call $py_eq (local.get $a) (local.get $b))",
+        ),
+        (
+            "__ne__",
+            "__ne__",
+            "(i32.eqz (call $py_eq (local.get $a) (local.get $b)))",
+        ),
+        (
+            "__lt__",
+            "__gt__",
+            "(call $py_lt (local.get $a) (local.get $b))",
+        ),
+        (
+            "__le__",
+            "__ge__",
+            "(call $py_le (local.get $a) (local.get $b))",
+        ),
+        (
+            "__gt__",
+            "__lt__",
+            "(call $py_gt (local.get $a) (local.get $b))",
+        ),
+        (
+            "__ge__",
+            "__le__",
+            "(call $py_ge (local.get $a) (local.get $b))",
+        ),
+    ];
+    let mut b = Body::new();
+    b.push("(if (i32.or (ref.test (ref $OBJECT) (local.get $a)) (ref.test (ref $OBJECT) (local.get $b)))");
+    b.push_in(1, "(then");
+    for (k, (fwd, rev, _)) in cmp_ops.iter().enumerate() {
+        let (f, r) = (str_lit(fwd), str_lit(rev));
+        b.push_in(
+            2,
+            format!(
+                "(if (i32.eq (local.get $op) (i32.const {k})) (then \
+                 (if (call $obj_has (local.get $a) {f}) (then (return (call $obj_call1 (local.get $a) (local.get $b) {f})))) \
+                 (if (call $obj_has (local.get $b) {r}) (then (return (call $obj_call1 (local.get $b) (local.get $a) {r}))))))"
+            ),
+        );
+    }
+    b.push_in(1, "))");
+    b.push("(call $bool (call $cmp_plain (local.get $a) (local.get $b) (local.get $op)))");
+    fs.push(Func {
+        signature: "(func $cmp_value (param $a (ref null any)) (param $b (ref null any)) (param $op i32) (result (ref null any))".into(),
+        locals: vec![],
+        body: b,
+    });
+    let mut b = Body::new();
+    for (k, (_, _, plain)) in cmp_ops.iter().enumerate() {
+        b.push(format!(
+            "(if (i32.eq (local.get $op) (i32.const {k})) (then (return {plain})))"
+        ));
+    }
+    b.push("(unreachable)");
+    fs.push(Func {
+        signature: "(func $cmp_plain (param $a (ref null any)) (param $b (ref null any)) (param $op i32) (result i32)".into(),
+        locals: vec![],
+        body: b,
+    });
+    let mut b = Body::new();
+    b.push("(if (i32.or (ref.test (ref $OBJECT) (local.get $a)) (ref.test (ref $OBJECT) (local.get $b)))");
+    b.push_in(1, "(then (return (call $truthy (call $cmp_value (local.get $a) (local.get $b) (local.get $op))))))");
+    b.push("(call $cmp_plain (local.get $a) (local.get $b) (local.get $op))");
+    fs.push(Func {
+        signature: "(func $cmp_cond (param $a (ref null any)) (param $b (ref null any)) (param $op i32) (result i32)".into(),
+        locals: vec![],
+        body: b,
+    });
+
     // $py_eq: Python `==` — a custom __eq__ (left, then reflected right);
     // otherwise objects compare by identity. None only equals None; strings
     // by value, string-vs-number is False; numbers (ints, bools as 1/0,
@@ -7210,11 +7294,35 @@ impl Gen {
     }
 
     fn gen_print(&mut self, cx: &mut FuncCx, args: &[Expr], out: &mut Body) -> Result<()> {
-        for (idx, arg) in args.iter().enumerate() {
+        // CPython evaluates every argument before it writes anything:
+        // `print(xs, xs.pop())` shows the list after the pop. So with more
+        // than one argument, each non-literal one is evaluated into a local
+        // first, in order, and only then written.
+        let mut values = Vec::with_capacity(args.len());
+        for arg in args {
+            self.type_of(cx, arg)?; // surface literal-misuse errors
+            // A literal has no effects to order, so it needs no local.
+            let literal = matches!(
+                arg.kind,
+                ExprKind::Str(_)
+                    | ExprKind::Int(_)
+                    | ExprKind::Float(_)
+                    | ExprKind::Bool(_)
+                    | ExprKind::NoneLit
+            );
+            if literal || args.len() == 1 {
+                values.push(None);
+            } else {
+                let v = self.value_expr(cx, arg)?;
+                let t = cx.scratch_local(VAL);
+                out.push(format!("(local.set ${t} {v})"));
+                values.push(Some(format!("(local.get ${t})")));
+            }
+        }
+        for (idx, (arg, value)) in args.iter().zip(values).enumerate() {
             if idx > 0 {
                 emit_char(out, b' ');
             }
-            self.type_of(cx, arg)?; // surface literal-misuse errors
             if let ExprKind::Str(s) = &arg.kind {
                 // Literal fast path: the interned literal goes out in ONE
                 // write_str call. (This used to emit write_char per BYTE,
@@ -7222,7 +7330,10 @@ impl Gen {
                 // started decoding UTF-16 code units.)
                 out.push(format!("(call $write_str (call $unwrap {}))", str_lit(s)));
             } else {
-                let v = self.value_expr(cx, arg)?;
+                let v = match value {
+                    Some(local) => local,
+                    None => self.value_expr(cx, arg)?,
+                };
                 out.push(format!("(call $print_value {v})"));
             }
         }
@@ -8555,15 +8666,15 @@ impl Gen {
                 let rhs = self.value_expr(cx, b)?;
                 Ok(format!("(call $py_add {lhs} {rhs})"))
             }
-            ExprKind::Bin(BinOp::Eq, a, b) => {
+            ExprKind::Bin(op @ (BinOp::Eq | BinOp::Ne), a, b) => {
+                // The comparison's value: an instance's dunder answers with
+                // whatever it returns ($cmp_value).
                 let lhs = self.value_expr(cx, a)?;
                 let rhs = self.value_expr(cx, b)?;
-                Ok(format!("(call $bool (call $py_eq {lhs} {rhs}))"))
-            }
-            ExprKind::Bin(BinOp::Ne, a, b) => {
-                let lhs = self.value_expr(cx, a)?;
-                let rhs = self.value_expr(cx, b)?;
-                Ok(format!("(call $bool (i32.eqz (call $py_eq {lhs} {rhs})))"))
+                Ok(format!(
+                    "(call $cmp_value {lhs} {rhs} (i32.const {}))",
+                    cmp_code(*op)
+                ))
             }
             ExprKind::Bin(BinOp::In, a, b) => {
                 let item = self.value_expr(cx, a)?;
@@ -8673,8 +8784,11 @@ impl Gen {
                 // to an f64 compare (exact for every i32) for plain numbers.
                 let lhs = self.value_expr(cx, a)?;
                 let rhs = self.value_expr(cx, b)?;
-                let helper = cmp_helper(*op).expect("handled above");
-                Ok(format!("(call $bool (call {helper} {lhs} {rhs}))"))
+                cmp_helper(*op).expect("handled above");
+                Ok(format!(
+                    "(call $cmp_value {lhs} {rhs} (i32.const {}))",
+                    cmp_code(*op)
+                ))
             }
             ExprKind::Str(s) => Ok(str_lit(s)),
             ExprKind::List(elems) => {
@@ -10176,15 +10290,20 @@ impl Gen {
             {
                 Ok(self.scalar_cmp(cx, *op, a, b).unwrap())
             }
-            ExprKind::Bin(BinOp::Eq, a, b) => {
+            // In a condition, a comparison is the truth of its value: with an
+            // instance on either side, the dunder (or reflected one) runs and
+            // its result is tested ($cmp_cond); without, no boxing.
+            ExprKind::Bin(
+                op @ (BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge),
+                a,
+                b,
+            ) => {
                 let lhs = self.value_expr(cx, a)?;
                 let rhs = self.value_expr(cx, b)?;
-                Ok(format!("(call $py_eq {lhs} {rhs})"))
-            }
-            ExprKind::Bin(BinOp::Ne, a, b) => {
-                let lhs = self.value_expr(cx, a)?;
-                let rhs = self.value_expr(cx, b)?;
-                Ok(format!("(i32.eqz (call $py_eq {lhs} {rhs}))"))
+                Ok(format!(
+                    "(call $cmp_cond {lhs} {rhs} (i32.const {}))",
+                    cmp_code(*op)
+                ))
             }
             ExprKind::Bin(BinOp::In, a, b) => {
                 let item = self.value_expr(cx, a)?;
@@ -10195,11 +10314,6 @@ impl Gen {
                 let item = self.value_expr(cx, a)?;
                 let cont = self.value_expr(cx, b)?;
                 Ok(format!("(i32.eqz (call $py_in {item} {cont}))"))
-            }
-            ExprKind::Bin(op, a, b) if cmp_helper(*op).is_some() => {
-                let lhs = self.value_expr(cx, a)?;
-                let rhs = self.value_expr(cx, b)?;
-                Ok(format!("(call {} {lhs} {rhs})", cmp_helper(*op).unwrap()))
             }
             _ => {
                 // A provably-Int expression is truthy iff nonzero — no boxing.
@@ -10428,6 +10542,19 @@ impl Gen {
             }
             _ => None,
         }
+    }
+}
+
+/// A comparison's code for `$cmp_value` / `$cmp_cond`.
+fn cmp_code(op: BinOp) -> i32 {
+    match op {
+        BinOp::Eq => 0,
+        BinOp::Ne => 1,
+        BinOp::Lt => 2,
+        BinOp::Le => 3,
+        BinOp::Gt => 4,
+        BinOp::Ge => 5,
+        _ => unreachable!("not a comparison"),
     }
 }
 

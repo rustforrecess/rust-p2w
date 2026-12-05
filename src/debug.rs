@@ -2526,6 +2526,7 @@ impl Vm {
                             | "__sub__"
                             | "__mul__"
                             | "__eq__"
+                            | "__ne__"
                             | "__lt__"
                             | "__le__"
                             | "__gt__"
@@ -3857,6 +3858,20 @@ impl Vm {
         };
         if matches!(op, BinOp::Eq | BinOp::Ne) {
             if matches!(op, BinOp::Ne) {
+                // `!=`: __ne__ (direct, then reflected) answers with its own
+                // value; with neither, it is `not (a == b)`, CPython's default.
+                for (recv, other) in [(&l, &r), (&r, &l)] {
+                    if let Value::Object(o) = recv
+                        && let Some((owner, _)) = self.resolve_method(&o.class, "__ne__")
+                    {
+                        return self.call_method_frame(
+                            &owner,
+                            "__ne__",
+                            recv.clone(),
+                            vec![other.clone()],
+                        );
+                    }
+                }
                 self.push_task(Task::Unary(UnOp::Not));
             }
             if let Value::Object(o) = &l
@@ -3889,6 +3904,11 @@ impl Vm {
             BinOp::Mul => Some("__rmul__"),
             BinOp::Div => Some("__rtruediv__"),
             BinOp::MatMul => Some("__rmatmul__"),
+            // Comparisons reflect into each other: `2 < v` is v.__gt__(2).
+            BinOp::Lt => Some("__gt__"),
+            BinOp::Le => Some("__ge__"),
+            BinOp::Gt => Some("__lt__"),
+            BinOp::Ge => Some("__le__"),
             _ => None,
         };
         if let (Some(rname), Value::Object(o)) = (reflected, &r)
@@ -5306,6 +5326,44 @@ mod tests {
     #[test]
     fn steps_assignment_and_print() {
         assert_eq!(run_to_end("x = 5\nprint(x)\n"), "5\n");
+    }
+
+    /// A comparison's value is whatever the dunder returns (NumPy's `==` is
+    /// an array), the right operand's reflected dunder answers when the
+    /// left has none (`2 < v` is `v.__gt__(2)`), and `__ne__` runs for `!=`.
+    #[test]
+    fn comparisons_return_the_dunders_value() {
+        let src = "class V:\n    def __init__(self, xs):\n        self.xs = xs\n\
+                   \x20   def __eq__(self, other):\n        out = []
+        for x in self.xs:
+            out.append(x == other)
+        return out\n\
+                   \x20   def __lt__(self, other):\n        out = []
+        for x in self.xs:
+            out.append(x < other)
+        return out\n\
+                   \x20   def __gt__(self, other):\n        out = []
+        for x in self.xs:
+            out.append(x > other)
+        return out\n\
+                   class N:\n    def __ne__(self, other):\n        return \"ne called\"\n\
+                   v = V([1, 2, 3])\nprint(v == 2, v < 3, v > 1, 2 < v)\nprint(N() != 5)\n\
+                   if v == 2:\n    print(\"a non-empty list is true\")\nprint(5 == 5, \"a\" < \"b\", 2 >= 3)\n";
+        assert_eq!(
+            vm_run(src),
+            "[False, True, False] [True, True, False] [False, True, True] [False, False, True]\n\
+             ne called\na non-empty list is true\nTrue True False\n"
+        );
+    }
+
+    /// print evaluates every argument before writing any, as CPython does:
+    /// the list shows after the pop.
+    #[test]
+    fn print_evaluates_all_arguments_first() {
+        assert_eq!(
+            vm_run("l = [1, 2, 3]\nprint(l, l.pop())\nx = [5]\nprint(x, x.append(6), x)\n"),
+            "[1, 2] 3\n[5, 6] None [5, 6]\n"
+        );
     }
 
     /// `obj[1:3]` and `obj[i, 1:3]` hand __getitem__ a `slice`, as in CPython
