@@ -1,0 +1,4 @@
+[toolchain]
+# Espressif's Rust with the Xtensa backend (installed by `espup`); stock
+# rustc and LLVM can't build for the ESP32-S3 yet.
+channel = "esp"

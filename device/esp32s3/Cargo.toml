@@ -1,0 +1,26 @@
+[package]
+name = "p2w-esp32s3"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Board layer for p2w programs on the ESP32-S3 (Seeed XIAO ESP32S3): serial over the chip's USB, the every() scheduler, the temperature sensor; links the p2w runtime and one compiled program."
+publish = false
+
+# Not part of the rust-p2w crate's build: this one needs Espressif's Xtensa
+# toolchain (`espup install --targets esp32s3`, the "esp" channel; see
+# rust-toolchain.toml) and is built by tools/esp32s3_build.sh.
+
+[dependencies]
+esp-hal = { version = "1", features = ["esp32s3", "unstable"] }
+esp-bootloader-esp-idf = { version = "0.6", features = ["esp32s3"] }
+critical-section = "1"
+embedded-io = "0.6"
+# The p2w runtime (no_std), linked as an ordinary Rust dependency so its
+# `core` is the board's own; it also supplies the panic handler.
+p2w-rt = { path = "../../runtime" }
+
+[profile.release]
+opt-level = "s"
+debug = 2
+lto = "fat"
+codegen-units = 1

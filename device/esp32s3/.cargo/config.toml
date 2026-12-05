@@ -1,0 +1,15 @@
+[build]
+target = "xtensa-esp32s3-none-elf"
+
+[target.xtensa-esp32s3-none-elf]
+runner = "espflash flash --monitor"
+rustflags = [
+  # esp-hal's linker script, and no C start-up files (esp-hal starts the
+  # chip; the board layer calls the program).
+  "-C", "link-arg=-Tlinkall.x",
+  "-C", "link-arg=-nostartfiles",
+]
+
+[unstable]
+# The Xtensa targets ship without a prebuilt `core`.
+build-std = ["core"]

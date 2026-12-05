@@ -218,6 +218,35 @@ schematic v1.0; the NuttX and Zephyr board docs). `P2W_BOARD=xiao-rp2350
 tools/pico_build.sh` builds every test program for it. All link; they have
 NOT been run on a XIAO yet.
 
+## ESP32-S3: Seeed XIAO ESP32S3 (2026-12-05)
+
+The same IR, a different board layer. The S3's cores are Xtensa, which stock
+rustc and LLVM can't target yet, so this board uses Espressif's toolchain
+(`cargo install espup espflash --locked`, then
+`espup install --targets esp32s3 --extended-llvm`; the extended LLVM is what
+brings `clang`). `tools/esp32s3_build.sh program.py [--flash]`:
+
+1. emits the program's LLVM IR, the same the host run-oracle checks;
+2. compiles it with Espressif's clang (`--target=xtensa-esp-elf
+   -mcpu=esp32s3`) and renames its `main` to `p2w_program_main`;
+3. links it with `device/esp32s3`, a small Rust crate on esp-hal that is the
+   counterpart of `boot.c`: `p2w_putc`/`p2w_getc` over the chip's own USB
+   serial device (the XIAO's USB-C port is the console, no adapter), the
+   hardware random seed, `every()` and its scheduler and the robot
+   stand-ins (boot.c's rules), then the program, then the scheduler;
+4. makes the flash image with `espflash save-image`, or flashes it and opens
+   the console with `--flash`.
+
+The runtime is linked as an ordinary Rust dependency, so it is linked whole
+(not object by object as beside boot.c); the board therefore also provides
+stubs for the file functions a board doesn't have.
+
+Not yet: `read_temperature()` stops with "isn't on the ESP32-S3 board yet".
+esp-hal has no temperature-sensor driver for the S3 (`tsens` is built only
+for chips with `soc_has_tsens`), and a raw read needs Espressif's
+calibration. Programs build to images of about 100-140 KB; none has run on a
+board yet.
+
 ## Debugger
 Reuses the `Vm`-shaped `DebugAdapter` surface from `DEBUGGER_ARCHITECTURE.md`:
 - **USB stub** (no probe): the backend emits a `__step(line)` call per statement;
