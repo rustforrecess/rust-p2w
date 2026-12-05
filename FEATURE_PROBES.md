@@ -21,7 +21,7 @@ See `UPSTREAM_GAP.md` for what these gaps mean and which of upstream p2w's desig
 | `del name` | `del` removes an item like `del xs[0]` or `del d[key]` — deleting a whole variab… |
 | `for ... else` | expected a value, found the end of the line |
 | `while ... else` | expected a value, found the end of the line |
-| `decorator` | decorators (an `@name` line above a `def`) aren't supported yet: call the functi… |
+| `decorator` | decorators (an `@name` line above a `def`) aren't supported yet, except `@proper… |
 | `*args` | expected a parameter name, found Star |
 | `**kwargs` | expected a parameter name, found DoubleStar |
 | `multiple inheritance` | multiple inheritance isn't supported — one base class only |

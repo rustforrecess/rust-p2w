@@ -5490,6 +5490,19 @@ mod tests {
         );
     }
 
+    /// `@property` reads as an attribute, stepping into the method as in
+    /// CPython (inheritance and chaining included).
+    #[test]
+    fn properties_read_as_attributes() {
+        let src = "class Mat:\n    def __init__(self, rows):\n        self.rows = rows\n\
+                   \x20   @property\n    def shape(self):\n        return (len(self.rows), len(self.rows[0]))\n\
+                   \x20   @property\n    def first(self):\n        return Mat([self.rows[0]])\n\
+                   class Sq(Mat):\n    @property\n    def size(self):\n        return self.shape[0]\n\
+                   a = Mat([[1, 2, 3], [4, 5, 6]])\nprint(a.shape, a.first.shape, a.shape[0] * 2)\n\
+                   print(Sq([[1, 2], [3, 4]]).size)\n";
+        assert_eq!(vm_run(src), "(2, 3) (1, 3) 4\n2\n");
+    }
+
     /// Format specs work in the step debugger, the same text as Run and
     /// CPython: every float type from the exact value, widths and fills.
     #[test]

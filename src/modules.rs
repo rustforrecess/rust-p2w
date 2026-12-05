@@ -441,6 +441,170 @@ fn normalise_slice_calls(stmts: &mut [Stmt]) -> Result<(), CompileError> {
     err.map_or(Ok(()), Err)
 }
 
+/// `@property` methods, read as attributes. Every read `obj.name` of a
+/// property's name becomes the method call `obj.name()`, which every
+/// backend already dispatches on the object's class at run time; the
+/// property itself stays an ordinary method. As in CPython (without a
+/// setter), assigning to a property is refused, and so is calling one.
+///
+/// The rewrite goes by NAME, since an object's class isn't known here: so
+/// a name that is a property in one class may not also be an ordinary
+/// method, class variable or attribute in another. That case is refused
+/// with its own message rather than guessed at.
+pub fn lower_properties(program: &mut [Stmt]) -> Result<(), CompileError> {
+    let mut props: BTreeMap<String, String> = BTreeMap::new();
+    let mut plain: BTreeMap<String, String> = BTreeMap::new();
+    for s in program.iter() {
+        if let StmtKind::ClassDef {
+            name,
+            methods,
+            class_vars,
+            ..
+        } = &s.kind
+        {
+            for m in methods {
+                let into = if m.property { &mut props } else { &mut plain };
+                into.insert(m.name.clone(), name.clone());
+            }
+            for (v, _) in class_vars {
+                plain.insert(v.clone(), name.clone());
+            }
+        }
+    }
+    if props.is_empty() {
+        return Ok(());
+    }
+    if let Some((n, c)) = props.iter().find(|(n, _)| plain.contains_key(*n)) {
+        return Err(CompileError::at(
+            0,
+            format!(
+                "`{n}` is a property of {} and also a method or class variable of {}: \
+                 give one of them another name",
+                display_name(c),
+                display_name(&plain[n])
+            ),
+        )
+        .with_kind(ErrorKind::NotSupported));
+    }
+    check_property_uses(program, &props)?;
+    fn rewrite(e: &mut Expr, props: &BTreeMap<String, String>) {
+        crate::fnval::each_child_expr_mut(e, &mut |c| rewrite(c, props));
+        if let ExprKind::Attr(obj, name) = &mut e.kind
+            && props.contains_key(name.as_str())
+        {
+            let obj = std::mem::replace(
+                obj,
+                Box::new(Expr {
+                    kind: ExprKind::NoneLit,
+                    line: 0,
+                    span: (0, 0),
+                    full_span: (0, 0),
+                }),
+            );
+            e.kind = ExprKind::MethodCall(obj, std::mem::take(name), Vec::new());
+        }
+    }
+    fn walk(stmts: &mut [Stmt], props: &BTreeMap<String, String>) {
+        for s in stmts.iter_mut() {
+            if let StmtKind::ClassDef { methods, .. } = &mut s.kind {
+                for m in methods.iter_mut() {
+                    walk(&mut m.body, props);
+                }
+            }
+            crate::hoist::stmt_exprs_mut(s, &mut |e| rewrite(e, props));
+            crate::hoist::child_blocks_mut(s, &mut |b| walk(b, props));
+        }
+    }
+    walk(program, &props);
+    Ok(())
+}
+
+/// Assigning to a property, or calling one, before the reads are rewritten.
+fn check_property_uses(
+    stmts: &[Stmt],
+    props: &BTreeMap<String, String>,
+) -> Result<(), CompileError> {
+    fn in_expr(e: &Expr, props: &BTreeMap<String, String>) -> Option<CompileError> {
+        if let ExprKind::MethodCall(_, m, _) = &e.kind
+            && let Some(c) = props.get(m)
+        {
+            return Some(
+                CompileError::at(
+                    e.line,
+                    format!(
+                        "`{m}` is a property of {}: read it without brackets, `obj.{m}`",
+                        display_name(c)
+                    ),
+                )
+                .with_kind(ErrorKind::Type),
+            );
+        }
+        let mut found = None;
+        crate::lint::each_child_expr(e, &mut |c| {
+            if found.is_none() {
+                found = in_expr(c, props);
+            }
+        });
+        found
+    }
+    let no_setter = |attr: &str, line: usize| {
+        props.get(attr).map(|c| {
+            // CPython's words when it is the property's own class; and the
+            // name may instead belong to another class's attribute, which
+            // the by-name rewrite can't tell apart.
+            CompileError::at(
+                line,
+                format!(
+                    "AttributeError: property '{attr}' of '{}' object has no setter                      (if this `{attr}` is another class's attribute, give one of them                      another name)",
+                    display_name(c)
+                ),
+            )
+            .with_kind(ErrorKind::Attribute)
+        })
+    };
+    for s in stmts {
+        match &s.kind {
+            StmtKind::SetAttr { attr, .. } => {
+                if let Some(e) = no_setter(attr, s.line) {
+                    return Err(e);
+                }
+            }
+            StmtKind::UnpackAssign { targets, .. } => {
+                for t in targets {
+                    if let ExprKind::Attr(_, attr) = &t.kind
+                        && let Some(e) = no_setter(attr, s.line)
+                    {
+                        return Err(e);
+                    }
+                }
+            }
+            StmtKind::ClassDef { methods, .. } => {
+                for m in methods {
+                    check_property_uses(&m.body, props)?;
+                }
+            }
+            _ => {}
+        }
+        let mut err = None;
+        crate::lint::stmt_exprs(s, &mut |e| {
+            if err.is_none() {
+                err = in_expr(e, props);
+            }
+        });
+        if let Some(e) = err {
+            return Err(e);
+        }
+        let mut nested = Ok(());
+        crate::lint::for_each_child_block(s, |b, _| {
+            if nested.is_ok() {
+                nested = check_property_uses(b, props);
+            }
+        });
+        nested?;
+    }
+    Ok(())
+}
+
 /// The name an import entry binds in the program: `"numpy as np"` binds
 /// `np`, `"math:sqrt"` binds `sqrt`, `"math"` binds `math`. (The parser
 /// keeps an alias in the entry as ` as name`; see `lower_import_aliases`.)
@@ -620,6 +784,38 @@ mod tests {
             crate::compile_to_wat(src).unwrap_or_else(|e| panic!("{src}: {e}"));
             crate::compile_to_llvm_ir(src).unwrap_or_else(|e| panic!("{src}: {e}"));
         }
+    }
+
+    #[test]
+    fn properties_are_read_as_attributes() {
+        let src = "class M:\n    def __init__(self, n):\n        self.n = n\n\
+                   \x20   @property\n    def double(self):\n        return self.n * 2\n\
+                   m = M(4)\nprint(m.double, m.double + 1)\n";
+        crate::compile_to_wat(src).expect("wasm");
+        crate::compile_to_llvm_ir(src).expect("native");
+    }
+
+    #[test]
+    fn property_misuse_is_refused() {
+        let err = |src: &str| crate::compile_to_wat(src).unwrap_err().to_string();
+        let class = "class M:\n    @property\n    def size(self):\n        return 1\n";
+        assert!(err(&format!("{class}m = M()\nm.size = 3\n")).contains("has no setter"));
+        assert!(err(&format!("{class}m = M()\nprint(m.size())\n")).contains("without brackets"));
+        assert!(
+            err(&format!(
+                "{class}class N:\n    def size(self):\n        return 2\n"
+            ))
+            .contains("give one of them another name")
+        );
+        assert!(err("@property\ndef f():\n    return 1\n").contains("only goes on a method"));
+        assert!(
+            err("class M:\n    @property\n    def size(self, k):\n        return k\n")
+                .contains("takes only `self`")
+        );
+        assert!(
+            err("class M:\n    @staticmethod\n    def f():\n        return 1\n")
+                .contains("except `@property`")
+        );
     }
 
     #[test]

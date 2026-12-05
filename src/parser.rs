@@ -24,6 +24,7 @@ pub fn parse(tokens: &[Token]) -> Result<Vec<Stmt>> {
         errors: Vec::new(),
         suppress_ternary: false,
         pending: Vec::new(),
+        in_class: false,
     };
     p.program()
 }
@@ -45,6 +46,7 @@ pub fn parse_recovering(tokens: &[Token]) -> (Vec<Stmt>, Vec<CompileError>) {
         errors: Vec::new(),
         suppress_ternary: false,
         pending: Vec::new(),
+        in_class: false,
     };
     p.program_recovering()
 }
@@ -60,6 +62,7 @@ pub fn parse_expression(tokens: &[Token]) -> Result<Expr> {
         errors: Vec::new(),
         suppress_ternary: false,
         pending: Vec::new(),
+        in_class: false,
     };
     let e = p.expr(0)?;
     // Allow a trailing newline/EOF (the lexer appends one), but nothing else —
@@ -95,7 +98,15 @@ struct Parser<'a> {
     /// a chained assignment `x = y = e`). `take_statement` drains these after
     /// the primary statement, so `program`/`block` see them in order.
     pending: Vec<Stmt>,
+    /// Parsing the statements directly inside a class body (not a method's
+    /// body): the only place `@property` may stand.
+    in_class: bool,
 }
+
+/// The mark the parser puts on a `def` under `@property`; `class_stmt`
+/// turns it into `Method { property: true }`. Only ever set on a def in a
+/// class body, so it never reaches anything else.
+const PROPERTY_MARK: &str = "@property ";
 
 impl<'a> Parser<'a> {
     fn peek(&self) -> &Tok {
@@ -369,10 +380,35 @@ impl<'a> Parser<'a> {
         // `@name` above a `def` is a decorator; `@` elsewhere is matrix
         // multiplication, so a statement can only start with it as one.
         if matches!(self.peek(), Tok::At) {
+            let is_property = matches!(self.toks.get(self.pos + 1).map(|t| &t.tok), Some(Tok::Name(n)) if n == "property")
+                && matches!(
+                    self.toks.get(self.pos + 2).map(|t| &t.tok),
+                    Some(Tok::Newline)
+                );
+            if is_property && self.in_class {
+                self.advance(); // @
+                self.advance(); // property
+                self.advance(); // newline
+                if !self.is_keyword("def") {
+                    return Err(
+                        self.err("`@property` goes on the line just above a method's `def`")
+                    );
+                }
+                let mut def = self.def_stmt()?;
+                if let StmtKind::Def { name, .. } = &mut def.kind {
+                    *name = format!("{PROPERTY_MARK}{name}");
+                }
+                return Ok(def);
+            }
             return Err(CompileError::at(
                 line,
-                "decorators (an `@name` line above a `def`) aren't supported yet: \
-                 call the function yourself instead, like `g = d(g)` after the `def`",
+                if is_property {
+                    "`@property` only goes on a method, inside a class"
+                } else {
+                    "decorators (an `@name` line above a `def`) aren't supported yet, \
+                     except `@property` on a method: call the function yourself instead, \
+                     like `g = d(g)` after the `def`"
+                },
             )
             .with_kind(crate::error::ErrorKind::NotSupported));
         }
@@ -936,7 +972,10 @@ impl<'a> Parser<'a> {
         };
         self.expect_colon()?;
         self.expect(&Tok::Newline, "a new line")?;
-        let body = self.block()?;
+        let was_in_class = std::mem::replace(&mut self.in_class, false);
+        let body = self.block();
+        self.in_class = was_in_class;
+        let body = body?;
         Ok(Stmt {
             kind: StmtKind::Def {
                 name,
@@ -1000,7 +1039,10 @@ impl<'a> Parser<'a> {
         self.expect(&Tok::Newline, "a new line")?;
         // Reuse the normal block parser, then split the body into methods and
         // class-level variable assignments.
-        let body = self.block()?;
+        let was_in_class = std::mem::replace(&mut self.in_class, true);
+        let body = self.block();
+        self.in_class = was_in_class;
+        let body = body?;
         let mut methods = Vec::new();
         let mut class_vars = Vec::new();
         for stmt in body {
@@ -1020,11 +1062,22 @@ impl<'a> Parser<'a> {
                         .zip(&params[first..])
                         .map(|(d, p)| method_default(d, p))
                         .collect::<Result<Vec<_>>>()?;
+                    let (name, property) = match name.strip_prefix(PROPERTY_MARK) {
+                        Some(n) => (n.to_string(), true),
+                        None => (name, false),
+                    };
+                    if property && params.len() != 1 {
+                        return Err(CompileError::at(
+                            stmt.line,
+                            format!("a property takes only `self`: `def {name}(self):`"),
+                        ));
+                    }
                     methods.push(Method {
                         name,
                         params,
                         defaults,
                         body,
+                        property,
                     })
                 }
                 StmtKind::Assign(n, v) => class_vars.push((n, v)),
@@ -2397,6 +2450,7 @@ fn parse_fragment(src: &str, line: usize) -> Result<Expr> {
         errors: Vec::new(),
         suppress_ternary: false,
         pending: Vec::new(),
+        in_class: false,
     };
     let mut e = p.expr(0).map_err(|e| CompileError::at(line, e.message))?;
     if !matches!(p.peek(), Tok::Newline | Tok::Eof) {

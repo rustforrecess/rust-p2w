@@ -130,6 +130,9 @@ pub struct Method {
     /// point, where no caller's scope exists.
     pub defaults: Vec<Expr>,
     pub body: Vec<Stmt>,
+    /// Defined under `@property`: `obj.name` reads it by calling it
+    /// (`modules::lower_properties` rewrites the reads into calls).
+    pub property: bool,
 }
 
 /// Byte range `[start, end)` of a node in the source. `(0, 0)` means none.
