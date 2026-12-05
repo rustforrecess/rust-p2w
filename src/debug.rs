@@ -169,12 +169,19 @@ impl Value {
     }
 
     /// `repr()` form — how a value shows *inside* a container (strings quoted).
+    /// An instance shows its default `<Name object>`; the Vm runs a class's
+    /// own __repr__ first and renders through `py_repr_with`.
     pub fn py_repr(&self) -> String {
+        self.py_repr_with(&mut |_| None)
+    }
+
+    /// `repr()` with each nested instance's text supplied by `obj` (its
+    /// __repr__ result, already computed), in display order — the order
+    /// `nested_objects` lists them. `None` means the default display.
+    fn py_repr_with(&self, obj: &mut dyn FnMut(&Value) -> Option<String>) -> String {
         match self {
-            // Default instance display; a __str__/__repr__ is dispatched at
-            // top-level print/str sites (values nested in containers show
-            // this default — a documented debugger-only narrowing).
-            Value::Object(o) => format!("<{} object>", crate::modules::display_name(&o.class)),
+            Value::Object(o) => obj(self)
+                .unwrap_or_else(|| format!("<{} object>", crate::modules::display_name(&o.class))),
             Value::File(_) => "<file object>".to_string(),
             Value::Int(n) => n.to_string(),
             // CPython-exact float repr (shortest round-trip + sci-notation
@@ -185,12 +192,12 @@ impl Value {
             Value::Str(s) => format!("'{}'", s.replace('\\', "\\\\").replace('\'', "\\'")),
             Value::None => "None".to_string(),
             Value::List(v) => {
-                let items: Vec<String> = v.borrow().iter().map(Value::py_repr).collect();
+                let items: Vec<String> = v.borrow().iter().map(|x| x.py_repr_with(obj)).collect();
                 format!("[{}]", items.join(", "))
             }
             // A 1-tuple keeps its trailing comma: `(1,)`. Empty is `()`.
             Value::Tuple(v) => {
-                let items: Vec<String> = v.iter().map(Value::py_repr).collect();
+                let items: Vec<String> = v.iter().map(|x| x.py_repr_with(obj)).collect();
                 if items.len() == 1 {
                     format!("({},)", items[0])
                 } else {
@@ -207,7 +214,7 @@ impl Value {
                 let borrowed = v.borrow();
                 let items: Vec<String> = sorted_set_view(&borrowed)
                     .iter()
-                    .map(|x| x.py_repr())
+                    .map(|x| x.py_repr_with(obj))
                     .collect();
                 format!("{{{}}}", items.join(", "))
             }
@@ -215,7 +222,7 @@ impl Value {
                 let items: Vec<String> = d
                     .borrow()
                     .iter()
-                    .map(|(k, v)| format!("{}: {}", k.py_repr(), v.py_repr()))
+                    .map(|(k, v)| format!("{}: {}", k.py_repr_with(obj), v.py_repr_with(obj)))
                     .collect();
                 format!("{{{}}}", items.join(", "))
             }
@@ -242,6 +249,27 @@ fn sorted_set_view(items: &[Value]) -> Vec<&Value> {
         });
     }
     view
+}
+
+/// The instances inside a container, in the order `py_repr_with` shows them
+/// (a set in its display order, a dict key before its value).
+fn nested_objects(v: &Value, out: &mut Vec<Value>) {
+    match v {
+        Value::Object(_) => out.push(v.clone()),
+        Value::List(items) => items.borrow().iter().for_each(|x| nested_objects(x, out)),
+        Value::Tuple(items) => items.iter().for_each(|x| nested_objects(x, out)),
+        Value::Set(items) => {
+            let borrowed = items.borrow();
+            sorted_set_view(&borrowed)
+                .into_iter()
+                .for_each(|x| nested_objects(x, out));
+        }
+        Value::Dict(d) => d.borrow().iter().for_each(|(k, x)| {
+            nested_objects(k, out);
+            nested_objects(x, out);
+        }),
+        _ => {}
+    }
 }
 
 /// Python equality across the numeric tower (int == float, bool == int), plus
@@ -2015,8 +2043,16 @@ enum Task {
     /// Pop value then instance; store the attribute.
     StoreAttr(String),
     /// Pop a value; an instance becomes its __str__/__repr__ (frame call) or
-    /// default display string — everything else passes through untouched.
+    /// default display string; a container holding instances becomes its
+    /// text with each one's __repr__ (ReprOf + AssembleRepr) — everything
+    /// else passes through untouched.
     ToDisplay,
+    /// Push this instance's repr text: its __repr__ (a frame call), else
+    /// the default `<Name object>`.
+    ReprOf(Value),
+    /// Pop the `n` repr texts ReprOf pushed and push the container's repr
+    /// with them in place of its instances.
+    AssembleRepr(Value, usize),
     /// Pop `argc` args then the receiver VALUE; dispatch a method on an
     /// instance (non-Name receivers — Name receivers use MethodOnName).
     CallMethodValue(String, usize),
@@ -3076,6 +3112,9 @@ impl Vm {
             }
             Task::ToDisplay => {
                 let v = self.pop_op()?;
+                if self.schedule_container_repr(&v) {
+                    return Ok(());
+                }
                 if let Value::Object(o) = &v {
                     let shown = self
                         .resolve_method(&o.class, "__str__")
@@ -3090,6 +3129,25 @@ impl Vm {
                     }
                 }
                 self.push_op(v);
+            }
+            Task::ReprOf(v) => {
+                if let Value::Object(o) = &v
+                    && let Some((owner, _)) = self.resolve_method(&o.class, "__repr__")
+                {
+                    self.call_method_frame(&owner, "__repr__", v.clone(), Vec::new())?;
+                } else {
+                    self.push_op(Value::Str(v.py_repr()));
+                }
+            }
+            Task::AssembleRepr(v, n) => {
+                let mut texts = Vec::with_capacity(n);
+                for _ in 0..n {
+                    texts.push(self.pop_op()?.py_str());
+                }
+                texts.reverse();
+                let mut next = texts.into_iter();
+                let shown = v.py_repr_with(&mut |_| next.next());
+                self.push_op(Value::Str(shown));
             }
             Task::CallMethodValue(method, argc) => {
                 let mut args = Vec::with_capacity(argc);
@@ -3546,6 +3604,9 @@ impl Vm {
             {
                 return self.call_method_frame(&owner, "__repr__", args[0].clone(), Vec::new());
             }
+            if self.schedule_container_repr(&args[0]) {
+                return Ok(());
+            }
             self.push_op(Value::Str(args[0].py_repr()));
             return Ok(());
         }
@@ -3574,6 +3635,10 @@ impl Vm {
                 return self.call_method_frame(&owner, m, args[0].clone(), Vec::new());
             }
             self.push_op(Value::Str(args[0].py_repr()));
+            return Ok(());
+        }
+        // str() of a container holding instances: each shows its __repr__.
+        if name == "str" && args.len() == 1 && self.schedule_container_repr(&args[0]) {
             return Ok(());
         }
         if let Some(f) = self.funcs.get(name).cloned() {
@@ -3837,6 +3902,25 @@ impl Vm {
             Some(owner.to_string()),
         ));
         Ok(())
+    }
+
+    /// A container holding instances shows each one's __repr__, as in
+    /// CPython: schedule ReprOf for each (in display order) and then
+    /// AssembleRepr. False (nothing scheduled) for anything else.
+    fn schedule_container_repr(&mut self, v: &Value) -> bool {
+        if matches!(v, Value::Object(_)) {
+            return false;
+        }
+        let mut objs = Vec::new();
+        nested_objects(v, &mut objs);
+        if objs.is_empty() {
+            return false;
+        }
+        self.push_task(Task::AssembleRepr(v.clone(), objs.len()));
+        for o in objs.into_iter().rev() {
+            self.push_task(Task::ReprOf(o));
+        }
+        true
     }
 
     /// A binary operator with an instance operand: dispatch the dunder.
@@ -4516,6 +4600,7 @@ fn builtin_extra(name: &str, args: &[Value]) -> Result<Option<Value>, String> {
         ("min", a) if !a.is_empty() => min_max_values(a, true)?,
         ("max", a) if !a.is_empty() => min_max_values(a, false)?,
         ("sorted", [v]) => sorted_values(v, false)?,
+        ("format", [v, Value::Str(spec)]) => format_value(v, spec)?,
         ("round", [v]) => round_value(v, None)?,
         ("round", [v, nd]) => round_value(v, Some(int_arg(nd, "round() ndigits")?))?,
         ("enumerate", [v]) => enumerate_values(v, 0)?,
@@ -4582,6 +4667,55 @@ fn sorted_values(seq: &Value, reverse: bool) -> Result<Value, String> {
         }
     }
     Ok(Value::list(items))
+}
+
+/// `format(v, spec)` — what an f-string field with a spec becomes. The
+/// compiler's own spec parser, the float formats from the float's exact
+/// value (decimal.rs, as on the other two surfaces), and the same padding
+/// as the WASM `$str_pad` and native `p2w_format`: left, right, centre
+/// (the extra space on the right), or auto (numbers right, the rest left).
+fn format_value(v: &Value, spec: &str) -> Result<Value, String> {
+    let (kind, prec, width, fill, align) = crate::codegen::parse_format_spec(spec)?;
+    let text = if kind != 0 {
+        let x = as_num(v).ok_or_else(|| {
+            format!(
+                "format code '{}' needs a number, not {}",
+                kind as u8 as char,
+                type_name(v)
+            )
+        })?;
+        let mut out = Vec::new();
+        crate::decimal::format(x, kind as u8, prec.max(0) as u32, &mut |b| out.push(b));
+        String::from_utf8(out).unwrap_or_default()
+    } else {
+        v.py_str()
+    };
+    let n = text.chars().count();
+    let w = width.max(0) as usize;
+    if n >= w {
+        return Ok(Value::Str(text));
+    }
+    let align = if align == 3 {
+        if matches!(v, Value::Int(_) | Value::Float(_) | Value::Bool(_)) {
+            1
+        } else {
+            0
+        }
+    } else {
+        align
+    };
+    let pad = w - n;
+    let left = match align {
+        1 => pad,
+        2 => pad / 2,
+        _ => 0,
+    };
+    let fill = char::from_u32(fill as u32).unwrap_or(' ');
+    let mut out = String::new();
+    out.extend(std::iter::repeat_n(fill, left));
+    out.push_str(&text);
+    out.extend(std::iter::repeat_n(fill, pad - left));
+    Ok(Value::Str(out))
 }
 
 fn round_value(v: &Value, ndigits: Option<i64>) -> Result<Value, String> {
@@ -5353,6 +5487,45 @@ mod tests {
             vm_run(src),
             "[False, True, False] [True, True, False] [False, True, True] [False, False, True]\n\
              ne called\na non-empty list is true\nTrue True False\n"
+        );
+    }
+
+    /// Format specs work in the step debugger, the same text as Run and
+    /// CPython: every float type from the exact value, widths and fills.
+    #[test]
+    fn format_specs_match_cpython() {
+        let src = "x = 0.000123456\n\
+                   print(f\"{x:.3e}\", f\"{x:g}\", f\"{x:E}\", f\"{6.02e23:.2e}\")\n\
+                   print(f\"{100.0:.3}\", f\"{3.14159:.3}\", f\"{9.9996:.3g}\", f\"{1234567.0:g}\")\n\
+                   print(f\"{0.125:.1%}\", f\"{7:%}\", f\"{5:.2e}\", f\"{-0.0:g}\")\n\
+                   print(f\"[{3.14159:>10.3e}]\", f\"[{0.5:*^9.1%}]\", f\"[{2.5:<8g}]\")\n\
+                   print(\"{:.4g}\".format(2.675), format(1e-7, \".2e\"), f\"{2.675:.2f}|{42:5d}|{'ab':>4}|\")\n";
+        assert_eq!(
+            vm_run(src),
+            "1.235e-04 0.000123456 1.234560E-04 6.02e+23\n\
+             1e+02 3.14 10 1.23457e+06\n\
+             12.5% 700.000000% 5.00e+00 -0\n\
+             [ 3.142e+00] [**50.0%**] [2.5     ]\n\
+             2.675 1.00e-07 2.67|   42|  ab|\n"
+        );
+    }
+
+    /// An instance inside a list, tuple or dict shows its own __repr__, as in
+    /// CPython (it used to show `<P object>` here, a debugger-only narrowing).
+    #[test]
+    fn containers_show_their_instances_repr() {
+        let src = "class P:\n    def __init__(self, x):\n        self.x = x\n\
+                   \x20   def __repr__(self):\n        return \"P(\" + repr(self.x) + \")\"\n\
+                   class Q:\n    pass\n\
+                   class G:\n    def __getitem__(self, key):\n        return key\n\
+                   g = G()\na = P(1)\nprint([a, P(\"s\")], (a,), {\"k\": a})\n\
+                   print(g[0, 2:], [[a], (P(2.5), 3)])\n\
+                   print(repr([a]), str({1: a}), len(str([Q()])) > 0)\n";
+        assert_eq!(
+            vm_run(src),
+            "[P(1), P('s')] (P(1),) {'k': P(1)}\n\
+             (0, slice(2, None, None)) [[P(1)], (P(2.5), 3)]\n\
+             [P(1)] {1: P(1)} True\n"
         );
     }
 
