@@ -1651,7 +1651,15 @@ pub extern "C" fn p2w_floordiv(a: Value, b: Value) -> Value {
     }
     match (num(a), num(b)) {
         (Some(_), Some(0)) => trap(messages::ZERO_DIVISION.text),
-        (Some(x), Some(y)) => make_int(floor_div(x, y)),
+        (Some(x), Some(y)) => {
+            // -2147483648 // -1 is the one quotient past the 32-bit range;
+            // make_int would wrap it back to -2147483648.
+            let q = floor_div(x, y);
+            if i32::try_from(q).is_err() {
+                p2w_overflow();
+            }
+            make_int(q)
+        }
         _ => trap_num2(a, b),
     }
 }

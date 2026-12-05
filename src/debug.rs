@@ -1790,7 +1790,9 @@ fn arith(op: BinOp, l: &Value, r: &Value) -> Result<Value, String> {
             if y == 0.0 {
                 return Err(crate::messages::ZERO_DIVISION.text.into());
             }
-            Ok(num_result((x / y).floor(), ints))
+            // Range-checked like + - *: -2147483648 // -1 leaves the 32-bit
+            // range, and both compiled backends raise there.
+            int_result((x / y).floor(), ints)
         }
         BinOp::Mod => {
             if y == 0.0 {
@@ -7566,5 +7568,14 @@ True False True False True False True
             vm_err("x = 'x'.center(3, 'ab')").as_deref(),
             Some(crate::messages::TYPE_FILL_CHAR.text)
         );
+    }
+
+    #[test]
+    fn floor_division_signs_and_the_one_overflowing_quotient() {
+        let src = "lo = -2147483647 - 1\n\
+                   print(7 // -2, 7 % -2, -7 // 2, -7 % 2, -7 // 8, -7 % 8, lo % -1)\n";
+        assert_eq!(vm_run(src), "-4 -1 -4 1 -1 1 0\n");
+        let err = vm_err("lo = -2147483647 - 1\nx = lo // -1\n").unwrap();
+        assert!(err.contains("outside the range of whole numbers"), "{err}");
     }
 }

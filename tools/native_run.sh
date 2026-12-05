@@ -558,6 +558,11 @@ run_case divmod 'print(divmod(7, 2), divmod(7, -2), divmod(-7.5, 2), divmod(10, 
 # strip(chars), ljust/rjust/center (characters, not bytes), copy,
 # is_integer, math.is*.
 run_case small_builtins 'print("--x".lstrip("-"), "xxhixx".strip("x"), "abcba".strip("ab"), "hi".strip(None), "[" + "ññx".strip("ñ") + "]")\nprint("ab".center(5), "abc".center(7, "-"), "x".ljust(3, "."), "x".rjust(3, "."), "é".center(4, "ñ"))\nxs = [1, 2]\nys = xs.copy()\nys.append(3)\nprint(xs, ys)\nprint((2.5).is_integer(), (3.0).is_integer())\nimport math\nprint(math.isfinite(1.0), math.isinf(-float("inf")), math.isnan(float("nan")), math.isfinite(3))\n' 'x hi c hi [x]\n  ab  --abc-- x.. ..x ñéññ\n[1, 2] [1, 2, 3]\nFalse True\nTrue True True True' || fails=$((fails+1))
+
+# Typed // and % inline: sdiv/srem plus the floor fix-up, and a literal
+# 2**k divisor as a shift or mask. -2147483648 % -1 must not hit
+# srem's undefined case.
+run_case typed_floor_divmod 'def fd(a: int, b: int) -> int:\n    return a // b\n\ndef fm(a: int, b: int) -> int:\n    return a % b\n\ndef by8(a: int) -> int:\n    return a // 8\n\ndef mod8(a: int) -> int:\n    return a % 8\n\nlo = -2147483647 - 1\nfor a in [7, -7, 13, -13, lo]:\n    print(fd(a, 2), fm(a, 2), fd(a, -3), fm(a, -3), by8(a), mod8(a), fm(a, -1))\n' '3 1 -3 -2 0 7 0\n-4 1 2 -1 -1 1 0\n6 1 -5 -2 1 5 0\n-7 1 4 -1 -2 3 0\n-1073741824 0 715827882 -2 -268435456 0 0' || fails=$((fails+1))
 run_case fmt_width 'n = 42\nprint(f"{n:5d}|")\nprint(f"{7:04d}")\nprint(f"{5:^5d}|")\n' '   42|\n0007\n  5  |' || fails=$((fails+1))
 run_case fmt_str 's = "hi"\nprint(f"[{s:>5}]")\nprint(f"[{s:5}]")\n' '[   hi]\n[hi   ]' || fails=$((fails+1))
 run_case set_sorted_display 'print({3, 1, 2})\nprint({2.5, 1, 3})\n' '{1, 2, 3}\n{1, 2.5, 3}' || fails=$((fails+1))

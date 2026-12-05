@@ -5144,6 +5144,13 @@ impl<'a> FuncEmitter<'a> {
             self.line(&format!("{ok}:"));
             return Ok((val, Repr::Int));
         }
+        // Native floor division and modulo on two unboxed ints, inline. A
+        // literal 2**k divisor is a shift or a mask (both floor already);
+        // anything else is sdiv/srem plus the floor fix-up, with the zero
+        // and -2147483648 // -1 checks the runtime would make.
+        if let (BinOp::FloorDiv | BinOp::Mod, Repr::Int, Repr::Int) = (op, ar, br) {
+            return Ok((self.int_floor_divmod(op, &va, &vb, b), Repr::Int));
+        }
         // Native integer comparison: a raw `icmp` yielding an unboxed Bool (i1).
         if let (Some(pred), Repr::Int, Repr::Int) = (int_cmp_pred(op), ar, br) {
             let r = self.temp();
@@ -5401,6 +5408,83 @@ fn zero_init(repr: Repr) -> &'static str {
     }
 }
 
+impl FuncEmitter<'_> {
+    /// Python's `//` (op FloorDiv) or `%` on two raw i32s. `b` is the
+    /// divisor's expression, to spot a literal power of two.
+    fn int_floor_divmod(&mut self, op: BinOp, va: &str, vb: &str, b: &Expr) -> String {
+        let floor = op == BinOp::FloorDiv;
+        if let ExprKind::Int(d) = b.kind
+            && let Some(k) = crate::codegen::pow2_shift(d)
+        {
+            let r = self.temp();
+            if floor {
+                self.line(&format!("{r} = ashr i32 {va}, {k}"));
+            } else {
+                self.line(&format!("{r} = and i32 {va}, {}", d - 1));
+            }
+            return r;
+        }
+        // Zero divisor: ZeroDivisionError.
+        let z = self.temp();
+        let bad = self.fresh_label("divz");
+        let ok = self.fresh_label("divok");
+        self.line(&format!("{z} = icmp eq i32 {vb}, 0"));
+        self.line(&format!("br i1 {z}, label %{bad}, label %{ok}"));
+        self.line(&format!("{bad}:"));
+        self.line("call void @p2w_zero_div()");
+        self.line("unreachable");
+        self.line(&format!("{ok}:"));
+        // sdiv/srem are undefined for -2147483648 / -1. The quotient is out
+        // of range (overflow error); the remainder is 0, so divide by 1.
+        let m1 = self.temp();
+        let mn = self.temp();
+        let both = self.temp();
+        self.line(&format!("{m1} = icmp eq i32 {vb}, -1"));
+        self.line(&format!("{mn} = icmp eq i32 {va}, -2147483648"));
+        self.line(&format!("{both} = and i1 {m1}, {mn}"));
+        let d = if floor {
+            let bad = self.fresh_label("ovf");
+            let ok = self.fresh_label("ovfok");
+            self.line(&format!("br i1 {both}, label %{bad}, label %{ok}"));
+            self.line(&format!("{bad}:"));
+            self.line("call void @p2w_overflow()");
+            self.line("unreachable");
+            self.line(&format!("{ok}:"));
+            vb.to_string()
+        } else {
+            let d = self.temp();
+            self.line(&format!("{d} = select i1 {both}, i32 1, i32 {vb}"));
+            d
+        };
+        // Truncating quotient and remainder; when the remainder is nonzero
+        // and its sign differs from the divisor's, floor is one lower and
+        // the remainder moves by one divisor.
+        let q = self.temp();
+        let r = self.temp();
+        let nz = self.temp();
+        let x = self.temp();
+        let neg = self.temp();
+        let fix = self.temp();
+        self.line(&format!("{q} = sdiv i32 {va}, {d}"));
+        self.line(&format!("{r} = srem i32 {va}, {d}"));
+        self.line(&format!("{nz} = icmp ne i32 {r}, 0"));
+        self.line(&format!("{x} = xor i32 {r}, {d}"));
+        self.line(&format!("{neg} = icmp slt i32 {x}, 0"));
+        self.line(&format!("{fix} = and i1 {nz}, {neg}"));
+        let out = self.temp();
+        if floor {
+            let q1 = self.temp();
+            self.line(&format!("{q1} = sub i32 {q}, 1"));
+            self.line(&format!("{out} = select i1 {fix}, i32 {q1}, i32 {q}"));
+        } else {
+            let r1 = self.temp();
+            self.line(&format!("{r1} = add i32 {r}, {d}"));
+            self.line(&format!("{out} = select i1 {fix}, i32 {r1}, i32 {r}"));
+        }
+        out
+    }
+}
+
 /// The LLVM instruction for a native (unboxed) integer binop, or `None` for ops
 /// that fall back to the boxed runtime. `//`, `%`, `**` differ from LLVM's
 /// truncating `sdiv`/`srem` (Python floors) or aren't a single instruction;
@@ -5619,8 +5703,12 @@ mod tests {
 
     #[test]
     fn non_native_ops_route_through_runtime() {
-        // //, ** and `not` still use the runtime (Python-floor / pow semantics).
-        assert!(ir("print(7 // 2)\n").contains("call i32 @p2w_floordiv(i32"));
+        // ** and `not` use the runtime. // on two known ints is inline: a
+        // literal 2**k divisor is a shift, anything else sdiv + fix-up; only
+        // an operand of unknown type reaches p2w_floordiv.
+        assert!(ir("print(7 // 2)\n").contains("ashr i32 7, 1"));
+        assert!(ir("print(7 // 3)\n").contains("sdiv i32 7, 3"));
+        assert!(ir("x = [1]\nprint(x[0] // 3)\n").contains("call i32 @p2w_floordiv(i32"));
         assert!(ir("print(2 ** 10)\n").contains("call i32 @p2w_pow(i32"));
         assert!(ir("y = not 0\n").contains("call i32 @p2w_not(i32"));
         // Integer comparison is now a native icmp boxed to a bool — no p2w_lt.

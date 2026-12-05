@@ -601,7 +601,8 @@ print(\"sum of evens:\", total)
         let wat = compile_to_wat(src).unwrap();
         assert!(wat.contains("(export \"_start\")"));
         assert!(wat.contains("loop $l0"));
-        assert!(wat.contains("i32.rem_s"));
+        // `i % 2` on a known int is a mask, not a division.
+        assert!(wat.contains("i32.and"));
     }
 
     /// Validate that emitted WAT is well-formed by parsing it to WASM with the

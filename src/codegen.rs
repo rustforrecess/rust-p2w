@@ -7070,11 +7070,25 @@ fn read_line_helper() -> Func {
     }
 }
 
+/// `Some(k)` when `d` is 2**k for 1 <= k <= 30, the divisors whose floor
+/// quotient is `x >> k` and whose remainder is `x & (d - 1)`. Shared with
+/// the native backend so both pick the same divisors.
+pub(crate) fn pow2_shift(d: i64) -> Option<u32> {
+    (2..=1 << 30)
+        .contains(&d)
+        .then_some(d)
+        .filter(|d| d & (d - 1) == 0)
+        .map(|d| d.trailing_zeros())
+}
+
 /// Python floor division: truncating `i32.div_s` adjusted by -1 when the
 /// signs differ and the division isn't exact (`-7 // 2` is -4, not -3).
 fn floordiv_helper() -> Func {
     let mut b = Body::new();
     b.push("(if (i32.eqz (local.get $b)) (then (call $raise_zero_div)))");
+    // -2147483648 // -1 is 2147483648: outside the 32-bit range, so it is
+    // the overflow error, not the engine's bare div_s trap.
+    b.push("(if (i32.and (i32.eq (local.get $a) (i32.const -2147483648)) (i32.eq (local.get $b) (i32.const -1))) (then (call $raise_overflow)))");
     b.push("(local.set $q (i32.div_s (local.get $a) (local.get $b)))");
     b.push("(if (i32.and");
     b.push_in(
@@ -10944,6 +10958,19 @@ impl Gen {
                         "(call $ck32 ({w} (i64.extend_i32_s {x}) (i64.extend_i32_s {y})))"
                     ));
                 }
+                // `x // 2**k` is an arithmetic shift and `x % 2**k` a mask:
+                // both already round toward minus infinity, which is exactly
+                // Python's floor (and the remainder takes the positive
+                // divisor's sign). No zero check needed for a literal.
+                if let (ExprKind::Int(d), BinOp::FloorDiv | BinOp::Mod) = (&b.kind, op)
+                    && let Some(k) = pow2_shift(*d)
+                {
+                    return Some(if *op == BinOp::FloorDiv {
+                        format!("(i32.shr_s {x} (i32.const {k}))")
+                    } else {
+                        format!("(i32.and {x} (i32.const {}))", (1i64 << k) - 1)
+                    });
+                }
                 let f = match op {
                     BinOp::FloorDiv => {
                         self.uses_floordiv = true;
@@ -12033,6 +12060,23 @@ mod tests {
         ));
         let wat = compile("print(4 or 2)").unwrap();
         assert!(wat.contains("(then (local.get $.t0)) (else (ref.i31 (i32.const 2)))"));
+    }
+
+    #[test]
+    fn power_of_two_divisors_are_shifts_and_masks() {
+        assert_eq!(pow2_shift(2), Some(1));
+        assert_eq!(pow2_shift(1024), Some(10));
+        assert_eq!(pow2_shift(1 << 30), Some(30));
+        for d in [-8, -1, 0, 1, 3, 6, 1 << 31] {
+            assert_eq!(pow2_shift(d), None, "{d}");
+        }
+        let wat =
+            compile("def f(a: int) -> int:\n    return a // 8 + a % 16\n\nprint(f(-7))").unwrap();
+        assert!(
+            wat.contains("(i32.shr_s (local.get $a) (i32.const 3))"),
+            "{wat}"
+        );
+        assert!(wat.contains("(i32.and (local.get $a) (i32.const 15))"));
     }
 
     #[test]
