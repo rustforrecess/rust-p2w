@@ -9,8 +9,8 @@ src/modules.rs splices it into a program that can use it, under the name
 
 Calls arrive normalised by the compiler: slice(stop) as
 slice(None, stop, None), and slice(start, stop) with a step of None.
-CPython can import this file too, and the behaviour is checked against
-its own built-in slice (tests/slice_class.rs).
+CPython can import this file too, and tools/check_slice_class.py checks
+it against CPython's own built-in slice.
 """
 
 
