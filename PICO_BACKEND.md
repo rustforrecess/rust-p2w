@@ -199,6 +199,25 @@ image (and optionally a signature). Memory map: flash (XIP) at `0x10000000`, SRA
 at `0x20000000`. A linker script places the vector table + boot block; `picotool` /
 `elf2uf2` produces the `.uf2`. (Details are a later phase.)
 
+## Other RP2350 boards (2026-12-05)
+
+`device/boot.c` drives only what is on the RP2350 chip itself (the 12 MHz
+crystal, UART0 on GPIO0/GPIO1, TIMER0, the temperature ADC), so a board built
+on the same chip, with the same crystal and serial pins, needs only its own
+memory map. The section layout is shared (`device/rp2350_sections.ld`); each
+board's script declares MEMORY and INCLUDEs it:
+
+| Board | Script | Flash |
+|---|---|---|
+| Raspberry Pi Pico 2 / Pico 2 W | `device/rp2350.ld` | 4 MB |
+| Seeed Studio XIAO RP2350 | `device/xiao-rp2350.ld` | 2 MB |
+
+The XIAO RP2350 is an RP2350A with a 12 MHz crystal, and its default serial
+console is UART0 on GPIO0/GPIO1, its pins D6 (TX) and D7 (RX) (Seeed's
+schematic v1.0; the NuttX and Zephyr board docs). `P2W_BOARD=xiao-rp2350
+tools/pico_build.sh` builds every test program for it. All link; they have
+NOT been run on a XIAO yet.
+
 ## Debugger
 Reuses the `Vm`-shaped `DebugAdapter` surface from `DEBUGGER_ARCHITECTURE.md`:
 - **USB stub** (no probe): the backend emits a `__step(line)` call per statement;

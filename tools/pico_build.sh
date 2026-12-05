@@ -1,5 +1,12 @@
 #!/usr/bin/env bash
-# Cross-compile a p2w program to a Raspberry Pi Pico 2 (RP2350, Cortex-M33) image.
+# Cross-compile a p2w program to an RP2350 (Cortex-M33) board image: the
+# Raspberry Pi Pico 2 by default, or another RP2350 board by name:
+#
+#   P2W_BOARD=xiao-rp2350 tools/pico_build.sh
+#
+# Boards share device/boot.c (UART0 on GPIO0/GPIO1, the 12 MHz crystal) and
+# the section layout (device/rp2350_sections.ld); each has its own memory map
+# (device/<board>.ld; the Pico 2's is rp2350.ld).
 #
 # Proves the native backend targets the real board's CPU: it emits the same LLVM
 # IR the host run-oracle uses, compiles it for `thumbv8m.main-none-eabi`, builds
@@ -18,7 +25,13 @@ set -u
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT" || exit 1
-OUT="$ROOT/target/pico"
+BOARD="${P2W_BOARD:-pico2}"
+case "$BOARD" in
+  pico2) LDS="device/rp2350.ld" ;;
+  xiao-rp2350) LDS="device/xiao-rp2350.ld" ;;
+  *) echo "FAIL: unknown board '$BOARD' (pico2, xiao-rp2350)"; exit 1 ;;
+esac
+OUT="$ROOT/target/pico/$BOARD"
 mkdir -p "$OUT"
 TARGET="thumbv8m.main-none-eabi"
 CPU="-mcpu=cortex-m33 -mfloat-abi=soft"
@@ -53,7 +66,7 @@ build() { # name  source
     echo "FAIL [$name]: IR emit"; cat "$OUT/$name.err"; return 1; }
   clang --target="$TARGET" $CPU -Wno-override-module -O2 -c "$OUT/$name.ll" -o "$OUT/$name.o" \
     2>"$OUT/$name.err" || { echo "FAIL [$name]: cross-compile"; cat "$OUT/$name.err"; return 1; }
-  ld.lld -T device/rp2350.ld --gc-sections "$OUT/$name.o" "$OUT/boot.o" "$RT" \
+  ld.lld -L device -T "$LDS" --gc-sections "$OUT/$name.o" "$OUT/boot.o" "$RT" \
     -o "$OUT/$name.elf" 2>"$OUT/$name.err" || {
     echo "FAIL [$name]: link"; cat "$OUT/$name.err"; return 1; }
   # --gc-sections drops the whole program if boot.c stops calling main, and the
@@ -65,7 +78,7 @@ build() { # name  source
     "$OUT/$name.elf" "$OUT/$name.bin" 2>/dev/null
   local code; code=$(llvm-size "$OUT/$name.elf" 2>/dev/null | awk 'NR==2{print $1+$2}')
   local img; img=$(wc -c < "$OUT/$name.bin" 2>/dev/null)
-  echo "OK [$name]: Cortex-M33 ELF — ${code} B code+data, ${img} B flash image"
+  echo "OK [$name]: $BOARD Cortex-M33 ELF — ${code} B code+data, ${img} B flash image"
 }
 
 fails=0
@@ -94,7 +107,7 @@ build uart_count  'i: int = 0\nwhile True:\n    print(i)\n    i = i + 1\n' || fa
 
 echo "---"
 if [ "$fails" -eq 0 ]; then
-  echo "all pico cross-builds linked"
+  echo "all $BOARD cross-builds linked"
 else
   echo "$fails build(s) FAILED"; exit 1
 fi
