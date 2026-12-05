@@ -2913,19 +2913,50 @@ impl Vm {
             Task::Slice(has_start, has_stop, has_step) => {
                 // Pop top-first: step, stop, start (only the present ones), then
                 // the target underneath.
-                let mut int_bound = |present: bool, what: &str| -> Result<Option<i64>, String> {
+                let mut bound = |present: bool| -> Result<Value, String> {
                     if present {
-                        Ok(Some(as_int(&self.pop_op()?).ok_or_else(|| {
-                            format!("slice {what} must be an integer")
-                        })?))
+                        self.pop_op()
                     } else {
-                        Ok(None)
+                        Ok(Value::None)
                     }
                 };
-                let step = int_bound(has_step, "step")?;
-                let stop = int_bound(has_stop, "stop")?;
-                let start = int_bound(has_start, "start")?;
+                let step = bound(has_step)?;
+                let stop = bound(has_stop)?;
+                let start = bound(has_start)?;
                 let target = self.pop_op()?;
+                // `obj[1:3]` on an instance is obj.__getitem__(slice(1, 3,
+                // None)), as in CPython. The slice is built here with its
+                // three fields set directly: the spliced class's __init__
+                // only assigns them, and a kid stepping `a[1:3]` should land
+                // in their own __getitem__, not in the built-in's constructor.
+                if let Value::Object(o) = &target {
+                    let (owner, _) = self
+                        .resolve_method(&o.class, "__getitem__")
+                        .ok_or("this object can't be indexed (no __getitem__)")?;
+                    let fields = HashMap::from([
+                        ("start".to_string(), start),
+                        ("stop".to_string(), stop),
+                        ("step".to_string(), step),
+                    ]);
+                    let s = Value::Object(Rc::new(VmObj {
+                        class: crate::modules::SLICE_CLASS.to_string(),
+                        attrs: std::cell::RefCell::new(fields),
+                    }));
+                    self.call_method_frame(&owner, "__getitem__", target.clone(), vec![s])?;
+                    return Ok(());
+                }
+                let int = |v: Value, what: &str| -> Result<Option<i64>, String> {
+                    match v {
+                        Value::None => Ok(None),
+                        v => {
+                            Ok(Some(as_int(&v).ok_or_else(|| {
+                                format!("slice {what} must be an integer")
+                            })?))
+                        }
+                    }
+                };
+                let (start, stop, step) =
+                    (int(start, "start")?, int(stop, "stop")?, int(step, "step")?);
                 self.push_op(slice_value(&target, start, stop, step)?);
             }
             Task::MethodOnName(name, method, argc) => {
@@ -5275,6 +5306,21 @@ mod tests {
     #[test]
     fn steps_assignment_and_print() {
         assert_eq!(run_to_end("x = 5\nprint(x)\n"), "5\n");
+    }
+
+    /// `obj[1:3]` and `obj[i, 1:3]` hand __getitem__ a `slice`, as in CPython
+    /// (and as on the other two surfaces). On the Vm, which runs classes.
+    #[test]
+    fn slices_reach_getitem() {
+        let src = "class G:\n    def __getitem__(self, key):\n        return key\n\
+                   g = G()\nprint(g[1:3], g[::-1], g[0, 2:][1])\n\
+                   k = g[:4]\nprint(isinstance(k, slice), k.stop, k.indices(10), slice(3))\n\
+                   print([1, 2, 3][None:2])\n";
+        assert_eq!(
+            vm_run(src),
+            "slice(1, 3, None) slice(None, None, -1) slice(2, None, None)\n\
+             True 4 (0, 4, 1) slice(None, 3, None)\n[1, 2]\n"
+        );
     }
 
     /// round(x, n) works from the float's exact value, as on the other two

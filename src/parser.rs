@@ -9,6 +9,12 @@ use crate::lexer::{Tok, Token};
 
 type Result<T> = std::result::Result<T, CompileError>;
 
+/// One item of a subscript: `a[i]` or `a[1:3]`, or one part of `a[i, 1:3]`.
+enum SubscriptItem {
+    Value(Expr),
+    Slice(Option<Box<Expr>>, Option<Box<Expr>>, Option<Box<Expr>>),
+}
+
 pub fn parse(tokens: &[Token]) -> Result<Vec<Stmt>> {
     let mut p = Parser {
         toks: tokens,
@@ -1627,6 +1633,42 @@ impl<'a> Parser<'a> {
         self.postfix(atom)
     }
 
+    /// One item between `[` and `]`: an expression, or a slice `a:b:c` with
+    /// any part left out.
+    fn subscript_item(&mut self, line: usize) -> Result<SubscriptItem> {
+        let first = if matches!(self.peek(), Tok::Colon) {
+            None
+        } else if matches!(self.peek(), Tok::RBracket | Tok::Comma) {
+            return Err(CompileError::at(
+                line,
+                "empty subscript: write xs[i] or a slice xs[a:b]",
+            ));
+        } else {
+            Some(Box::new(self.expr(0)?))
+        };
+        if !matches!(self.peek(), Tok::Colon) {
+            return Ok(SubscriptItem::Value(*first.expect("checked above")));
+        }
+        self.advance(); // first ':'
+        let ends = |t: &Tok| matches!(t, Tok::Colon | Tok::RBracket | Tok::Comma);
+        let stop = if ends(self.peek()) {
+            None
+        } else {
+            Some(Box::new(self.expr(0)?))
+        };
+        let step = if matches!(self.peek(), Tok::Colon) {
+            self.advance(); // second ':'
+            if matches!(self.peek(), Tok::RBracket | Tok::Comma) {
+                None
+            } else {
+                Some(Box::new(self.expr(0)?))
+            }
+        } else {
+            None
+        };
+        Ok(SubscriptItem::Slice(first, stop, step))
+    }
+
     /// Postfix operators: `xs[i]` subscripts and `xs.method(args)` calls,
     /// chaining left to right (`grid[0][1]`, `xs.append(v)`).
     fn postfix(&mut self, mut e: Expr) -> Result<Expr> {
@@ -1635,87 +1677,60 @@ impl<'a> Parser<'a> {
                 Tok::LBracket => {
                     let line = self.line();
                     self.advance();
-                    // A leading `:` or a missing first operand means a slice;
-                    // otherwise parse the first expression and decide on `:`.
-                    let first = if matches!(self.peek(), Tok::Colon | Tok::RBracket) {
-                        None
-                    } else {
-                        Some(Box::new(self.expr(0)?))
+                    // Items separated by commas, each an expression or a
+                    // slice (`a:b:c`, any part omitted). One item is a plain
+                    // index or slice; several are one tuple index, as in
+                    // CPython: `a[i, 1:3]` is `a[(i, slice(1, 3, None))]`.
+                    let mut items = vec![self.subscript_item(line)?];
+                    let mut tuple = false;
+                    while matches!(self.peek(), Tok::Comma) {
+                        self.advance();
+                        tuple = true;
+                        if matches!(self.peek(), Tok::RBracket) {
+                            break; // `a[i,]`: a one-item tuple
+                        }
+                        items.push(self.subscript_item(line)?);
+                    }
+                    self.expect(&Tok::RBracket, "']'")?;
+                    let mk = |kind| Expr {
+                        kind,
+                        line,
+                        span: (0, 0),
+                        full_span: (0, 0),
                     };
-                    if matches!(self.peek(), Tok::Colon) {
-                        self.advance(); // first ':'
-                        let stop = if matches!(self.peek(), Tok::Colon | Tok::RBracket) {
-                            None
-                        } else {
-                            Some(Box::new(self.expr(0)?))
-                        };
-                        let step = if matches!(self.peek(), Tok::Colon) {
-                            self.advance(); // second ':'
-                            if matches!(self.peek(), Tok::RBracket) {
-                                None
-                            } else {
-                                Some(Box::new(self.expr(0)?))
+                    e = if !tuple {
+                        match items.pop().expect("one item") {
+                            SubscriptItem::Value(index) => {
+                                mk(ExprKind::Index(Box::new(e), Box::new(index)))
                             }
-                        } else {
-                            None
-                        };
-                        self.expect(&Tok::RBracket, "']'")?;
-                        e = Expr {
-                            kind: ExprKind::Slice {
+                            SubscriptItem::Slice(start, stop, step) => mk(ExprKind::Slice {
                                 obj: Box::new(e),
-                                start: first,
+                                start,
                                 stop,
                                 step,
-                            },
-                            line,
-                            span: (0, 0),
-                            full_span: (0, 0),
-                        };
-                    } else {
-                        let mut index = first.ok_or_else(|| {
-                            CompileError::at(
-                                line,
-                                "empty subscript: write xs[i] or a slice xs[a:b]",
-                            )
-                        })?;
-                        // `a[i, j]` is `a[(i, j)]` in CPython: one tuple
-                        // index (what a grid or a numpy-style array takes).
-                        if matches!(self.peek(), Tok::Comma) {
-                            let mut items = vec![*index];
-                            while matches!(self.peek(), Tok::Comma) {
-                                self.advance();
-                                if matches!(self.peek(), Tok::RBracket) {
-                                    break; // `a[i,]`: a one-item tuple
-                                }
-                                if matches!(self.peek(), Tok::Colon) {
-                                    return Err(self.err(
-                                        "a slice inside `a[i, j]` (like `a[0, 1:3]`) isn't \
-                                         supported yet: take one item at a time, `a[0, j]`",
-                                    ));
-                                }
-                                items.push(self.expr(0)?);
-                                if matches!(self.peek(), Tok::Colon) {
-                                    return Err(self.err(
-                                        "a slice inside `a[i, j]` (like `a[0, 1:3]`) isn't \
-                                         supported yet: take one item at a time, `a[0, j]`",
-                                    ));
-                                }
-                            }
-                            index = Box::new(Expr {
-                                kind: ExprKind::Tuple(items),
-                                line,
-                                span: (0, 0),
-                                full_span: (0, 0),
-                            });
+                            }),
                         }
-                        self.expect(&Tok::RBracket, "']'")?;
-                        e = Expr {
-                            kind: ExprKind::Index(Box::new(e), index),
-                            line,
-                            span: (0, 0),
-                            full_span: (0, 0),
-                        };
-                    }
+                    } else {
+                        let parts = items
+                            .into_iter()
+                            .map(|it| match it {
+                                SubscriptItem::Value(v) => v,
+                                SubscriptItem::Slice(start, stop, step) => {
+                                    let part = |p: Option<Box<Expr>>| {
+                                        p.map_or_else(|| mk(ExprKind::NoneLit), |b| *b)
+                                    };
+                                    mk(ExprKind::Call(
+                                        crate::modules::SLICE_CLASS.to_string(),
+                                        vec![part(start), part(stop), part(step)],
+                                    ))
+                                }
+                            })
+                            .collect();
+                        mk(ExprKind::Index(
+                            Box::new(e),
+                            Box::new(mk(ExprKind::Tuple(parts))),
+                        ))
+                    };
                 }
                 Tok::Dot => {
                     let line = self.line();

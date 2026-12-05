@@ -867,6 +867,37 @@ fn emit_class_glue(classes: &ClassTable, dispatchers: &[(String, usize)]) -> (St
         defs.push('\n');
     }
 
+    // --- p2w_make_slice: `obj[1:3]` on an instance is
+    // obj.__getitem__(slice(1, 3, None)), as in CPython, so the runtime's
+    // p2w_slice asks the module for a `slice` (the spliced class,
+    // `modules::SLICE_CLASS`). BORROWS the three bounds; returns an owned
+    // instance, or 0 when the program has no `slice` class (then no class has
+    // __getitem__ either, and the runtime raises "not subscriptable"). ALWAYS
+    // defined — the runtime links against it.
+    let mut b = String::from("define i32 @p2w_make_slice(i32 %a, i32 %b, i32 %c) {\nentry:\n");
+    match (
+        classes.ids.get(crate::modules::SLICE_CLASS),
+        classes.resolve(crate::modules::SLICE_CLASS, "__init__"),
+    ) {
+        (Some(&cid), Some((owner, 4))) => {
+            let decl = &classes.decls[cid as usize];
+            let (nslots, nfloats) = (decl.slots.len(), decl.fslots.len());
+            b.push_str(&format!(
+                "  %o = call i32 @p2w_obj_new(i32 {cid}, i32 {nslots}, i32 {nfloats})\n\
+                 \x20 call void @p2w_retain(i32 %o)\n\
+                 \x20 call void @p2w_retain(i32 %a)\n\
+                 \x20 call void @p2w_retain(i32 %b)\n\
+                 \x20 call void @p2w_retain(i32 %c)\n\
+                 \x20 %r = call i32 @m_{owner}___init__(i32 %o, i32 %a, i32 %b, i32 %c)\n\
+                 \x20 call void @p2w_release(i32 %r)\n\
+                 \x20 ret i32 %o\n}}\n"
+            ));
+        }
+        _ => b.push_str("  ret i32 0\n}\n"),
+    }
+    defs.push_str(&b);
+    defs.push('\n');
+
     // --- p2w_obj_op: operator-dunder dispatch (the runtime's op hooks call
     // this for any instance operand). Per op: switch class_id(a) over the
     // classes whose chain defines the dunder -> direct call (operands

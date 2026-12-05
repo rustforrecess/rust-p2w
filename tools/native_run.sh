@@ -540,6 +540,8 @@ run_case round_exact 'print(round(2.675, 2))\nprint(round(25.0, -1))\nprint(roun
 run_case fmt_types 'x = 0.000123456\nprint(f"{x:.3e}", f"{x:g}", f"{x:E}", f"{6.02e23:.2e}")\nprint(f"{100.0:.3}", f"{3.14159:.3}", f"{9.9996:.3g}", f"{1234567.0:g}")\nprint(f"{0.125:.1%}", f"{7:%}", f"{5:.2e}", f"{-0.0:g}")\nprint(f"[{3.14159:>10.3e}]", f"[{0.5:*^9.1%}]", f"[{2.5:<8g}]")\n' '1.235e-04 0.000123456 1.234560E-04 6.02e+23\n1e+02 3.14 10 1.23457e+06\n12.5% 700.000000% 5.00e+00 -0\n[ 3.142e+00] [**50.0%**] [2.5     ]' || fails=$((fails+1))
 # import ... as ...: rewritten to the plain import in the front end.
 run_case import_alias 'import math as m\nfrom math import sqrt as root, pi\nfrom units import mm as millimetres\nprint(m.sqrt(2.0), m.pi == pi, root(16.0))\nprint(millimetres(5))\n' '1.4142135623730951 True 4.0\n5.0 mm' || fails=$((fails+1))
+# obj[1:3] and obj[i, 1:3] hand __getitem__ a slice (the spliced class).
+run_case getitem_slices 'class G:\n    def __getitem__(self, key):\n        return key\n\ng = G()\nprint(g[1:3], g[::-1], g[0, 2:])\nk = g[:4]\nprint(isinstance(k, slice), k.stop, k.indices(10), slice(3))\nprint([1, 2, 3][None:2])\n' 'slice(1, 3, None) slice(None, None, -1) (0, slice(2, None, None))\nTrue 4 (0, 4, 1) slice(None, 3, None)\n[1, 2]' || fails=$((fails+1))
 run_case fmt_width 'n = 42\nprint(f"{n:5d}|")\nprint(f"{7:04d}")\nprint(f"{5:^5d}|")\n' '   42|\n0007\n  5  |' || fails=$((fails+1))
 run_case fmt_str 's = "hi"\nprint(f"[{s:>5}]")\nprint(f"[{s:5}]")\n' '[   hi]\n[hi   ]' || fails=$((fails+1))
 run_case set_sorted_display 'print({3, 1, 2})\nprint({2.5, 1, 3})\n' '{1, 2, 3}\n{1, 2.5, 3}' || fails=$((fails+1))

@@ -457,8 +457,17 @@ fn slice_bounds(len: i64, start_v: Value, stop_v: Value, step_v: Value) -> (i64,
 /// `obj[start:stop:step]` for lists and strings — Python slice semantics: each
 /// bound is `V_NONE` when omitted, indices may be negative, and a negative step
 /// reverses. Returns a fresh list/string (owning retained elements for a list).
+/// An instance gets `obj.__getitem__(slice(start, stop, step))`, as in CPython.
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_slice(obj: Value, start_v: Value, stop_v: Value, step_v: Value) -> Value {
+    if is_obj(obj) {
+        let s = unsafe { p2w_make_slice(start_v, stop_v, step_v) };
+        if s != 0 {
+            let r = unsafe { p2w_obj_op(OP_GETITEM, obj, s) }; // borrows both
+            p2w_release(s);
+            return r;
+        }
+    }
     if !(is_heap(obj) && matches!(obj_tag(obj), T_STR | T_LIST)) {
         trap_msg(&messages::TYPE_NOT_SUBSCRIPTABLE, type_label(obj));
     }
@@ -4016,6 +4025,10 @@ unsafe extern "C" {
     /// (op codes above; `__eq__` includes reflected + identity fallback).
     /// BORROWS both operands; returns an owned value.
     fn p2w_obj_op(op: i32, a: Value, b: Value) -> Value;
+    /// A `slice(start, stop, step)` instance, for `obj[1:3]` on an instance
+    /// — GENERATED per module (the spliced `slice` class). BORROWS the
+    /// bounds; returns an owned instance, or 0 when the program has none.
+    fn p2w_make_slice(start: Value, stop: Value, step: Value) -> Value;
     /// `obj[key] = value` through the class's `__setitem__` — GENERATED per
     /// module. BORROWS `obj`; `key` and `value` pass (owned) to the method.
     /// Returns 1, or 0 when the class has none (nothing was consumed).
@@ -4703,6 +4716,13 @@ mod tests {
     #[unsafe(no_mangle)]
     extern "C" fn p2w_obj_op(_op: i32, _a: Value, _b: Value) -> Value {
         panic!("p2w_obj_op is module-generated; unit tests must not reach it");
+    }
+
+    // ...and slicing an instance asks the module for a `slice` (no
+    // instances in unit tests: answer "no slice class").
+    #[unsafe(no_mangle)]
+    extern "C" fn p2w_make_slice(_a: Value, _b: Value, _c: Value) -> Value {
+        0
     }
 
     // ...and item assignment on an instance references the module-generated

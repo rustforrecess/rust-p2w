@@ -343,6 +343,104 @@ fn rename_uses_only(stmts: &mut [Stmt], map: &BTreeMap<String, String>) {
     }
 }
 
+/// The spliced `slice` class's internal name: one no program can write, so
+/// the parser's `a[i, 1:3]` reaches it even if a program has its own
+/// `slice`. Shown to the student as `slice` (`display_name`).
+pub(crate) const SLICE_CLASS: &str = "builtins.slice";
+
+const SLICE_SOURCE: &str = include_str!("../stdlib/_slice.py");
+
+/// Does the program reach `name` anywhere (a call, a read, a class base)?
+fn uses(stmts: &[Stmt], name: &str) -> bool {
+    first_use(stmts, name).is_some()
+}
+
+/// The `slice` built-in (stdlib/_slice.py), spliced in like a module when
+/// a program can use it: it names `slice`, it slices inside a tuple index
+/// (`a[i, 1:3]`, which the parser turns into a `slice(...)` call), or some
+/// class defines `__getitem__`/`__setitem__` (so `obj[1:3]` hands it a
+/// slice). A program that only slices lists and strings never gets it.
+///
+/// Every call is normalised to three arguments first, CPython's two
+/// spellings: `slice(stop)` and `slice(start, stop[, step])`.
+pub fn lower_slice_class(program: &mut Vec<Stmt>) -> Result<(), CompileError> {
+    let mut bound = Vec::new();
+    bound_names(program, &mut bound);
+    let own_slice = bound.iter().any(|(n, _)| n == "slice");
+    if !own_slice && uses(program, "slice") {
+        let map = BTreeMap::from([("slice".to_string(), SLICE_CLASS.to_string())]);
+        rename_uses_only(program, &map);
+    }
+    let has_item_dunder = program.iter().any(|s| {
+        matches!(&s.kind, StmtKind::ClassDef { methods, .. }
+            if methods.iter().any(|m| m.name == "__getitem__" || m.name == "__setitem__"))
+    });
+    if !has_item_dunder && !uses(program, SLICE_CLASS) {
+        return Ok(());
+    }
+    normalise_slice_calls(program)?;
+    let tokens = crate::lexer::lex(SLICE_SOURCE)?;
+    let mut stmts = crate::parser::parse(&tokens)?;
+    let map = BTreeMap::from([("slice".to_string(), SLICE_CLASS.to_string())]);
+    rename(&mut stmts, &map);
+    stmts.retain(|s| !matches!(&s.kind, StmtKind::Expr(e) if matches!(e.kind, ExprKind::Str(_))));
+    stmts.append(program);
+    *program = stmts;
+    Ok(())
+}
+
+/// `slice(stop)` -> `slice(None, stop, None)`; `slice(a, b)` -> `slice(a,
+/// b, None)`; any other count is CPython's TypeError, at compile time.
+fn normalise_slice_calls(stmts: &mut [Stmt]) -> Result<(), CompileError> {
+    fn fix(e: &mut Expr, err: &mut Option<CompileError>) {
+        crate::fnval::each_child_expr_mut(e, &mut |c| fix(c, err));
+        let line = e.line;
+        if let ExprKind::Call(n, args) = &mut e.kind
+            && n == SLICE_CLASS
+        {
+            let none = |e: &Expr| Expr {
+                kind: ExprKind::NoneLit,
+                line: e.line,
+                span: e.span,
+                full_span: e.full_span,
+            };
+            match args.len() {
+                1 => {
+                    let stop = args.remove(0);
+                    *args = vec![none(&stop), stop.clone(), none(&stop)];
+                }
+                2 => {
+                    let n = none(&args[1]);
+                    args.push(n);
+                }
+                3 => {}
+                k => {
+                    let text = if k == 0 {
+                        "TypeError: slice expected at least 1 argument, got 0".to_string()
+                    } else {
+                        format!("TypeError: slice expected at most 3 arguments, got {k}")
+                    };
+                    err.get_or_insert(CompileError::at(line, text).with_kind(ErrorKind::Type));
+                }
+            }
+        }
+    }
+    let mut err = None;
+    for s in stmts.iter_mut() {
+        crate::hoist::stmt_exprs_mut(s, &mut |e| fix(e, &mut err));
+        if err.is_none() {
+            crate::hoist::child_blocks_mut(s, &mut |b| {
+                if err.is_none()
+                    && let Err(x) = normalise_slice_calls(b)
+                {
+                    err = Some(x);
+                }
+            });
+        }
+    }
+    err.map_or(Ok(()), Err)
+}
+
 /// The name an import entry binds in the program: `"numpy as np"` binds
 /// `np`, `"math:sqrt"` binds `sqrt`, `"math"` binds `math`. (The parser
 /// keeps an alias in the entry as ` as name`; see `lower_import_aliases`.)

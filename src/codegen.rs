@@ -8744,6 +8744,26 @@ impl Gen {
                     Some(e) => self.value_expr(cx, e)?,
                     None => none,
                 };
+                // `obj[1:3]` on an object with __getitem__ is
+                // obj.__getitem__(slice(1, 3, None)), as in CPython. The
+                // `slice` class is spliced in only when some class defines
+                // __getitem__/__setitem__ (`modules::lower_slice_class`), so
+                // a program that only slices lists keeps the plain call.
+                let class = crate::modules::SLICE_CLASS;
+                if let Some((owner, 3)) = self.resolve_method(class, "__init__") {
+                    let [vo, va, vb, vc, vs] = [VAL; 5].map(|t| cx.scratch_local(t));
+                    let name = str_lit("__getitem__");
+                    return Ok(format!(
+                        "(block (result (ref null any)) \
+                         (local.set ${vo} {o}) (local.set ${va} {s}) (local.set ${vb} {st}) (local.set ${vc} {sp}) \
+                         (if (result (ref null any)) (call $obj_has (local.get ${vo}) {name}) \
+                         (then \
+                           (local.set ${vs} (call $new_object (global.get $g_class_{class}))) \
+                           (drop (call $mt_{owner}___init__ (local.get ${vs}) (local.get ${va}) (local.get ${vb}) (local.get ${vc}))) \
+                           (call $obj_call1 (local.get ${vo}) (local.get ${vs}) {name})) \
+                         (else (call $py_slice (local.get ${vo}) (local.get ${va}) (local.get ${vb}) (local.get ${vc})))))"
+                    ));
+                }
                 Ok(format!("(call $py_slice {o} {s} {st} {sp})"))
             }
             ExprKind::Attr(obj, name) => {

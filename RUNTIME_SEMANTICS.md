@@ -227,7 +227,7 @@ A method's last parameters may have defaults, as in CPython: `Sensor('ir')` fill
 | `d[2, 3] = 'goal'` | value | `{(0, 0): 'start', (2, 3): 'goal'} goal` |
 | `[[1, 2], [3, 4]][0, 1]` | trap | `TypeError: list indices must be integers or slices, not tuple` |
 | `no __setitem__` | trap | `TypeError: 'G' object does not support item assignment` |
-| `a[0, 1:3]` | compile error | `line 2: a slice inside `a[i, j]` (like `a[0, 1:3]`) isn't supported yet: take one item at a time, `a[0, j]`` |
+| `a[0, 1:3]` | trap | `TypeError: list indices must be integers or slices, not tuple` |
 
 ## Trigonometry
 
