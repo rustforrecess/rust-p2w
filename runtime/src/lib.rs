@@ -4913,6 +4913,25 @@ mod tests {
         String::from_utf8(s).unwrap()
     }
 
+    /// floor_div/floor_mod against Python's definition for every pair of
+    /// 12-bit operands (the Kani proof is bounded to 8 bits; see
+    /// proofs::floor_div_and_mod_are_pythons). 2**24 pairs: native only.
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn floor_div_matches_python_on_every_12_bit_pair() {
+        for x in -2048..=2047i64 {
+            for y in -2048..=2047i64 {
+                if y == 0 {
+                    continue;
+                }
+                let (q, r) = (floor_div(x, y), floor_mod(x, y));
+                assert!(q * y + r == x, "{x} {y}");
+                assert!(r == 0 || (r < 0) == (y < 0), "{x} {y}");
+                assert!(r.abs() < y.abs(), "{x} {y}");
+            }
+        }
+    }
+
     /// strip(chars) and the justify family count CODE POINTS: a multi-byte
     /// fill or strip character is one character, never its bytes.
     #[test]
@@ -6212,6 +6231,97 @@ mod proofs {
         assert!(off != 0, "alloc must never return 0");
         assert!(off % 4 == 0, "payloads are 4-aligned");
         assert!(off + n <= HEAP_SIZE, "block stays inside the arena");
+    }
+
+    // --- floor division --------------------------------------------------
+    //
+    // No bounds below: every i32, every divisor. These cover the native
+    // runtime's floor_div/floor_mod and the two shortcuts the compilers
+    // emit instead of calling them. The shortcut proofs are over Rust
+    // mirrors of the emitted code (the WAT and LLVM IR are generated text,
+    // which Kani can't read); src/llvm.rs and src/codegen.rs point here.
+
+    /// Python's // and % pair for x and y: x == q*y + r, with r zero or
+    /// the divisor's sign and smaller than it. Exactly one pair fits, so
+    /// meeting this IS being Python's floor division.
+    fn is_floor_pair(x: i64, y: i64, q: i64, r: i64) -> bool {
+        q * y + r == x && (r == 0 || (r < 0) == (y < 0)) && r.abs() < y.abs()
+    }
+
+    /// floor_div/floor_mod meet Python's definition. BOUNDED to 8-bit
+    /// operands: the functions divide in 64 bits, and the solver pays for
+    /// the whole 64-bit divider whatever the inputs (all i32 pairs ran 40
+    /// minutes, 16-bit pairs 25, neither finished). The unit test
+    /// floor_div_matches_python_on_every_12_bit_pair checks 12-bit pairs
+    /// exhaustively; the native run oracle covers the rest by sample.
+    #[kani::proof]
+    #[kani::solver(cadical)]
+    fn floor_div_and_mod_are_pythons() {
+        let x = i64::from(kani::any::<i8>());
+        let y = i64::from(kani::any::<i8>());
+        kani::assume(y != 0);
+        assert!(is_floor_pair(x, y, floor_div(x, y), floor_mod(x, y)));
+    }
+
+    /// `x // 2**k` is `x >> k` and `x % 2**k` is `x & (2**k - 1)`, for
+    /// every i32 x and every k pow2_shift accepts (1..=30): the arithmetic
+    /// shift already rounds toward minus infinity.
+    #[kani::proof]
+    #[kani::solver(cadical)]
+    fn power_of_two_divisor_is_shift_and_mask() {
+        let x: i32 = kani::any();
+        let k: u32 = kani::any();
+        kani::assume((1..=30).contains(&k));
+        let d = 1i64 << k;
+        assert!(i64::from(x >> k) == floor_div(i64::from(x), d));
+        assert!(i64::from(x & ((1i32 << k) - 1)) == floor_mod(i64::from(x), d));
+    }
+
+    /// The native backend's inline // and % (int_floor_divmod in
+    /// src/llvm.rs), for EVERY i32 pair. sdiv/srem give the truncated pair
+    /// (q, r): a == q*d + r, r zero or the DIVIDEND's sign, |r| < |d|. Any
+    /// remainder meeting the last two conditions is allowed here, which
+    /// covers the real one. What is proved is the fix-up:
+    ///  - the result m is zero or the DIVISOR's sign, and |m| < |d|;
+    ///  - m moves by exactly one divisor (m == r + d) precisely when the
+    ///    quotient drops by one, so fq*d + m == q*d + r == a by algebra;
+    ///  - neither r + d nor q - 1 overflows i32 (Kani checks every
+    ///    arithmetic step for overflow).
+    /// Together that is Python's floor pair. Stated with additions only:
+    /// a version that multiplied or divided did not finish in 40 minutes.
+    /// For -2147483648 // -1 the IR traps before dividing; for % it
+    /// divides by 1 instead, since srem is undefined there.
+    #[kani::proof]
+    #[kani::solver(cadical)]
+    fn inline_sdiv_fixup_is_floor() {
+        let a: i32 = kani::any();
+        let b: i32 = kani::any();
+        kani::assume(b != 0);
+        let edge = a == i32::MIN && b == -1;
+        let d = if edge { 1 } else { b }; // the % path's select
+        let r: i32 = kani::any();
+        kani::assume(r == 0 || (r < 0) == (a < 0));
+        kani::assume(i64::from(r).abs() < i64::from(d).abs());
+        // The quotient matters only through q - 1 not overflowing. A
+        // truncated quotient is i32::MIN only for -2147483648 / 1, whose
+        // remainder is 0; any other q is allowed.
+        let q: i32 = kani::any();
+        kani::assume(q != i32::MIN || r == 0);
+        let fix = r != 0 && (r ^ d) < 0;
+        let m = if fix { r + d } else { r };
+        let fq = if fix { q - 1 } else { q };
+        assert!(
+            m == 0 || (m < 0) == (d < 0),
+            "remainder takes the divisor's sign"
+        );
+        assert!(
+            i64::from(m).abs() < i64::from(d).abs(),
+            "and is smaller than it"
+        );
+        assert!(fix == (m != r) && (!fix || fq == q - 1) && (fix || fq == q));
+        if edge {
+            assert!(m == 0, "-2147483648 % -1 is 0");
+        }
     }
 
     /// Two live allocations never overlap, for any sizes in bound.

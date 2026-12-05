@@ -5410,7 +5410,10 @@ fn zero_init(repr: Repr) -> &'static str {
 
 impl FuncEmitter<'_> {
     /// Python's `//` (op FloorDiv) or `%` on two raw i32s. `b` is the
-    /// divisor's expression, to spot a literal power of two.
+    /// divisor's expression, to spot a literal power of two. Kani proves a
+    /// Rust mirror of this sequence equal to floor division for every i32
+    /// pair (runtime `proofs::inline_sdiv_fixup_is_floor` and
+    /// `power_of_two_divisor_is_shift_and_mask`): change one, change both.
     fn int_floor_divmod(&mut self, op: BinOp, va: &str, vb: &str, b: &Expr) -> String {
         let floor = op == BinOp::FloorDiv;
         if let ExprKind::Int(d) = b.kind

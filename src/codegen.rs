@@ -7072,7 +7072,9 @@ fn read_line_helper() -> Func {
 
 /// `Some(k)` when `d` is 2**k for 1 <= k <= 30, the divisors whose floor
 /// quotient is `x >> k` and whose remainder is `x & (d - 1)`. Shared with
-/// the native backend so both pick the same divisors.
+/// the native backend so both pick the same divisors. Kani proves that
+/// identity for every i32 and every such k (runtime
+/// `proofs::power_of_two_divisor_is_shift_and_mask`).
 pub(crate) fn pow2_shift(d: i64) -> Option<u32> {
     (2..=1 << 30)
         .contains(&d)
