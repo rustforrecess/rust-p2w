@@ -50,6 +50,11 @@ pub extern "C" fn p2w_putc(c: u8) {
     });
 }
 
+/// Was the last byte read a CR? Enter arrives as CR, LF, or CR LF
+/// depending on the terminal; a LF straight after a CR is the same
+/// keypress and is dropped, or the next input() would read an empty line.
+static LAST_WAS_CR: Mutex<RefCell<bool>> = Mutex::new(RefCell::new(false));
+
 /// Byte source for input(). A serial line has no end-of-input, so this
 /// waits for the next byte; a terminal's Enter arrives as CR, and the
 /// runtime ends a line on LF. Typed characters are echoed, as a terminal
@@ -69,6 +74,10 @@ pub extern "C" fn p2w_getc() -> i32 {
                 .and_then(|s| s.read_byte().ok())
         });
         if let Some(b) = byte {
+            let after_cr = critical_section::with(|cs| LAST_WAS_CR.borrow(cs).replace(b == b'\r'));
+            if b == b'\n' && after_cr {
+                continue;
+            }
             let c = if b == b'\r' { b'\n' } else { b };
             p2w_putc(c);
             return c as i32;
@@ -210,7 +219,11 @@ fn subscribe(topic: usize, id: i32) {
 }
 
 fn tilt_threshold(state: i32) -> f64 {
-    if state == TILTED { TILTED_DEG } else { FLIPPED_DEG }
+    if state == TILTED {
+        TILTED_DEG
+    } else {
+        FLIPPED_DEG
+    }
 }
 
 fn next_tilt_state(mut s: i32, deg: f64) -> i32 {

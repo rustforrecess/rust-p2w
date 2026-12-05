@@ -244,8 +244,25 @@ stubs for the file functions a board doesn't have.
 Not yet: `read_temperature()` stops with "isn't on the ESP32-S3 board yet".
 esp-hal has no temperature-sensor driver for the S3 (`tsens` is built only
 for chips with `soc_has_tsens`), and a raw read needs Espressif's
-calibration. Programs build to images of about 100-140 KB; none has run on a
-board yet.
+calibration. Programs build to images of about 100-150 KB.
+
+**Run on a real XIAO ESP32S3 (2026-12-05).** The chip reports as ESP32-S3
+revision v0.2 with 8 MB flash, and its console appears on Windows as "USB
+JTAG/serial debug unit" (USB ID 303A:1001). A program with a class, floats,
+`round`, floor division by every sign, string methods, a dict, a
+comprehension and a 100,000-step loop printed output identical to CPython's,
+line for line. `input()` works with CR, LF and CR LF line ends.
+
+- A power-only USB-C cable gives no device at all, not even a driver error.
+  If nothing appears, change the cable before trying anything else.
+- `espflash flash --port COMn image.elf` flashes. The console is plain
+  serial at any baud; pulsing RTS resets the chip so a program's output can
+  be read from its start.
+
+Enter arrives as CR, LF or CR LF depending on the terminal. Both boards'
+`p2w_getc` treat each as one line end. Before, a CR LF ended one line and
+then the LF ended an empty one, so a second `input()` read `''`
+(`int(input())` failed on the board while the first prompt worked).
 
 ## Debugger
 Reuses the `Vm`-shaped `DebugAdapter` surface from `DEBUGGER_ARCHITECTURE.md`:

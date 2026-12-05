@@ -191,16 +191,28 @@ void p2w_putc(unsigned char c) {
 /* Byte source for input(). A serial line has no end-of-input, so this waits for
  * the next byte. A terminal's Enter arrives as CR, and the runtime ends a line
  * on LF. Typed characters are echoed, as a terminal driver would. */
+/* Enter arrives as CR, LF, or CR LF depending on the terminal. Each is ONE
+ * line end: a LF straight after a CR is the same keypress, so it is
+ * dropped; otherwise the next input() would read an empty line. */
+static int last_was_cr = 0;
+
 int p2w_getc(void) {
-    while (UART0_FR & UART0_FR_RXFE) {
-        /* wait for a byte */
+    for (;;) {
+        while (UART0_FR & UART0_FR_RXFE) {
+            /* wait for a byte */
+        }
+        int c = (int)(UART0_DR & 0xffu);
+        int after_cr = last_was_cr;
+        last_was_cr = (c == '\r');
+        if (c == '\n' && after_cr) {
+            continue;
+        }
+        if (c == '\r') {
+            c = '\n';
+        }
+        p2w_putc((unsigned char)c);
+        return c;
     }
-    int c = (int)(UART0_DR & 0xffu);
-    if (c == '\r') {
-        c = '\n';
-    }
-    p2w_putc((unsigned char)c);
-    return c;
 }
 
 /* The per-run seed behind `import random`. The other hosts fix it for repeatable
