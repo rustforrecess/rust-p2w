@@ -1619,6 +1619,9 @@ pub extern "C" fn p2w_div(a: Value, b: Value) -> Value {
 /// (float operand, or negative exponent like `2 ** -1 == 0.5`) is float.
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_pow(a: Value, b: Value) -> Value {
+    if is_obj(a) || is_obj(b) {
+        return unsafe { p2w_obj_op(OP_POW, a, b) };
+    }
     if !is_float(a)
         && !is_float(b)
         && let (Some(base), Some(exp)) = (num(a), num(b))
@@ -2367,6 +2370,7 @@ const OP_TRUEDIV: i32 = 10;
 const OP_NEG: i32 = 11;
 const OP_MATMUL: i32 = 12;
 const OP_NE: i32 = 13;
+const OP_POW: i32 = 14;
 
 /// A fresh instance of class `class_id` with `slots` value slots and
 /// `floats` float fields, all unset. Layout:

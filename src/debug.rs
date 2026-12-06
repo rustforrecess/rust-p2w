@@ -2625,6 +2625,8 @@ impl Vm {
                             | "__rsub__"
                             | "__rmul__"
                             | "__rtruediv__"
+                            | "__pow__"
+                            | "__rpow__"
                             | "__matmul__"
                             | "__rmatmul__"
                             | "__add__"
@@ -4183,6 +4185,7 @@ impl Vm {
             BinOp::Sub => "__sub__",
             BinOp::Mul => "__mul__",
             BinOp::Div => "__truediv__",
+            BinOp::Pow => "__pow__",
             BinOp::MatMul => "__matmul__",
             BinOp::Lt => "__lt__",
             BinOp::Le => "__le__",
@@ -4238,6 +4241,7 @@ impl Vm {
             BinOp::Sub => Some("__rsub__"),
             BinOp::Mul => Some("__rmul__"),
             BinOp::Div => Some("__rtruediv__"),
+            BinOp::Pow => Some("__rpow__"),
             BinOp::MatMul => Some("__rmatmul__"),
             // Comparisons reflect into each other: `2 < v` is v.__gt__(2).
             BinOp::Lt => Some("__gt__"),
@@ -6036,11 +6040,11 @@ mod tests {
             "4.0\n"
         );
         // An unavailable module is a clean error, not a crash.
-        let mut s = Stepper::new("import numpy\n").unwrap();
+        let mut s = Stepper::new("import pandas\n").unwrap();
         while s.is_paused() {
             s.step();
         }
-        assert!(matches!(s.status(), Status::Error { message, .. } if message.contains("numpy")));
+        assert!(matches!(s.status(), Status::Error { message, .. } if message.contains("pandas")));
     }
 
     #[test]
@@ -6657,6 +6661,18 @@ mod tests {
 
     /// `g[i, j]` reads and writes through __getitem__/__setitem__ with one
     /// tuple index; `+=` reads then writes. Expected output is CPython's.
+    /// `**` on an instance: __pow__, else the right operand's __rpow__
+    /// (`2 ** c`). CPython's output.
+    #[test]
+    fn vm_runs_pow_and_rpow() {
+        assert_eq!(
+            vm_run(
+                "class Cell:\n    def __init__(self, v):\n        self.v = v\n    def __repr__(self):\n        return \"Cell(\" + repr(self.v) + \")\"\n    def __pow__(self, k):\n        return Cell(self.v ** k)\n    def __rpow__(self, base):\n        return Cell(base ** self.v)\nc = Cell(3)\nprint(c ** 2)\nprint(2 ** c)\nprint(c ** 0.5)\nprint(Cell(2.0) ** -1)\n"
+            ),
+            "Cell(9)\nCell(8)\nCell(1.7320508075688772)\nCell(0.5)\n"
+        );
+    }
+
     #[test]
     fn vm_runs_tuple_index_and_setitem() {
         assert_eq!(

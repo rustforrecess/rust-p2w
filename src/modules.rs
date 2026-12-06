@@ -18,8 +18,13 @@ use crate::ast::{Expr, ExprKind, Stmt, StmtKind};
 use crate::error::{CompileError, ErrorKind};
 use std::collections::{BTreeMap, BTreeSet};
 
-/// Every Python-written module: its name and source.
-pub(crate) const MODULES: &[(&str, &str)] = &[("units", include_str!("../stdlib/units.py"))];
+/// Every Python-written module: the name a program imports, and its source.
+/// `numpy` is our NumPy subset, kept in stdlib/ndarray.py so the file never
+/// shadows real NumPy for CPython, which is its oracle.
+pub(crate) const MODULES: &[(&str, &str)] = &[
+    ("units", include_str!("../stdlib/units.py")),
+    ("numpy", include_str!("../stdlib/ndarray.py")),
+];
 
 /// How a class is shown to the student: CPython's `__name__`, so a spliced
 /// `units.Angle` displays as `Angle` (in error messages and the default

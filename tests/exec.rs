@@ -421,6 +421,16 @@ fn assert_raises(src: &str, message_contains: &str) {
 
 // --- pass: an explicit no-op statement ---
 
+/// `**` on an instance: __pow__, else the right operand's __rpow__
+/// (`2 ** c`), before the number paths (a float exponent of 0.5 included).
+#[test]
+fn pow_dispatches_to_pow_and_rpow() {
+    assert_output(
+        "class Cell:\n    def __init__(self, v):\n        self.v = v\n    def __repr__(self):\n        return \"Cell(\" + repr(self.v) + \")\"\n    def __pow__(self, k):\n        return Cell(self.v ** k)\n    def __rpow__(self, base):\n        return Cell(base ** self.v)\nc = Cell(3)\nprint(c ** 2)\nprint(2 ** c)\nprint(c ** 0.5)\nprint(Cell(2.0) ** -1)\n",
+        "Cell(9)\nCell(8)\nCell(1.7320508075688772)\nCell(0.5)\n",
+    );
+}
+
 #[test]
 fn pass_is_a_no_op() {
     // `pass` as an empty body in a def, a loop, and an if — all no-ops. The

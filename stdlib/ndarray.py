@@ -1,0 +1,634 @@
+"""A subset of NumPy's API, written in p2w Python (docs/NDARRAY.md).
+
+Programs write `import numpy as np`, the code they will write in any real
+course. src/modules.rs splices THIS file in under the name `numpy`; the file
+is called ndarray.py so that it never shadows real NumPy. Under CPython the
+same program imports real NumPy, and that is the oracle this file is checked
+against (tools/check_numpy.py, tests/numpy/): results and printed output
+must match.
+
+An array is NumPy's own model, small enough to read: one flat list of
+numbers (the buffer), a shape, and strides (how far to step through the
+buffer for each axis). Indexing a row or taking .T makes a VIEW, a new shape
+and strides over the same buffer, so writing through it changes the
+original, as in NumPy. Arrays have one or two axes, and hold int64 ("i") or
+float64 ("f") numbers.
+"""
+
+import math
+
+
+class ndarray:
+    def __init__(self, data, shape, strides, offset, kind):
+        self.data = data        # the buffer: a flat list, shared by views
+        self.shape = shape      # a tuple, (n,) or (rows, cols)
+        self.strides = strides  # buffer steps per axis, in items
+        self.offset = offset    # where item 0 sits in the buffer
+        self.kind = kind        # "i" int64, "f" float64
+
+    @property
+    def ndim(self):
+        return len(self.shape)
+
+    @property
+    def size(self):
+        if len(self.shape) == 1:
+            return self.shape[0]
+        return self.shape[0] * self.shape[1]
+
+    @property
+    def T(self):
+        if len(self.shape) == 1:
+            return self
+        return ndarray(
+            self.data,
+            (self.shape[1], self.shape[0]),
+            (self.strides[1], self.strides[0]),
+            self.offset,
+            self.kind,
+        )
+
+    def _values(self):
+        # Every item in reading order (row by row).
+        out = []
+        if len(self.shape) == 1:
+            for i in range(self.shape[0]):
+                out.append(self.data[self.offset + i * self.strides[0]])
+        else:
+            for i in range(self.shape[0]):
+                for j in range(self.shape[1]):
+                    out.append(self.data[self.offset + i * self.strides[0] + j * self.strides[1]])
+        return out
+
+    def __len__(self):
+        return self.shape[0]
+
+    def __iter__(self):
+        items = []
+        for i in range(self.shape[0]):
+            items.append(self[i])
+        return iter(items)
+
+    def _axis(self, k, axis):
+        # An index on one axis: (start, count, step), negatives counted
+        # from the end, as NumPy does.
+        n = self.shape[axis]
+        if isinstance(k, slice):
+            start, stop, step = k.indices(n)
+            count = 0
+            if step > 0 and stop > start:
+                count = (stop - start + step - 1) // step
+            if step < 0 and stop < start:
+                count = (start - stop - step - 1) // (-step)
+            return (start, count, step)
+        if k < 0:
+            k = k + n
+        if k < 0 or k >= n:
+            # NumPy's words, which name the axis and its size.
+            _index_error(k, axis, n)
+        return (k, -1, 0)
+
+    def _view(self, key):
+        # The view `key` selects: a tuple of per-axis (start, count, step),
+        # where count -1 means a single index that removes the axis.
+        if not isinstance(key, tuple):
+            key = (key,)
+        offset = self.offset
+        shape = []
+        strides = []
+        for axis in range(len(self.shape)):
+            if axis < len(key):
+                start, count, step = self._axis(key[axis], axis)
+            else:
+                start, count, step = (0, self.shape[axis], 1)
+            offset = offset + start * self.strides[axis]
+            if count >= 0:
+                shape.append(count)
+                strides.append(step * self.strides[axis])
+        return (offset, shape, strides)
+
+    def __getitem__(self, key):
+        offset, shape, strides = self._view(key)
+        if len(shape) == 0:
+            return self.data[offset]
+        return ndarray(self.data, tuple(shape), tuple(strides), offset, self.kind)
+
+    def __setitem__(self, key, value):
+        offset, shape, strides = self._view(key)
+        if len(shape) == 0:
+            self.data[offset] = _store(value, self.kind)
+            return
+        target = ndarray(self.data, tuple(shape), tuple(strides), offset, self.kind)
+        n = len(shape)
+        if isinstance(value, ndarray):
+            source = value._values()
+        else:
+            source = []
+            for i in range(target.size):
+                source.append(value)
+        k = 0
+        if n == 1:
+            for i in range(shape[0]):
+                self.data[offset + i * strides[0]] = _store(source[k], self.kind)
+                k = k + 1
+        else:
+            for i in range(shape[0]):
+                for j in range(shape[1]):
+                    self.data[offset + i * strides[0] + j * strides[1]] = _store(source[k], self.kind)
+                    k = k + 1
+
+    # Arithmetic, item by item. A plain number on either side is used
+    # against every item ("broadcast").
+    def __add__(self, other):
+        return _binary(self, other, "+")
+
+    def __radd__(self, other):
+        return _binary(other, self, "+")
+
+    def __sub__(self, other):
+        return _binary(self, other, "-")
+
+    def __rsub__(self, other):
+        return _binary(other, self, "-")
+
+    def __mul__(self, other):
+        return _binary(self, other, "*")
+
+    def __rmul__(self, other):
+        return _binary(other, self, "*")
+
+    def __truediv__(self, other):
+        return _binary(self, other, "/")
+
+    def __rtruediv__(self, other):
+        return _binary(other, self, "/")
+
+    def __pow__(self, other):
+        return _binary(self, other, "**")
+
+    def __rpow__(self, other):
+        return _binary(other, self, "**")
+
+    def __neg__(self):
+        return _binary(0, self, "-")
+
+    def __matmul__(self, other):
+        return dot(self, other)
+
+    def dot(self, other):
+        return dot(self, other)
+
+    def sum(self):
+        return sum(self)
+
+    def mean(self):
+        return mean(self)
+
+    def max(self):
+        return max(self)
+
+    def min(self):
+        return min(self)
+
+    def argmax(self):
+        return argmax(self)
+
+    def copy(self):
+        return copy(self)
+
+    def tolist(self):
+        if len(self.shape) == 1:
+            return self._values()
+        out = []
+        for i in range(self.shape[0]):
+            out.append(self[i]._values())
+        return out
+
+    def __str__(self):
+        return _format(self, " ", "")
+
+    def __repr__(self):
+        return "array(" + _format(self, ", ", "array(") + ")"
+
+
+def _index_error(k, axis, n):
+    # IndexError with NumPy's message would need `raise`; until then the
+    # list's own IndexError stops the program at the right place.
+    return [][k]
+
+
+def _store(value, kind):
+    if kind == "f":
+        return float(value)
+    return int(value)
+
+
+def _kind_of(value):
+    if isinstance(value, ndarray):
+        return value.kind
+    if isinstance(value, float):
+        return "f"
+    return "i"
+
+
+def _new(values, shape, kind):
+    # A fresh array that owns its buffer, laid out row by row.
+    strides = (1,)
+    if len(shape) == 2:
+        strides = (shape[1], 1)
+    return ndarray(values, shape, strides, 0, kind)
+
+
+def _apply(x, y, op):
+    if op == "+":
+        return x + y
+    if op == "-":
+        return x - y
+    if op == "*":
+        return x * y
+    if op == "/":
+        return x / y
+    return x ** y
+
+
+def _binary(a, b, op):
+    kind = "i"
+    if op == "/" or _kind_of(a) == "f" or _kind_of(b) == "f":
+        kind = "f"
+    shape = (0,)
+    xs = []
+    ys = []
+    if isinstance(a, ndarray):
+        shape = a.shape
+        xs = a._values()
+    if isinstance(b, ndarray):
+        if isinstance(a, ndarray) and a.shape != b.shape:
+            _shape_error(a.shape, b.shape)
+        shape = b.shape
+        ys = b._values()
+    n = shape[0]
+    if len(shape) == 2:
+        n = shape[0] * shape[1]
+    out = []
+    for k in range(n):
+        x = a
+        if isinstance(a, ndarray):
+            x = xs[k]
+        y = b
+        if isinstance(b, ndarray):
+            y = ys[k]
+        out.append(_store(_apply(x, y, op), kind))
+    return _new(out, shape, kind)
+
+
+def _shape_error(s1, s2):
+    # ValueError: operands could not be broadcast together with shapes ...
+    # needs `raise`; stop the program meanwhile.
+    return [][len(s1) + len(s2) + 100]
+
+
+# Making arrays.
+
+def array(obj):
+    if isinstance(obj, ndarray):
+        return copy(obj)
+    kind = "i"
+    values = []
+    if len(obj) > 0 and isinstance(obj[0], list):
+        for row in obj:
+            for v in row:
+                values.append(v)
+        shape = (len(obj), len(obj[0]))
+    else:
+        for v in obj:
+            values.append(v)
+        shape = (len(obj),)
+    for v in values:
+        if isinstance(v, float):
+            kind = "f"
+    stored = []
+    for v in values:
+        stored.append(_store(v, kind))
+    return _new(stored, shape, kind)
+
+
+def _filled(shape, value):
+    if isinstance(shape, int):
+        shape = (shape,)
+    n = shape[0]
+    if len(shape) == 2:
+        n = shape[0] * shape[1]
+    values = []
+    for i in range(n):
+        values.append(value)
+    return _new(values, shape, "f")
+
+
+def zeros(shape):
+    return _filled(shape, 0.0)
+
+
+def ones(shape):
+    return _filled(shape, 1.0)
+
+
+def eye(n):
+    a = _filled((n, n), 0.0)
+    for i in range(n):
+        a.data[i * n + i] = 1.0
+    return a
+
+
+def arange(start, stop=None, step=1):
+    if stop is None:
+        stop = start
+        start = 0
+    kind = "i"
+    if isinstance(start, float) or isinstance(stop, float) or isinstance(step, float):
+        kind = "f"
+    n = math.ceil((stop - start) / step)
+    if n < 0:
+        n = 0
+    values = []
+    for i in range(n):
+        values.append(_store(start + i * step, kind))
+    return _new(values, (n,), kind)
+
+
+def linspace(start, stop, num=50):
+    # NumPy's own arithmetic: item i is i * step + start, and the last
+    # item is exactly `stop`.
+    values = []
+    step = (stop - start) / (num - 1) if num > 1 else 0.0
+    for i in range(num):
+        values.append(i * step + start)
+    if num > 1:
+        values[num - 1] = float(stop)
+    return _new(values, (num,), "f")
+
+
+def copy(a):
+    return _new(a._values(), a.shape, a.kind)
+
+
+# Functions applied to every item.
+
+def _math(v, f):
+    if f == "sqrt":
+        return math.sqrt(v)
+    if f == "sin":
+        return math.sin(v)
+    if f == "cos":
+        return math.cos(v)
+    if f == "exp":
+        return math.exp(v)
+    return math.log(v)
+
+
+def _each(a, f):
+    if not isinstance(a, ndarray):
+        return _math(a, f)
+    out = []
+    for v in a._values():
+        out.append(_math(v, f))
+    return _new(out, a.shape, "f")
+
+
+def sqrt(a):
+    return _each(a, "sqrt")
+
+
+def sin(a):
+    return _each(a, "sin")
+
+
+def cos(a):
+    return _each(a, "cos")
+
+
+def exp(a):
+    return _each(a, "exp")
+
+
+def log(a):
+    return _each(a, "log")
+
+
+def abs(a):
+    if not isinstance(a, ndarray):
+        return a if a >= 0 else -a
+    out = []
+    for v in a._values():
+        out.append(v if v >= 0 else -v)
+    return _new(out, a.shape, a.kind)
+
+
+pi = math.pi
+e = math.e
+
+
+# Reductions over every item.
+
+def _pairwise(xs, lo, n):
+    # NumPy's float sum: blocks of 8 running totals, halves above 128
+    # items, so the rounding matches NumPy's to the last bit.
+    if n < 8:
+        r = -0.0
+        for i in range(lo, lo + n):
+            r = r + xs[i]
+        return r
+    if n <= 128:
+        r = [xs[lo], xs[lo + 1], xs[lo + 2], xs[lo + 3],
+             xs[lo + 4], xs[lo + 5], xs[lo + 6], xs[lo + 7]]
+        i = 8
+        while i < n - n % 8:
+            for k in range(8):
+                r[k] = r[k] + xs[lo + i + k]
+            i = i + 8
+        res = ((r[0] + r[1]) + (r[2] + r[3])) + ((r[4] + r[5]) + (r[6] + r[7]))
+        while i < n:
+            res = res + xs[lo + i]
+            i = i + 1
+        return res
+    n2 = n // 2
+    n2 = n2 - n2 % 8
+    return _pairwise(xs, lo, n2) + _pairwise(xs, lo + n2, n - n2)
+
+
+def sum(a):
+    xs = a._values()
+    if a.kind == "i":
+        t = 0
+        for v in xs:
+            t = t + v
+        return t
+    return _pairwise(xs, 0, len(xs))
+
+
+def mean(a):
+    return sum(a) / a.size
+
+
+def max(a):
+    xs = a._values()
+    best = xs[0]
+    for v in xs:
+        if v > best:
+            best = v
+    return best
+
+
+def min(a):
+    xs = a._values()
+    best = xs[0]
+    for v in xs:
+        if v < best:
+            best = v
+    return best
+
+
+def argmax(a):
+    xs = a._values()
+    k = 0
+    for i in range(len(xs)):
+        if xs[i] > xs[k]:
+            k = i
+    return k
+
+
+def dot(a, b):
+    kind = "f" if a.kind == "f" or b.kind == "f" else "i"
+    if len(a.shape) == 1 and len(b.shape) == 1:
+        t = 0.0 if kind == "f" else 0
+        for k in range(a.shape[0]):
+            t = t + a[k] * b[k]
+        return t
+    if len(a.shape) == 1:
+        a = ndarray(a.data, (1, a.shape[0]), (0, a.strides[0]), a.offset, a.kind)
+        return dot(a, b)[0]
+    if len(b.shape) == 1:
+        rows = []
+        for i in range(a.shape[0]):
+            rows.append(dot(a[i], b))
+        return _new(rows, (a.shape[0],), kind)
+    out = []
+    for i in range(a.shape[0]):
+        for j in range(b.shape[1]):
+            t = 0.0 if kind == "f" else 0
+            for k in range(a.shape[1]):
+                t = t + a[i, k] * b[k, j]
+            out.append(t)
+    return _new(out, (a.shape[0], b.shape[1]), kind)
+
+
+# Printing, to NumPy's rules: every item formatted alike, padded to one
+# width, lines wrapped at 75 characters.
+
+def _float_words(xs):
+    finite = []
+    for v in xs:
+        if math.isfinite(v) and v != 0:
+            finite.append(v if v >= 0 else -v)
+    exp_form = False
+    if len(finite) > 0:
+        hi = finite[0]
+        lo = finite[0]
+        for v in finite:
+            if v > hi:
+                hi = v
+            if v < lo:
+                lo = v
+        exp_form = hi >= 1e8 or lo < 0.0001 or hi / lo > 1000.0
+    lefts = []
+    rights = []
+    tails = []
+    for v in xs:
+        if not math.isfinite(v):
+            lefts.append("")
+            rights.append("")
+            tails.append("")
+            continue
+        if exp_form:
+            s = format(v, ".8e")
+            at = s.index("e")
+            tails.append(s[at:])
+            s = s[:at]
+        else:
+            s = format(v, ".8f")
+            tails.append("")
+        s = s.rstrip("0")
+        dot_at = s.index(".")
+        lefts.append(s[:dot_at])
+        rights.append(s[dot_at + 1:])
+    wl = 0
+    wr = 0
+    wt = 0
+    for k in range(len(xs)):
+        if len(lefts[k]) > wl:
+            wl = len(lefts[k])
+        if len(rights[k]) > wr:
+            wr = len(rights[k])
+        if len(tails[k]) > wt:
+            wt = len(tails[k])
+    words = []
+    for k in range(len(xs)):
+        v = xs[k]
+        if not math.isfinite(v):
+            word = "nan" if v != v else ("inf" if v > 0 else "-inf")
+            words.append(word.rjust(wl + wr + wt + 1))
+            continue
+        tail = tails[k]
+        if exp_form and len(tail) < wt:
+            tail = tail[:2] + tail[2:].rjust(wt - 2, "0")
+        # Positional form pads the fraction with spaces; exponent form
+        # writes every mantissa to the same number of digits.
+        fill = "0" if exp_form else " "
+        words.append(lefts[k].rjust(wl) + "." + rights[k].ljust(wr, fill) + tail)
+    return words
+
+
+def _words(a):
+    xs = a._values()
+    if a.kind == "f":
+        return _float_words(xs)
+    words = []
+    w = 0
+    for v in xs:
+        if len(str(v)) > w:
+            w = len(str(v))
+    for v in xs:
+        words.append(str(v).rjust(w))
+    return words
+
+
+def _row(words, lo, n, sep, indent, width):
+    # One bracketed row. NumPy wraps before a word that would reach the
+    # last column, which it keeps for the separator or closing bracket.
+    s = ""
+    line = indent
+    for k in range(lo, lo + n):
+        word = words[k]
+        if len(line) + len(word) > width - 1 and len(line) > len(indent):
+            s = s + line.rstrip() + "\n"
+            line = indent
+        line = line + word
+        if k < lo + n - 1:
+            line = line + sep
+    s = s + line
+    return "[" + s[len(indent):] + "]"
+
+
+def _format(a, sep, prefix):
+    words = _words(a)
+    width = 75
+    if prefix != "":
+        width = 74
+    indent = " " * (len(prefix) + 1)
+    if len(a.shape) == 1:
+        return _row(words, 0, a.shape[0], sep, indent, width)
+    rows = []
+    cols = a.shape[1]
+    for i in range(a.shape[0]):
+        rows.append(_row(words, i * cols, cols, sep, indent + " ", width - 1))
+    joiner = sep.rstrip() + "\n" + indent
+    return "[" + joiner.join(rows) + "]"

@@ -545,6 +545,7 @@ const DUNDER_OPS: &[(&str, i32, usize)] = &[
     ("__neg__", 11, 1),
     ("__matmul__", 12, 2),
     ("__ne__", 13, 2),
+    ("__pow__", 14, 2),
 ];
 
 /// Reflected operators: `2 * v` with no `int.__mul__(v)` runs `v.__rmul__(2)`.
@@ -557,6 +558,7 @@ const REFLECTED_OPS: &[(i32, &str)] = &[
     (2, "__rmul__"),
     (10, "__rtruediv__"),
     (12, "__rmatmul__"),
+    (14, "__rpow__"),
     (4, "__gt__"),
     (5, "__ge__"),
     (6, "__lt__"),
@@ -1013,15 +1015,15 @@ fn emit_class_glue(classes: &ClassTable, dispatchers: &[(String, usize)]) -> (St
                 .iter()
                 .find(|(c, _)| c == code)
                 .map(|(_, r)| *r);
-            // Arithmetic (+ - * / and unary -) falls back to the shared
+            // Arithmetic (+ - * / ** and unary -) falls back to the shared
             // "expected a number" message; the rest keep `bad`.
-            let arithmetic = matches!(*code, 0 | 1 | 2 | 10 | 11);
+            let arithmetic = matches!(*code, 0 | 1 | 2 | 10 | 11 | 14);
             // `!=` with no __ne__ on either side is `not (a == b)`, CPython's
             // default; other comparisons keep the unsupported-operand trap.
             let fallback = match *code {
                 12 => "badmat",
                 13 => "nefromeq",
-                0 | 1 | 2 | 10 | 11 => "badnum",
+                0 | 1 | 2 | 10 | 11 | 14 => "badnum",
                 _ => "bad",
             };
             let miss = if is_eq {

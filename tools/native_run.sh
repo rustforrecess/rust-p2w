@@ -508,6 +508,7 @@ run_case dunder_eq_in_list 'class Pt:\n    def __init__(self, x):\n        self.
 run_case dunder_lt 'class Coin:\n    def __init__(self, v):\n        self.v = v\n    def __lt__(self, o):\n        return self.v < o.v\nprint(Coin(1) < Coin(2))\nprint(Coin(3) < Coin(2))\n' 'True\nFalse' || fails=$((fails+1))
 run_case dunder_len_getitem 'class Deck:\n    def __init__(self):\n        self.cards = ["A", "K", "Q"]\n    def __len__(self):\n        return len(self.cards)\n    def __getitem__(self, i):\n        return self.cards[i]\nd = Deck()\nprint(len(d))\nprint(d[0])\nprint(d[2])\n' '3\nA\nQ' || fails=$((fails+1))
 run_case dunder_mul_sub 'class N:\n    def __init__(self, v):\n        self.v = v\n    def __mul__(self, o):\n        return N(self.v * o.v)\n    def __sub__(self, o):\n        return N(self.v - o.v)\n    def __repr__(self):\n        return "N" + str(self.v)\nprint(N(6) * N(7))\nprint(N(10) - N(3))\n' 'N42\nN7' || fails=$((fails+1))
+run_case dunder_pow 'class Cell:\n    def __init__(self, v):\n        self.v = v\n    def __repr__(self):\n        return "Cell(" + repr(self.v) + ")"\n    def __pow__(self, k):\n        return Cell(self.v ** k)\n    def __rpow__(self, base):\n        return Cell(base ** self.v)\nc = Cell(3)\nprint(c ** 2)\nprint(2 ** c)\nprint(c ** 0.5)\nprint(Cell(2.0) ** -1)\n' 'Cell(9)\nCell(8)\nCell(1.7320508075688772)\nCell(0.5)' || fails=$((fails+1))
 
 # --- lambda (desugars to def; the assigned-to-a-name form is THE form) ---
 run_case lambda_basic 'f = lambda x: x + 1\nprint(f(2))\n' '3' || fails=$((fails+1))
@@ -663,6 +664,13 @@ if [ -n "$PY" ]; then
     run_case "$bname" "$bsrc" "$bwant" || fails=$((fails+1))
   done
 fi
+
+# The NumPy subset (stdlib/ndarray.py): each tests/numpy program must print
+# its .out, which tools/check_numpy.py takes from real NumPy.
+for ncase in tests/numpy/*.py; do
+  nname="numpy_$(basename "$ncase" .py)"
+  run_case "$nname" "$(cat "$ncase")" "$(cat "${ncase%.py}.out")" || fails=$((fails+1))
+done
 
 echo "---"
 if [ "$fails" -eq 0 ]; then

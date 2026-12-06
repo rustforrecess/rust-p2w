@@ -4050,6 +4050,16 @@ fn runtime_helpers(uses_math: bool) -> Vec<Func> {
     // stays int (wrapping i32); a float base or negative exponent goes through
     // f64. `0 ** negative` is a ZeroDivisionError.
     let mut b = Body::new();
+    // An instance's __pow__, else the exponent's __rpow__ (`2 ** v`), as for
+    // the other operators.
+    b.push(format!(
+        "(if (call $obj_has (local.get $a) {n}) (then (return (call $obj_call1 (local.get $a) (local.get $b) {n}))))",
+        n = str_lit("__pow__")
+    ));
+    b.push(format!(
+        "(if (call $obj_has (local.get $b) {n}) (then (return (call $obj_call1 (local.get $b) (local.get $a) {n}))))",
+        n = str_lit("__rpow__")
+    ));
     // A FLOAT EXPONENT OF EXACTLY 0.5 IS A SQUARE ROOT, and `f64.sqrt` is a
     // WASM instruction — so `x ** 0.5` is not merely possible, it is one op.
     // It is also the only fractional power a student reaches for: RMS error,
