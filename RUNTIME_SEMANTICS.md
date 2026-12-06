@@ -42,7 +42,7 @@ Traps print their message and then execute `unreachable`. That is CPython's unca
 
 ## Floats
 
-Full fractional `**` and math.exp/log/log2/log10/pow, via libm compiled to WAT (src/math_wat.rs) — the same pinned libm the native runtime links, so both backends agree to the LAST BIT. `x ** 0.5` stays one f64.sqrt instruction. Known bounded caveat: CPython defers to the PLATFORM libm, so a last-ULP digit can differ from a given host's CPython (exp(1.0) on Windows ucrt) — exactly as two CPythons differ from each other.
+Full fractional `**` and math.exp/log/log2/log10/pow, correctly rounded: src/crmath_core.rs (a port of CORE-MATH) is compiled to WAT for the browser (src/math_wat.rs), linked into the native runtime and called by the Stepper, so all three agree to the LAST BIT. `x ** 0.5` stays one f64.sqrt instruction. CPython defers to the PLATFORM libm, which is not correctly rounded everywhere, so a last digit can differ from a given host's CPython; where it does, p2w has the correctly rounded value.
 
 | program | where | result |
 |---|---|---|
@@ -56,8 +56,8 @@ Full fractional `**` and math.exp/log/log2/log10/pow, via libm compiled to WAT (
 | `2.25 ** 0.5` | value | `1.5` |
 | `h = 0.5; 16 ** h` | value | `4.0` |
 | `8 ** 0.3333` | value | `1.999861375368307` |
-| `2 ** 2.5` | value | `5.65685424949238` |
-| `2 ** -1.5` | value | `0.35355339059327373` |
+| `2 ** 2.5` | value | `5.656854249492381` |
+| `2 ** -1.5` | value | `0.3535533905932738` |
 | `math.exp(1.0)` | value | `2.718281828459045` |
 | `read_temperature() [simulated]` | value | `21.0` |
 | `robot module [stand-ins]` | value | `2000 ⏎ False ⏎ 0.0 ⏎ False ⏎ 150.0 ⏎ True ⏎ 2 ⏎ True` |

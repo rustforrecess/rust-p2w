@@ -189,13 +189,15 @@ pub fn groups() -> Vec<Group> {
         Group {
             title: "Floats",
             note: "Full fractional `**` and math.exp/log/log2/log10/pow, \
-                   via libm compiled to WAT (src/math_wat.rs) — the same \
-                   pinned libm the native runtime links, so both backends \
-                   agree to the LAST BIT. `x ** 0.5` stays one f64.sqrt \
-                   instruction. Known bounded caveat: CPython defers to \
-                   the PLATFORM libm, so a last-ULP digit can differ from \
-                   a given host's CPython (exp(1.0) on Windows ucrt) — \
-                   exactly as two CPythons differ from each other.",
+                   correctly rounded: src/crmath_core.rs (a port of \
+                   CORE-MATH) is compiled to WAT for the browser \
+                   (src/math_wat.rs), linked into the native runtime and \
+                   called by the Stepper, so all three agree to the LAST \
+                   BIT. `x ** 0.5` stays one f64.sqrt instruction. CPython \
+                   defers to the PLATFORM libm, which is not correctly \
+                   rounded everywhere, so a last digit can differ from a \
+                   given host's CPython; where it does, p2w has the \
+                   correctly rounded value.",
             probes: vec![
                 e!("2.5 + 1.5"),
                 e!("2.5 * 2.0"),

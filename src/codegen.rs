@@ -4077,7 +4077,8 @@ fn runtime_helpers(uses_math: bool) -> Vec<Func> {
         3,
         "(then (return (struct.new $FLOAT (f64.sqrt (call $unbox_f64 (local.get $a)))))))",
     );
-    // Any other fractional power: libm's pow when the module carries the
+    // Any other fractional power: the correctly rounded pow
+    // (src/crmath_core.rs) when the module carries the
     // vendored math. A module whose every `**` exponent is a literal int
     // never splices it, and this branch is unreachable there — the trap
     // stays for that case so the symbol always resolves.
@@ -8082,7 +8083,7 @@ impl Gen {
 
     /// `math.<fn>(args)`. sqrt/fabs return a float; floor/ceil/trunc return an
     /// int (Python's behavior). sqrt/fabs/floor/ceil/trunc are single WASM
-    /// instructions; exp/log/log2/log10/pow call the vendored libm WAT
+    /// instructions; exp/log/log2/log10/pow call the vendored math WAT
     /// (src/math_wat.rs), spliced in only when one of them is used.
     /// `random.<fn>(args)` — every arm draws from the guest-side xorshift
     /// state, so sequences are reproducible from the host seed alone.
@@ -9107,7 +9108,7 @@ impl Gen {
             }
             ExprKind::Bin(BinOp::Pow, a, b) => {
                 // An exponent that could be fractional at runtime needs
-                // libm's pow; only a literal int exponent (optionally
+                // the vendored pow; only a literal int exponent (optionally
                 // negated) provably cannot be. `x ** 0.5` still takes
                 // $py_pow's one-instruction f64.sqrt path first.
                 match &b.kind {

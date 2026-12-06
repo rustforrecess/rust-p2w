@@ -1802,7 +1802,7 @@ fn arith(op: BinOp, l: &Value, r: &Value) -> Result<Value, String> {
             Ok(num_result(x - (x / y).floor() * y, ints))
         }
         BinOp::Pow => {
-            let p = x.powf(y);
+            let p = crate::crmath::cr_pow(x, y);
             // int ** non-negative int stays int.
             if ints && y >= 0.0 {
                 Ok(Value::Int(p as i64))
@@ -4719,7 +4719,7 @@ fn math_call(func: &str, args: &[Value]) -> Result<Value, String> {
         let x = as_num(a).ok_or_else(|| format!("math.{func}() needs numbers"))?;
         let y = as_num(b).ok_or_else(|| format!("math.{func}() needs numbers"))?;
         return Ok(Value::Float(match func {
-            "pow" => x.powf(y),
+            "pow" => crate::crmath::cr_pow(x, y),
             "atan2" => crate::crmath::cr_atan2(x, y),
             _ => crate::crmath::cr_hypot(x, y),
         }));

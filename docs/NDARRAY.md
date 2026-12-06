@@ -43,6 +43,11 @@ Results and printed output must equal NumPy's, character for character:
   `sign * exp(sum of log|pivot|)`, NumPy's formula, not a product: that is
   why `det([[1, 2], [3, 4]])` is `-2.0000000000000004` in NumPy.
 - **trapezoid** is `sum(d * (y[1:] + y[:-1]) / 2.0)`, in that order.
+- **Math functions** (`sqrt`, `sin`, `exp`, `log`, `**` and the rest) are
+  correctly rounded on every surface (src/crmath_core.rs, ported from
+  CORE-MATH), so they give the true value to the last digit. NumPy's own
+  `sin` is not correctly rounded and differs by platform, which is why
+  `tests/numpy/sums_and_slopes.py` rounds one long sum of sines.
 
 ## The oracle
 
@@ -58,15 +63,6 @@ To add a feature: write the program in `tests/numpy/`, bless, make all
 three surfaces print it.
 
 ## Not yet
-
-- **`pow` (and so `**` with a fractional exponent) is not yet correctly
-  rounded.** Every other function in `math` is (src/crmath_core.rs, ported
-  from CORE-MATH), so `det`, `sqrt`, `sin` and the rest match NumPy to the
-  last digit. `pow` still comes from the vendored `libm`, accurate to 1
-  ulp, which differs from the correctly rounded value in the last digit on
-  a few percent of inputs. Neither CPython is correctly rounded everywhere
-  either (Windows misses on trig, Linux on `log10`), so correctly rounded
-  is the target every surface can share.
 
 - **Errors with NumPy's words.** Mismatched shapes and an index out of
   range do stop the program, but they print `IndexError: list index out of

@@ -160,14 +160,28 @@ mod decimal;
 /// three give the same bits.
 #[allow(dead_code)]
 mod crmath {
+    /// Exact fused multiply-add. In tests under Miri, std's (same bits):
+    /// libm's checks the CPU with inline assembly, which Miri cannot run.
+    #[cfg(not(all(miri, test)))]
     #[inline(always)]
     fn fma(a: f64, b: f64, c: f64) -> f64 {
         libm::fma(a, b, c)
     }
+    #[cfg(all(miri, test))]
+    #[inline(always)]
+    fn fma(a: f64, b: f64, c: f64) -> f64 {
+        a.mul_add(b, c)
+    }
     /// IEEE square root, correctly rounded.
+    #[cfg(not(all(miri, test)))]
     #[inline(always)]
     fn sqrt(x: f64) -> f64 {
         libm::sqrt(x)
+    }
+    #[cfg(all(miri, test))]
+    #[inline(always)]
+    fn sqrt(x: f64) -> f64 {
+        x.sqrt()
     }
     include!("../../src/crmath_core.rs");
 }
@@ -1651,7 +1665,7 @@ pub extern "C" fn p2w_pow(a: Value, b: Value) -> Value {
         return make_int(acc);
     }
     match (fnum(a), fnum(b)) {
-        (Some(x), Some(y)) => float_alloc(libm::pow(x, y)),
+        (Some(x), Some(y)) => float_alloc(crmath::cr_pow(x, y)),
         _ => trap_num2(a, b),
     }
 }
@@ -4640,7 +4654,7 @@ pub extern "C" fn p2w_math_trunc(v: Value) -> Value {
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_math_pow(a: Value, b: Value) -> Value {
     match (fnum(a), fnum(b)) {
-        (Some(x), Some(y)) => float_alloc(libm::pow(x, y)),
+        (Some(x), Some(y)) => float_alloc(crmath::cr_pow(x, y)),
         _ => trap_num2(a, b),
     }
 }

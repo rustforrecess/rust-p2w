@@ -112,7 +112,7 @@ fn exp_log_log2_log10_are_bit_identical_to_their_sources() {
 }
 
 #[test]
-fn pow_is_bit_identical_to_libm() {
+fn pow_is_bit_identical_to_its_source() {
     let (mut store, instance) = instantiate();
     let f: TypedFunc<(f64, f64), f64> = instance.get_typed_func(&mut store, "pow").unwrap();
     // The exponents students actually reach for, plus adversarial ones.
@@ -133,11 +133,11 @@ fn pow_is_bit_identical_to_libm() {
     for &x in XS {
         for &y in &ys {
             let got = f.call(&mut store, (x, y)).unwrap();
-            let want = libm::pow(x, y);
+            let want = crmath::cr_pow(x, y);
             assert_eq!(
                 got.to_bits(),
                 want.to_bits(),
-                "pow({x:e}, {y}): wasm {got:e} != libm {want:e}"
+                "pow({x:e}, {y}): wasm {got:e} != crmath {want:e}"
             );
         }
     }
@@ -150,10 +150,10 @@ fn pow_is_bit_identical_to_libm() {
         (-1.0, f64::INFINITY),
     ] {
         let got = f.call(&mut store, (a, b)).unwrap();
-        let want = libm::pow(a, b);
+        let want = crmath::cr_pow(a, b);
         assert!(
-            got.to_bits() == want.to_bits() || (got.is_nan() && want.is_nan()),
-            "pow({a}, {b}): wasm {got:e} != libm {want:e}"
+            same(got, want),
+            "pow({a}, {b}): wasm {got:e} != crmath {want:e}"
         );
     }
 }

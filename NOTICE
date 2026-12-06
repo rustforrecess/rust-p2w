@@ -206,7 +206,7 @@ browser's generated math (src/math_wat.rs, built from tools/mathwat) all
 compile this one file, so the three agree with each other and with the
 correctly rounded result on every input.
 
-Ported so far, with each source file's copyright notice:
+Ported, with each source file's copyright notice:
 
   src/binary64/exp/exp.c — Correctly rounded exponential function for
   binary64 values. Copyright (c) 2022-2026 Alexei Sibidanov
@@ -254,11 +254,29 @@ Ported so far, with each source file's copyright notice:
   src/binary64/acos/acos.c — Correctly-rounded arc cosine of binary64
   value. Copyright (c) 2024-2025 Alexei Sibidanov.
 
-One deviation, in atan2's accurate path: where the C cannot decide the
-rounding and exits ("Unexpected worst-case found"), the port returns the
-rounded quotient y/x when x > 0. 25 inputs in CORE-MATH's own atan2.wc
-reach that point; MPFR and mpmath at 600 bits both confirm y/x is the
-correctly rounded answer for all 25. See the comment in atan2_accurate.
+  src/binary64/pow/pow.c and pow.h — Correctly-rounded power function for
+  two binary64 values. Copyright (c) 2022-2025 CERN and Inria. Authors: Tom
+  Hubrecht and Paul Zimmermann. The algorithm is described in T. Hubrecht,
+  C.-P. Jeannerod and P. Zimmermann, "Towards a correctly-rounded and fast
+  power function in binary64 arithmetic", ARITH 2023
+  (https://inria.hal.science/hal-04159652); exact and midpoint results are
+  detected with the rounding boundary test of C. Lauter and V. Lefevre
+  (IEEE Transactions on Computers 58(2), 2009).
+
+  src/binary64/pow/dint.h and qint.h — 128- and 256-bit arithmetic for
+  pow. Copyright (c) 2022, 2023 CERN and Inria. Authors: Tom Hubrecht and
+  Paul Zimmermann.
+
+Two deviations, both where the C cannot decide the rounding and exits
+("Unexpected worst-case found"):
+
+  - atan2's accurate path: the port returns the rounded quotient y/x when
+    x > 0. 25 inputs in CORE-MATH's own atan2.wc reach that point; MPFR
+    and mpmath at 600 bits both confirm y/x is the correctly rounded
+    answer for all 25. See the comment in atan2_accurate.
+  - pow's third (256-bit) phase: the port rounds its 256-bit value
+    instead. No input is known to reach that point: none of the 4 million
+    checked, which include the million in CORE-MATH's pow.wc.
 
 Each file is part of the CORE-MATH project and carries this license:
 
@@ -283,15 +301,16 @@ Each file is part of the CORE-MATH project and carries this license:
 
 The port was checked against CORE-MATH's own C, compiled with clang, bit for
 bit: three million generated inputs per function plus every input in
-CORE-MATH's worst-case file for it.
+CORE-MATH's worst-case file for it (for pow, a million more, of which
+13,727 reach the 256-bit phase).
 
 ================================================================================
 libm (rust-lang) — MIT License
 ================================================================================
 
 src/math_wat.rs contains the compiled WebAssembly text of the libm crate,
-version 0.2.16 — the function pow (not yet ported),
-fma and sqrt (which the CORE-MATH port uses), and their
+version 0.2.16 — the functions fma and sqrt, which the CORE-MATH port
+uses, and their
 compiler-builtins helpers — extracted by tools/gen_math_wat.py from a
 wasm32-unknown-unknown build of tools/mathwat, together with the compiled
 CORE-MATH port above. libm is a port of MUSL's

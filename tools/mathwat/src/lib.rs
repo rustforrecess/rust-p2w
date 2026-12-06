@@ -31,7 +31,7 @@ mod crmath {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn m_pow(a: f64, b: f64) -> f64 {
-    libm::pow(a, b)
+    crmath::cr_pow(a, b)
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn m_exp(x: f64) -> f64 {

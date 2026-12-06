@@ -276,13 +276,12 @@ print(sqrt(4.0))
     );
 }
 
-/// The vendored math. Everything but pow is correctly rounded (the CORE-MATH
-/// port, src/crmath_core.rs), so those rows are the true values, which is
-/// also what CPython prints: exp(1.0) is math.e, 2.718281828459045. The `**`
-/// rows still come from libm and are what IT computes; a few such results
-/// differ from the correctly rounded value in the last digit.
+/// The vendored math is correctly rounded (the CORE-MATH port,
+/// src/crmath_core.rs), so every row is the true value, which is also what
+/// CPython prints: exp(1.0) is math.e, 2.718281828459045, and 2 ** 2.5 is
+/// 5.656854249492381 (libm, used before, said 5.65685424949238).
 #[test]
-fn libm_math_matches_the_vendored_libm() {
+fn math_is_correctly_rounded() {
     assert_output(
         "import math
 print(math.exp(1.0))
@@ -306,8 +305,8 @@ print(2 ** -1.5)
 print(8 ** 0.3333)
 print(2.0 ** 2.0)
 ",
-        "5.65685424949238
-0.35355339059327373
+        "5.656854249492381
+0.3535533905932738
 1.999861375368307
 4.0
 ",
