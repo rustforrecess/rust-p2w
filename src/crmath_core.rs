@@ -3556,13 +3556,16 @@ fn atan2_accurate(y: f64, x: f64) -> f64 {
     // DEVIATION FROM THE C (commit e2e6db2d). Where the rounding cannot be
     // decided, the C prints "Unexpected worst-case found" and exits. 25
     // inputs in CORE-MATH's own atan2.wc reach that point, all with x > 0
-    // and a tiny y/x (around 2^-47 to 2^-52), where atan(y/x) is within
-    // 2^-50 ulp of y/x. For each of them the correctly rounded atan2 is the
-    // rounded quotient t, checked with mpmath at 600 bits, while rounding z
-    // anyway gives the wrong last bit for 2 of them. So here, and only here,
-    // the answer is t. (A shortcut returning t for every tiny |t|, which
-    // the C keeps under `#if 0`, is wrong for some inputs near its
-    // threshold: 7 in 3 million random ones.)
+    // and a tiny y/x (around 2^-47 to 2^-52), where atan(y/x) - y/x is
+    // about -(y/x)^3/3, under 2^-43 ulp. For each of them the correctly
+    // rounded atan2 is the rounded quotient t (checked with MPFR, with
+    // mpmath at 600 bits, and with the exact bracket from the alternating
+    // series), while rounding z anyway gives the wrong last bit for 2 of
+    // them. So here, and only here, the answer is t. This is checked on
+    // every input known to reach this point, not proved for all of them.
+    // (The C's own shortcut for tiny |t|, kept under `#if 0`, is not used:
+    // switched on, it is wrong for 34 of the 229,270 inputs it was tested
+    // on, all with subnormal results.)
     if tint_ambiguous(&z, err) && !inv && x > 0.0 {
         return t;
     }

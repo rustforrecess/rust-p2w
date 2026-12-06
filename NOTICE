@@ -257,8 +257,8 @@ Ported so far, with each source file's copyright notice:
 One deviation, in atan2's accurate path: where the C cannot decide the
 rounding and exits ("Unexpected worst-case found"), the port returns the
 rounded quotient y/x when x > 0. 25 inputs in CORE-MATH's own atan2.wc
-reach that point; mpmath at 600 bits confirms y/x is the correctly rounded
-answer for all 25. See the comment in atan2_accurate.
+reach that point; MPFR and mpmath at 600 bits both confirm y/x is the
+correctly rounded answer for all 25. See the comment in atan2_accurate.
 
 Each file is part of the CORE-MATH project and carries this license:
 
