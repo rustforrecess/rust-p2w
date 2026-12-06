@@ -12113,7 +12113,7 @@ mod tests {
         // A fractional exponent splices functions, memory, and tables.
         let wat = compile("print(2 ** 2.5)").unwrap();
         assert!(wat.contains("(func $mw_m_pow"));
-        assert!(wat.contains("(memory $mw_mem 1)"));
+        assert!(wat.contains(crate::math_wat::MATH_MEMORY));
         assert!(wat.contains("(data (i32.const 16384)"));
         // And adds NO capabilities: the math is pure computation.
         assert!(

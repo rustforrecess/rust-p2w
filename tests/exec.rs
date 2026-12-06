@@ -262,7 +262,7 @@ print(exp(1.0))
 ",
         "1.4142135623730951
 4.0
-2.7182818284590455
+2.718281828459045
 ",
     );
     assert_output(
@@ -276,11 +276,11 @@ print(sqrt(4.0))
     );
 }
 
-/// libm-backed math. Expected strings are what the VENDORED LIBM computes —
-/// the same libm the native runtime links, so both backends print these
-/// exact digits. A few differ from a given host CPython in the last ULP
-/// (CPython defers to the platform libm; platforms disagree with each other
-/// the same way). math.log2(8.0)-style rows agree everywhere.
+/// The vendored math. Everything but pow is correctly rounded (the CORE-MATH
+/// port, src/crmath_core.rs), so those rows are the true values, which is
+/// also what CPython prints: exp(1.0) is math.e, 2.718281828459045. The `**`
+/// rows still come from libm and are what IT computes; a few such results
+/// differ from the correctly rounded value in the last digit.
 #[test]
 fn libm_math_matches_the_vendored_libm() {
     assert_output(
@@ -292,7 +292,7 @@ print(math.log10(1000.0))
 print(math.pow(2, 10))
 print(math.pow(9, 0.5))
 ",
-        "2.7182818284590455
+        "2.718281828459045
 2.302585092994046
 3.0
 3.0

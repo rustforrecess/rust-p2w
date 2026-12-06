@@ -10,6 +10,22 @@
 
 use wasmtime::{Engine, Instance, Module, Store, TypedFunc};
 
+/// The correctly rounded functions (src/crmath_core.rs, ported from
+/// CORE-MATH), the oracle for those the WAT now takes from there.
+#[allow(dead_code)]
+mod crmath {
+    #[inline(always)]
+    fn fma(a: f64, b: f64, c: f64) -> f64 {
+        libm::fma(a, b, c)
+    }
+    /// IEEE square root, correctly rounded.
+    #[inline(always)]
+    fn sqrt(x: f64) -> f64 {
+        libm::sqrt(x)
+    }
+    include!("../src/crmath_core.rs");
+}
+
 fn instantiate() -> (Store<()>, Instance) {
     // Compose exactly what the emitter will append, plus exports so the test
     // can reach the entry points.
@@ -65,14 +81,14 @@ const XS: &[f64] = &[
 ];
 
 #[test]
-fn exp_log_log2_log10_are_bit_identical_to_libm() {
+fn exp_log_log2_log10_are_bit_identical_to_their_sources() {
     let (mut store, instance) = instantiate();
     #[allow(clippy::type_complexity)] // (name, oracle) pairs — the shape is the point
     let cases: &[(&str, fn(f64) -> f64)] = &[
-        ("exp", libm::exp),
-        ("log", libm::log),
-        ("log2", libm::log2),
-        ("log10", libm::log10),
+        ("exp", crmath::cr_exp),
+        ("log", crmath::cr_log),
+        ("log2", crmath::cr_log2),
+        ("log10", crmath::cr_log10),
     ];
     for (name, oracle) in cases {
         let f: TypedFunc<f64, f64> = instance.get_typed_func(&mut store, name).unwrap();
@@ -172,16 +188,16 @@ fn same(got: f64, want: f64) -> bool {
 }
 
 #[test]
-fn trig_is_bit_identical_to_libm() {
+fn trig_is_bit_identical_to_its_sources() {
     let (mut store, instance) = instantiate();
     #[allow(clippy::type_complexity)] // (name, oracle) pairs — the shape is the point
     let one: &[(&str, fn(f64) -> f64)] = &[
-        ("sin", libm::sin),
-        ("cos", libm::cos),
-        ("tan", libm::tan),
-        ("asin", libm::asin),
-        ("acos", libm::acos),
-        ("atan", libm::atan),
+        ("sin", crmath::cr_sin),
+        ("cos", crmath::cr_cos),
+        ("tan", crmath::cr_tan),
+        ("asin", crmath::cr_asin),
+        ("acos", crmath::cr_acos),
+        ("atan", crmath::cr_atan),
     ];
     for (name, oracle) in one {
         let f: TypedFunc<f64, f64> = instance.get_typed_func(&mut store, name).unwrap();
@@ -194,7 +210,8 @@ fn trig_is_bit_identical_to_libm() {
         }
     }
     #[allow(clippy::type_complexity)]
-    let two: &[(&str, fn(f64, f64) -> f64)] = &[("atan2", libm::atan2), ("hypot", libm::hypot)];
+    let two: &[(&str, fn(f64, f64) -> f64)] =
+        &[("atan2", crmath::cr_atan2), ("hypot", crmath::cr_hypot)];
     for (name, oracle) in two {
         let f: TypedFunc<(f64, f64), f64> = instance.get_typed_func(&mut store, name).unwrap();
         for &a in ANGLES {

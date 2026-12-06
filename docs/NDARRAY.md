@@ -59,13 +59,14 @@ three surfaces print it.
 
 ## Not yet
 
-- **`log`, `exp`, `sin` and `cos` are not correctly rounded** in the
-  browser and native builds, which share a vendored `libm` accurate to 1
-  ulp. CPython on Windows and on Linux gives the correctly rounded answer,
-  and so does the Stepper, which uses the host's. In a sweep of 1,215
-  inputs, 56 logs, 46 exps and 18 sines differed in the last digit. `det`
-  goes through log and exp, so tests/numpy prints it rounded until this is
-  fixed.
+- **`pow` (and so `**` with a fractional exponent) is not yet correctly
+  rounded.** Every other function in `math` is (src/crmath_core.rs, ported
+  from CORE-MATH), so `det`, `sqrt`, `sin` and the rest match NumPy to the
+  last digit. `pow` still comes from the vendored `libm`, accurate to 1
+  ulp, which differs from the correctly rounded value in the last digit on
+  a few percent of inputs. Neither CPython is correctly rounded everywhere
+  either (Windows misses on trig, Linux on `log10`), so correctly rounded
+  is the target every surface can share.
 
 - **Errors with NumPy's words.** Mismatched shapes and an index out of
   range do stop the program, but they print `IndexError: list index out of

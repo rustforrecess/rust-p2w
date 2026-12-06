@@ -582,7 +582,7 @@ run_case_in input_eof 'x = input()\nprint(len(x))\n' '0' '' || fails=$((fails+1)
 run_case_in input_loop 'a = input()\nb = input()\nprint(b + a)\n' 'ba' 'a\nb\n' || fails=$((fails+1))
 # math + random: expected strings are the WASM-GC backend's output for the
 # SAME programs (p2w run, seed 42) — cross-backend parity, bit for bit.
-run_case math_libm 'import math\nprint(math.exp(1.0))\nprint(math.log(10.0))\nprint(math.log2(8.0))\nprint(math.log10(1000.0))\nprint(math.pow(2, 10))\nprint(math.sqrt(2.0))\n' '2.7182818284590455\n2.302585092994046\n3.0\n3.0\n1024.0\n1.4142135623730951' || fails=$((fails+1))
+run_case math_libm 'import math\nprint(math.exp(1.0))\nprint(math.log(10.0))\nprint(math.log2(8.0))\nprint(math.log10(1000.0))\nprint(math.pow(2, 10))\nprint(math.sqrt(2.0))\n' '2.718281828459045\n2.302585092994046\n3.0\n3.0\n1024.0\n1.4142135623730951' || fails=$((fails+1))
 # fabs/floor/ceil/trunc used to be a compile-time "doesn't handle yet"
 # error on native — the first gap found in this session's parity audit.
 run_case math_fabs_etc 'import math\nprint(math.fabs(-2.5))\nprint(math.floor(-2.7))\nprint(math.ceil(-2.1))\nprint(math.trunc(-2.9))\n' '2.5\n-3\n-2\n-2' || fails=$((fails+1))

@@ -34,6 +34,7 @@ mod check;
 mod codegen;
 pub mod codes;
 mod component;
+mod crmath;
 mod debug;
 mod decimal;
 mod emit;

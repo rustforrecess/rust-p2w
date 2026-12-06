@@ -12,55 +12,72 @@ fn panic(_: &core::panic::PanicInfo) -> ! {
     loop {}
 }
 
+/// Correctly rounded functions ported from CORE-MATH (src/crmath_core.rs;
+/// credited in NOTICE), the same source the native runtime and the Stepper
+/// use. libm supplies only the exact fused multiply-add they need.
+#[allow(dead_code)]
+mod crmath {
+    #[inline(always)]
+    fn fma(a: f64, b: f64, c: f64) -> f64 {
+        libm::fma(a, b, c)
+    }
+    /// IEEE square root, correctly rounded.
+    #[inline(always)]
+    fn sqrt(x: f64) -> f64 {
+        libm::sqrt(x)
+    }
+    include!("../../../src/crmath_core.rs");
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn m_pow(a: f64, b: f64) -> f64 {
     libm::pow(a, b)
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn m_exp(x: f64) -> f64 {
-    libm::exp(x)
+    crmath::cr_exp(x)
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn m_log(x: f64) -> f64 {
-    libm::log(x)
+    crmath::cr_log(x)
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn m_log2(x: f64) -> f64 {
-    libm::log2(x)
+    crmath::cr_log2(x)
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn m_log10(x: f64) -> f64 {
-    libm::log10(x)
+    crmath::cr_log10(x)
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn m_sin(x: f64) -> f64 {
-    libm::sin(x)
+    crmath::cr_sin(x)
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn m_cos(x: f64) -> f64 {
-    libm::cos(x)
+    crmath::cr_cos(x)
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn m_tan(x: f64) -> f64 {
-    libm::tan(x)
+    crmath::cr_tan(x)
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn m_asin(x: f64) -> f64 {
-    libm::asin(x)
+    crmath::cr_asin(x)
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn m_acos(x: f64) -> f64 {
-    libm::acos(x)
+    crmath::cr_acos(x)
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn m_atan(x: f64) -> f64 {
-    libm::atan(x)
+    crmath::cr_atan(x)
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn m_atan2(a: f64, b: f64) -> f64 {
-    libm::atan2(a, b)
+    crmath::cr_atan2(a, b)
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn m_hypot(a: f64, b: f64) -> f64 {
-    libm::hypot(a, b)
+    crmath::cr_hypot(a, b)
 }

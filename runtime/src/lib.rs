@@ -155,6 +155,23 @@ mod messages;
 #[path = "../../src/decimal.rs"]
 mod decimal;
 
+/// Correctly rounded math, ported from CORE-MATH (src/crmath_core.rs, and
+/// NOTICE), shared with the Stepper and the browser's generated math so all
+/// three give the same bits.
+#[allow(dead_code)]
+mod crmath {
+    #[inline(always)]
+    fn fma(a: f64, b: f64, c: f64) -> f64 {
+        libm::fma(a, b, c)
+    }
+    /// IEEE square root, correctly rounded.
+    #[inline(always)]
+    fn sqrt(x: f64) -> f64 {
+        libm::sqrt(x)
+    }
+    include!("../../src/crmath_core.rs");
+}
+
 /// Object type tags (in the header's first word).
 const T_STR: u32 = 1;
 /// A boxed `f64`: layout `[tag][rc][f64 (8 bytes)]`. Floats can't be inline —
@@ -4514,19 +4531,19 @@ fn math1(v: Value, f: fn(f64) -> f64) -> Value {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_math_exp(v: Value) -> Value {
-    math1(v, libm::exp)
+    math1(v, crmath::cr_exp)
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_math_log(v: Value) -> Value {
-    math1(v, libm::log)
+    math1(v, crmath::cr_log)
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_math_log2(v: Value) -> Value {
-    math1(v, libm::log2)
+    math1(v, crmath::cr_log2)
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_math_log10(v: Value) -> Value {
-    math1(v, libm::log10)
+    math1(v, crmath::cr_log10)
 }
 fn math_test(v: Value, f: fn(f64) -> bool) -> Value {
     match fnum(v) {
@@ -4557,27 +4574,27 @@ pub extern "C" fn p2w_math_fabs(v: Value) -> Value {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_math_sin(v: Value) -> Value {
-    math1(v, libm::sin)
+    math1(v, crmath::cr_sin)
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_math_cos(v: Value) -> Value {
-    math1(v, libm::cos)
+    math1(v, crmath::cr_cos)
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_math_tan(v: Value) -> Value {
-    math1(v, libm::tan)
+    math1(v, crmath::cr_tan)
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_math_asin(v: Value) -> Value {
-    math1(v, libm::asin)
+    math1(v, crmath::cr_asin)
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_math_acos(v: Value) -> Value {
-    math1(v, libm::acos)
+    math1(v, crmath::cr_acos)
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_math_atan(v: Value) -> Value {
-    math1(v, libm::atan)
+    math1(v, crmath::cr_atan)
 }
 
 /// CPython's `degToRad` / `radToDeg`: one multiply by `pi / 180` or
@@ -4632,7 +4649,7 @@ pub extern "C" fn p2w_math_pow(a: Value, b: Value) -> Value {
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_math_atan2(a: Value, b: Value) -> Value {
     match (fnum(a), fnum(b)) {
-        (Some(y), Some(x)) => float_alloc(libm::atan2(y, x)),
+        (Some(y), Some(x)) => float_alloc(crmath::cr_atan2(y, x)),
         _ => trap_num2(a, b),
     }
 }
@@ -4640,7 +4657,7 @@ pub extern "C" fn p2w_math_atan2(a: Value, b: Value) -> Value {
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_math_hypot(a: Value, b: Value) -> Value {
     match (fnum(a), fnum(b)) {
-        (Some(x), Some(y)) => float_alloc(libm::hypot(x, y)),
+        (Some(x), Some(y)) => float_alloc(crmath::cr_hypot(x, y)),
         _ => trap_num2(a, b),
     }
 }

@@ -194,14 +194,107 @@ nothing here depends on those licenses since no code is used.
      no code was read or used.
 
 ================================================================================
+CORE-MATH — MIT License
+================================================================================
+
+src/crmath_core.rs is a Rust port of correctly rounded functions from the
+CORE-MATH project, https://core-math.gitlabpages.inria.fr/ (source:
+https://gitlab.inria.fr/core-math/core-math, commit e2e6db2d, 2026-12-04).
+The algorithms, constants and tables are CORE-MATH's, unchanged; the port
+changes only the language. The native runtime, the Stepper, and the
+browser's generated math (src/math_wat.rs, built from tools/mathwat) all
+compile this one file, so the three agree with each other and with the
+correctly rounded result on every input.
+
+Ported so far, with each source file's copyright notice:
+
+  src/binary64/exp/exp.c — Correctly rounded exponential function for
+  binary64 values. Copyright (c) 2022-2026 Alexei Sibidanov
+  <sibid@uvic.ca>.
+
+  src/binary64/log/log.c — Correctly rounded logarithm of binary64 values.
+  Copyright (c) 2022-2026 INRIA and CERN. Authors: Paul Zimmermann and Tom
+  Hubrecht.
+
+  src/binary64/log/dint.h — Copyright (c) 2022 CERN. Author: Tom Hubrecht.
+
+  src/binary64/log2/log2.c — Correctly rounded base-2 logarithm of binary64
+  values. Copyright (c) 2023-2026 Alexei Sibidanov <sibid@uvic.ca>.
+
+  src/binary64/hypot/hypot.c — Correctly-rounded Euclidean distance
+  function (hypot) for binary64 values. Copyright (c) 2022-2026 Alexei
+  Sibidanov <sibid@uvic.ca>.
+
+  src/binary64/atan/atan.c — Correctly-rounded arctangent of binary64
+  value. Copyright (c) 2023-2026 Alexei Sibidanov <sibid@uvic.ca>.
+
+  src/binary64/atan2/atan2.c — Correctly-rounded atan2 function for two
+  binary64 values. Copyright (c) 2024-2025 Paul Zimmermann and Alexei
+  Sibidanov.
+
+  src/binary64/atan2/tint.h — Fast 192-bit arithmetic routines. Copyright
+  (c) 2023-2024 Paul Zimmermann and Alexei Sibidanov.
+
+  src/binary64/log10/log10.c (and its dint.h) — Correctly rounded base-10
+  logarithm of binary64 values. Copyright (c) 2022-2025 INRIA and CERN.
+  Authors: Paul Zimmermann and Tom Hubrecht.
+
+  src/binary64/sin/sin.c — Correctly-rounded sine function for binary64
+  value. Copyright (c) 2026 Paul Zimmermann and Alexei Sibidanov.
+
+  src/binary64/cos/cos.c — Correctly-rounded cosine function for binary64
+  value. Copyright (c) 2026 Paul Zimmermann.
+
+  src/binary64/tan/tan.c — Correctly-rounded tangent function for binary64
+  value. Copyright (c) 2022-2025 Paul Zimmermann and Tom Hubrecht.
+
+  src/binary64/asin/asin.c — Correctly-rounded binary64 arcsine function.
+  Copyright (c) 2022-2026 Alexei Sibidanov <sibid@uvic.ca>.
+
+  src/binary64/acos/acos.c — Correctly-rounded arc cosine of binary64
+  value. Copyright (c) 2024-2025 Alexei Sibidanov.
+
+One deviation, in atan2's accurate path: where the C cannot decide the
+rounding and exits ("Unexpected worst-case found"), the port returns the
+rounded quotient y/x when x > 0. 25 inputs in CORE-MATH's own atan2.wc
+reach that point; mpmath at 600 bits confirms y/x is the correctly rounded
+answer for all 25. See the comment in atan2_accurate.
+
+Each file is part of the CORE-MATH project and carries this license:
+
+  Permission is hereby granted, free of charge, to any person obtaining a
+  copy of this software and associated documentation files (the
+  "Software"), to deal in the Software without restriction, including
+  without limitation the rights to use, copy, modify, merge, publish,
+  distribute, sublicense, and/or sell copies of the Software, and to permit
+  persons to whom the Software is furnished to do so, subject to the
+  following conditions:
+
+  The above copyright notice and this permission notice shall be included
+  in all copies or substantial portions of the Software.
+
+  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS
+  OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+  MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN
+  NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM,
+  DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR
+  OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE
+  USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+The port was checked against CORE-MATH's own C, compiled with clang, bit for
+bit: three million generated inputs per function plus every input in
+CORE-MATH's worst-case file for it.
+
+================================================================================
 libm (rust-lang) — MIT License
 ================================================================================
 
 src/math_wat.rs contains the compiled WebAssembly text of the libm crate,
-version 0.2.16 — the functions pow, exp, log, log2, log10, sin, cos, tan,
-asin, acos, atan, atan2 and hypot and their compiler-builtins helpers —
-extracted by tools/gen_math_wat.py from a wasm32-unknown-unknown build of
-tools/mathwat. libm is a port of MUSL's
+version 0.2.16 — the function pow (not yet ported),
+fma and sqrt (which the CORE-MATH port uses), and their
+compiler-builtins helpers — extracted by tools/gen_math_wat.py from a
+wasm32-unknown-unknown build of tools/mathwat, together with the compiled
+CORE-MATH port above. libm is a port of MUSL's
 libm to Rust (https://github.com/rust-lang/libm; development continues in
 rust-lang/compiler-builtins). Its LICENSE.txt states: "rust-lang/libm as a
 whole is available for use under the MIT license"; the standard MIT terms

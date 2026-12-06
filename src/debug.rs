@@ -4705,12 +4705,11 @@ fn host_handler_args(
 /// sqrt/fabs/exp/log/log2/log10/pow and the trig family return floats,
 /// floor/ceil/trunc ints.
 ///
-/// Transcendentals use std's f64 methods. In the browser — where the
-/// Stepper actually runs — wasm32 std routes them to the libm crate, the
-/// same source the compiled module vendors, so stepping shows exactly the
-/// bits the program computes. On a native HOST, std uses the platform
-/// libm, which may differ from musl-libm in the last ULP on some inputs —
-/// the same caveat CPython itself has across platforms.
+/// Transcendentals ported from CORE-MATH (src/crmath.rs) are correctly
+/// rounded, the same bits the compiled backends compute from the same
+/// source, wherever the Stepper runs. The rest still use std's f64 methods:
+/// in the browser, wasm32 std routes those to the libm crate, as the
+/// compiled module does; on a native host, to the platform libm.
 fn math_call(func: &str, args: &[Value]) -> Result<Value, String> {
     // math.pow is the one two-argument function; always float (CPython).
     if matches!(func, "pow" | "atan2" | "hypot") {
@@ -4721,8 +4720,8 @@ fn math_call(func: &str, args: &[Value]) -> Result<Value, String> {
         let y = as_num(b).ok_or_else(|| format!("math.{func}() needs numbers"))?;
         return Ok(Value::Float(match func {
             "pow" => x.powf(y),
-            "atan2" => x.atan2(y),
-            _ => x.hypot(y),
+            "atan2" => crate::crmath::cr_atan2(x, y),
+            _ => crate::crmath::cr_hypot(x, y),
         }));
     }
     let [arg] = args else {
@@ -4731,17 +4730,17 @@ fn math_call(func: &str, args: &[Value]) -> Result<Value, String> {
     let x = as_num(arg).ok_or_else(|| format!("math.{func}() needs a number"))?;
     Ok(match func {
         "sqrt" => Value::Float(x.sqrt()),
-        "exp" => Value::Float(x.exp()),
-        "log" => Value::Float(x.ln()),
-        "log2" => Value::Float(x.log2()),
-        "log10" => Value::Float(x.log10()),
+        "exp" => Value::Float(crate::crmath::cr_exp(x)),
+        "log" => Value::Float(crate::crmath::cr_log(x)),
+        "log2" => Value::Float(crate::crmath::cr_log2(x)),
+        "log10" => Value::Float(crate::crmath::cr_log10(x)),
         "fabs" => Value::Float(x.abs()),
-        "sin" => Value::Float(x.sin()),
-        "cos" => Value::Float(x.cos()),
-        "tan" => Value::Float(x.tan()),
-        "asin" => Value::Float(x.asin()),
-        "acos" => Value::Float(x.acos()),
-        "atan" => Value::Float(x.atan()),
+        "sin" => Value::Float(crate::crmath::cr_sin(x)),
+        "cos" => Value::Float(crate::crmath::cr_cos(x)),
+        "tan" => Value::Float(crate::crmath::cr_tan(x)),
+        "asin" => Value::Float(crate::crmath::cr_asin(x)),
+        "acos" => Value::Float(crate::crmath::cr_acos(x)),
+        "atan" => Value::Float(crate::crmath::cr_atan(x)),
         "radians" => Value::Float(x * crate::codegen::RAD_PER_DEG),
         "degrees" => Value::Float(x * crate::codegen::DEG_PER_RAD),
         "floor" => Value::Int(x.floor() as i64),

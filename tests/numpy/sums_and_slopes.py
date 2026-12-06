@@ -11,7 +11,10 @@ print(np.diff(height))
 print(np.diff(height) / np.diff(t))
 print(np.trapezoid(height, t))
 print(np.trapezoid(np.array([1.0, 2.0, 3.0])))
-print(np.trapezoid(np.sin(np.linspace(0, np.pi, 101)), dx=np.pi / 100))
+# Rounded: p2w's sin is correctly rounded, NumPy's is not (and differs by
+# platform), so a full-precision sum of 101 sines can differ in its last
+# digit.
+print(round(np.trapezoid(np.sin(np.linspace(0, np.pi, 101)), dx=np.pi / 100), 14))
 print(np.isclose(np.array([1.0, 2.0]), np.array([1.0, 2.1])))
 print(repr(np.isclose(np.array([1.0]), np.array([1.0]))))
 print(np.isclose(0.1 + 0.2, 0.3), 0.1 + 0.2 == 0.3)

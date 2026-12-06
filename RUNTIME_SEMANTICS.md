@@ -58,7 +58,7 @@ Full fractional `**` and math.exp/log/log2/log10/pow, via libm compiled to WAT (
 | `8 ** 0.3333` | value | `1.999861375368307` |
 | `2 ** 2.5` | value | `5.65685424949238` |
 | `2 ** -1.5` | value | `0.35355339059327373` |
-| `math.exp(1.0)` | value | `2.7182818284590455` |
+| `math.exp(1.0)` | value | `2.718281828459045` |
 | `read_temperature() [simulated]` | value | `21.0` |
 | `robot module [stand-ins]` | value | `2000 ⏎ False ⏎ 0.0 ⏎ False ⏎ 150.0 ⏎ True ⏎ 2 ⏎ True` |
 | `robot.on_tilt / on_tag [no events without hardware]` | value | `waiting` |
