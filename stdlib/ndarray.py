@@ -193,6 +193,9 @@ class ndarray:
     def argmax(self):
         return argmax(self)
 
+    def cumsum(self):
+        return cumsum(self)
+
     def copy(self):
         return copy(self)
 
@@ -220,6 +223,8 @@ def _index_error(k, axis, n):
 def _store(value, kind):
     if kind == "f":
         return float(value)
+    if kind == "b":
+        return bool(value)
     return int(value)
 
 
@@ -457,7 +462,7 @@ def _pairwise(xs, lo, n):
 
 def sum(a):
     xs = a._values()
-    if a.kind == "i":
+    if a.kind != "f":
         t = 0
         for v in xs:
             t = t + v
@@ -519,6 +524,181 @@ def dot(a, b):
                 t = t + a[i, k] * b[k, j]
             out.append(t)
     return _new(out, (a.shape[0], b.shape[1]), kind)
+
+
+def cumsum(a):
+    # Running totals, added left to right as NumPy does.
+    out = []
+    t = 0.0 if a.kind == "f" else 0
+    for v in a._values():
+        t = t + v
+        out.append(t)
+    return _new(out, (len(out),), "f" if a.kind == "f" else "i")
+
+
+def diff(a):
+    return a[1:] - a[:-1]
+
+
+def trapezoid(y, x=None, dx=1.0):
+    # NumPy's own steps: (width * (right + left)) / 2 for each strip, then
+    # its float sum.
+    d = dx
+    if x is not None:
+        d = diff(x)
+    return sum(d * (y[1:] + y[:-1]) / 2.0)
+
+
+def isclose(a, b, rtol=1e-05, atol=1e-08):
+    if not isinstance(a, ndarray) and not isinstance(b, ndarray):
+        return _abs1(a - b) <= atol + rtol * _abs1(b)
+    if not isinstance(a, ndarray):
+        a = _filled(b.shape, a)
+    if not isinstance(b, ndarray):
+        b = _filled(a.shape, b)
+    xs = a._values()
+    ys = b._values()
+    out = []
+    for k in range(len(xs)):
+        out.append(_abs1(xs[k] - ys[k]) <= atol + rtol * _abs1(ys[k]))
+    return _new(out, a.shape, "b")
+
+
+def allclose(a, b, rtol=1e-05, atol=1e-08):
+    close = isclose(a, b, rtol, atol)
+    if not isinstance(close, ndarray):
+        return close
+    for v in close._values():
+        if not v:
+            return False
+    return True
+
+
+def _abs1(v):
+    return v if v >= 0 else -v
+
+
+def _triangle(m, k, upper):
+    out = []
+    for i in range(m.shape[0]):
+        for j in range(m.shape[1]):
+            keep = j >= i + k if upper else j <= i + k
+            out.append(m[i, j] if keep else _store(0, m.kind))
+    return _new(out, m.shape, m.kind)
+
+
+def triu(m, k=0):
+    return _triangle(m, k, True)
+
+
+def tril(m, k=0):
+    return _triangle(m, k, False)
+
+
+# Linear algebra, by LAPACK's own steps (the library NumPy hands it to), so
+# the rounding matches: LU with partial pivoting, the pivot's reciprocal
+# multiplied down the column, then triangular solves.
+
+def _lu(a):
+    n = a.shape[0]
+    m = []
+    for i in range(n):
+        row = []
+        for j in range(n):
+            row.append(float(a[i, j]))
+        m.append(row)
+    order = []
+    for i in range(n):
+        order.append(i)
+    swaps = 0
+    for j in range(n):
+        p = j
+        for i in range(j + 1, n):
+            if _abs1(m[i][j]) > _abs1(m[p][j]):
+                p = i
+        if p != j:
+            row = m[p]
+            m[p] = m[j]
+            m[j] = row
+            t = order[p]
+            order[p] = order[j]
+            order[j] = t
+            swaps = swaps + 1
+        if m[j][j] != 0.0:
+            r = 1.0 / m[j][j]
+            for i in range(j + 1, n):
+                m[i][j] = m[i][j] * r
+        for i in range(j + 1, n):
+            for k in range(j + 1, n):
+                m[i][k] = m[i][k] - m[i][j] * m[j][k]
+    return (m, order, swaps)
+
+
+def _lu_solve(lu, order, b):
+    # b: a list, one right-hand side. Rows swapped as the pivots were, then
+    # the unit-lower solve and the upper solve, column by column.
+    n = len(lu)
+    x = []
+    for i in range(n):
+        x.append(float(b[order[i]]))
+    for k in range(n):
+        if x[k] != 0.0:
+            for i in range(k + 1, n):
+                x[i] = x[i] - x[k] * lu[i][k]
+    for k in range(n - 1, -1, -1):
+        if x[k] != 0.0:
+            x[k] = x[k] / lu[k][k]
+            for i in range(k):
+                x[i] = x[i] - x[k] * lu[i][k]
+    return x
+
+
+class _Linalg:
+    # np.linalg: the functions are this one object's methods.
+
+    def det(self, a):
+        # NumPy's det is sign * exp(sum of log |pivot|), not a product, so
+        # det([[1, 2], [3, 4]]) is -2.0000000000000004, as in NumPy.
+        lu, order, swaps = _lu(a)
+        sign = -1.0 if swaps % 2 == 1 else 1.0
+        logdet = 0.0
+        for i in range(len(lu)):
+            d = lu[i][i]
+            if d < 0:
+                sign = -sign
+                d = -d
+            if d == 0.0:
+                return 0.0
+            logdet = logdet + math.log(d)
+        return sign * math.exp(logdet)
+
+    def solve(self, a, b):
+        lu, order, swaps = _lu(a)
+        if len(b.shape) == 1:
+            return _new(_lu_solve(lu, order, b._values()), b.shape, "f")
+        cols = []
+        for j in range(b.shape[1]):
+            cols.append(_lu_solve(lu, order, b[:, j]._values()))
+        out = []
+        for i in range(b.shape[0]):
+            for j in range(b.shape[1]):
+                out.append(cols[j][i])
+        return _new(out, b.shape, "f")
+
+    def inv(self, a):
+        # NumPy solves a x = I.
+        return self.solve(a, eye(a.shape[0]))
+
+    def norm(self, a):
+        # The 2-norm of the items: sqrt of their dot product.
+        xs = a._values()
+        t = 0.0
+        for v in xs:
+            t = t + v * v
+        return math.sqrt(t)
+
+
+linalg = _Linalg()
 
 
 # Printing, to NumPy's rules: every item formatted alike, padded to one
@@ -591,6 +771,13 @@ def _words(a):
     xs = a._values()
     if a.kind == "f":
         return _float_words(xs)
+    if a.kind == "b":
+        # NumPy always gives True a leading space, to line up with False.
+        words = []
+        for v in xs:
+            words.append(" True" if v else "False")
+        return words
+    # Ints: right-aligned to the widest.
     words = []
     w = 0
     for v in xs:

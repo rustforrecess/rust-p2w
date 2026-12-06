@@ -1978,6 +1978,52 @@ fn describe_expr(k: &ExprKind) -> &'static str {
 // until this reaches parity.
 // ======================================================================
 
+/// `f(a, dx=0.5)` as positional arguments: each keyword goes to its
+/// parameter's position, and a parameter skipped before the last one given
+/// takes its default (literal, as `eval_const` requires). The compiler has
+/// already refused unknown or repeated keywords; these errors only guard.
+fn keywords_to_positions(name: &str, f: &VmFunc, args: &[Expr]) -> Result<Vec<Expr>, String> {
+    let mut slots: Vec<Option<Expr>> = vec![None; f.params.len()];
+    let mut next = 0;
+    for a in args {
+        let at = match &a.kind {
+            ExprKind::Kwarg(k, _) => f
+                .params
+                .iter()
+                .position(|p| p == k)
+                .ok_or_else(|| format!("{name}() got an unexpected keyword argument '{k}'"))?,
+            _ => {
+                next += 1;
+                next - 1
+            }
+        };
+        let value = match &a.kind {
+            ExprKind::Kwarg(_, v) => (**v).clone(),
+            _ => a.clone(),
+        };
+        match slots.get_mut(at) {
+            Some(slot @ None) => *slot = Some(value),
+            _ => return Err(format!("{name}() got multiple values for an argument")),
+        }
+    }
+    let last = slots.iter().rposition(Option::is_some).map_or(0, |i| i + 1);
+    let first_default = f.params.len() - f.defaults.len();
+    let mut out = Vec::with_capacity(last);
+    for (i, slot) in slots.into_iter().take(last).enumerate() {
+        match slot {
+            Some(e) => out.push(e),
+            None if i >= first_default => out.push(f.defaults[i - first_default].clone()),
+            None => {
+                return Err(format!(
+                    "{name}() missing required argument: '{}'",
+                    f.params[i]
+                ));
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// A captured user function for the VM.
 #[derive(Clone)]
 struct VmFunc {
@@ -3419,6 +3465,14 @@ impl Vm {
                     self.push_task(Task::Eval(Rc::new(args[0].clone())));
                     return Ok(());
                 }
+                // Keyword arguments to a user function: put each in its
+                // parameter's place, defaults filling any gap before it.
+                let args = match self.funcs.get(name.as_str()) {
+                    Some(f) if args.iter().any(|a| matches!(a.kind, ExprKind::Kwarg(..))) => {
+                        keywords_to_positions(name, f, args)?
+                    }
+                    _ => args.clone(),
+                };
                 self.push_task(Task::Call(name.clone(), args.len()));
                 for a in args.iter().rev() {
                     self.push_task(Task::Eval(Rc::new(a.clone())));
@@ -6663,6 +6717,18 @@ mod tests {
     /// tuple index; `+=` reads then writes. Expected output is CPython's.
     /// `**` on an instance: __pow__, else the right operand's __rpow__
     /// (`2 ** c`). CPython's output.
+    /// Keyword arguments to a user function, in any order, with a
+    /// default filling a skipped parameter. CPython's output.
+    #[test]
+    fn vm_runs_keyword_arguments() {
+        assert_eq!(
+            vm_run(
+                "def strip_area(left, right, width=1.0, scale=1):\n    return (left + right) / 2 * width * scale\nprint(strip_area(2, 4, width=0.5))\nprint(strip_area(2, 4, scale=3))\nprint(strip_area(right=4, left=2))\ntotal = strip_area(1, 3, scale=2, width=0.25)\nprint(total)\n"
+            ),
+            "1.5\n9.0\n3.0\n1.0\n"
+        );
+    }
+
     #[test]
     fn vm_runs_pow_and_rpow() {
         assert_eq!(

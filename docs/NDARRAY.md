@@ -17,7 +17,7 @@ it:
 | `shape` | `(n,)` or `(rows, cols)` |
 | `strides` | how far to step through `data` for each axis |
 | `offset` | where item 0 sits in `data` |
-| `kind` | `"i"` (int64) or `"f"` (float64) |
+| `kind` | `"i"` (int64), `"f"` (float64) or `"b"` (bool, from `isclose`) |
 
 `m[0]`, `m[:, j]`, `a[::2]` and `m.T` are views: new shape, strides and
 offset over the same buffer, so writing through one changes the original,
@@ -37,6 +37,12 @@ Results and printed output must equal NumPy's, character for character:
   digit on long arrays.
 - **linspace** computes item i as `i * step + start` and sets the last item
   to exactly `stop`, as NumPy does.
+- **np.linalg** follows LAPACK, which NumPy calls: LU with partial pivoting
+  (the pivot's reciprocal multiplied down the column), then the triangular
+  solves column by column. `inv(a)` solves `a x = I`. `det` is
+  `sign * exp(sum of log|pivot|)`, NumPy's formula, not a product: that is
+  why `det([[1, 2], [3, 4]])` is `-2.0000000000000004` in NumPy.
+- **trapezoid** is `sum(d * (y[1:] + y[:-1]) / 2.0)`, in that order.
 
 ## The oracle
 
@@ -52,6 +58,14 @@ To add a feature: write the program in `tests/numpy/`, bless, make all
 three surfaces print it.
 
 ## Not yet
+
+- **`log`, `exp`, `sin` and `cos` are not correctly rounded** in the
+  browser and native builds, which share a vendored `libm` accurate to 1
+  ulp. CPython on Windows and on Linux gives the correctly rounded answer,
+  and so does the Stepper, which uses the host's. In a sweep of 1,215
+  inputs, 56 logs, 46 exps and 18 sines differed in the last digit. `det`
+  goes through log and exp, so tests/numpy prints it rounded until this is
+  fixed.
 
 - **Errors with NumPy's words.** Mismatched shapes and an index out of
   range do stop the program, but they print `IndexError: list index out of
@@ -69,5 +83,9 @@ three surfaces print it.
   whose order (and use of fused multiply-add) varies by machine, so the
   last digit of a long dot product can differ. Printed at NumPy's precision
   8, it doesn't show.
-- Everything past the core list in the ENGR 351 needs: `linalg`, `polyfit`,
-  `interp`, `fft`, fancy indexing `A[[i, j]]`, and the rest.
+- `solve` or `inv` on a singular matrix stops with ZeroDivisionError;
+  NumPy's `LinAlgError: Singular matrix` needs `raise` too. (`det` of a
+  singular matrix is 0.0, as in NumPy.)
+- Still to come from the ENGR 351 list: `linalg.cond`/`eig`/`lstsq`,
+  `polyfit`/`polyval`, `interp`, `gradient`, `roots`, `fft`, fancy indexing
+  `A[[i, j]]`, `finfo`.
