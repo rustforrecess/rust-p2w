@@ -44,8 +44,9 @@ def main():
         want = numpy_output(path)
         have = None
         if os.path.exists(out_path):
+            # A Windows checkout may have turned the newlines into CRLF.
             with open(out_path, encoding="utf-8", newline="") as f:
-                have = f.read()
+                have = f.read().replace("\r\n", "\n")
         if have == want:
             continue
         if bless:
