@@ -101,9 +101,9 @@ fn num(v: Value) -> Option<i64> {
 // 4-byte-aligned **offset** into the arena (an offset, not a raw machine
 // pointer, so it fits `i32` identically on the 32-bit device and a 64-bit test
 // host). Object layout at offset `p`: [tag u32][refcount u32][len u32][data...].
-// Allocation bumps a cursor; `free` pushes whole blocks onto a first-fit free
-// list (block size is kept in a u32 header just before the payload). Reset-per-
-// run reclaims everything at once; ref counting (retain/release) reclaims
+// Allocation is first fit from a free list of blocks, splitting and merging
+// them (see "The allocator" below), else bumps a cursor. Reset-per-run
+// reclaims everything at once; ref counting (retain/release) reclaims
 // mid-run. Strings are the first heap type; lists/dicts follow.
 
 // Kani models the whole arena array symbolically — 64K cells is hours of
@@ -368,9 +368,8 @@ pub extern "C" fn p2w_add_assign(a: Value, b: Value) -> Value {
     {
         let (la, lb) = (str_len(a), str_len(b));
         let need = 12 + la + lb;
-        // Block payload capacity: the u32 size header just before the payload
-        // stores align4(4 + payload), so usable payload = header - 4.
-        let cap = rd(a as usize - 4) as usize - 4;
+        // Usable bytes in a's block (at least what was asked for).
+        let cap = payload_capacity(a as usize);
         if cap >= need {
             for i in 0..lb {
                 wr_byte(a as usize + 12 + la + i, str_byte(b, i));
@@ -611,32 +610,116 @@ pub extern "C" fn p2w_unbox_float(v: Value) -> f64 {
     }
 }
 
+// --- The allocator ---------------------------------------------------------
+//
+// Blocks tile [4, CURSOR) with no gaps; above CURSOR is untouched arena.
+// Every block starts with a u32 header: its size in bytes (header included,
+// a multiple of 4) with two flag bits in the low bits:
+//   BLOCK_FREE       this block is free;
+//   BLOCK_PREV_FREE  the block just below this one is free.
+// A free block also keeps its size in its LAST word (the footer), so the
+// block above it can find its start, and links into a doubly linked free
+// list through its 2nd and 3rd words: [header][next][prev] ... [footer].
+// So the smallest block is MIN_BLOCK = 16 bytes.
+//
+// Invariants (checked by heap_check in tests):
+//   - no two free blocks are adjacent (dealloc merges them), and no free
+//     block touches CURSOR (dealloc returns it to the untouched arena);
+//   - the free list holds exactly the free blocks.
+// Merging is what lets memory freed in pieces of different sizes serve a
+// later, larger request: without it, a program whose allocation sizes vary
+// (growing lists, string building) ran out of a 64 KB arena early.
+
+const BLOCK_FREE: u32 = 1;
+const BLOCK_PREV_FREE: u32 = 2;
+const BLOCK_FLAGS: u32 = BLOCK_FREE | BLOCK_PREV_FREE;
+const MIN_BLOCK: usize = 16;
+
+/// The size of the block at `b`, header included.
+fn block_size(b: usize) -> usize {
+    (rd(b) & !BLOCK_FLAGS) as usize
+}
+
+/// Usable bytes in the block whose payload starts at `payload_off`.
+fn payload_capacity(payload_off: usize) -> usize {
+    block_size(payload_off - 4) - 4
+}
+
+/// Set or clear BLOCK_PREV_FREE on the block at `b`, if there is one.
+fn set_prev_free(b: usize, on: bool) {
+    if b < unsafe { CURSOR } {
+        let h = rd(b);
+        let h = if on {
+            h | BLOCK_PREV_FREE
+        } else {
+            h & !BLOCK_PREV_FREE
+        };
+        wr(b, h);
+    }
+}
+
+fn freelist_push(b: usize) {
+    unsafe {
+        wr(b + 4, FREELIST as u32);
+        wr(b + 8, 0);
+        if FREELIST != 0 {
+            wr(FREELIST + 8, b as u32);
+        }
+        FREELIST = b;
+    }
+}
+
+fn freelist_unlink(b: usize) {
+    let next = rd(b + 4) as usize;
+    let prev = rd(b + 8) as usize;
+    if prev == 0 {
+        unsafe { FREELIST = next };
+    } else {
+        wr(prev + 4, next as u32);
+    }
+    if next != 0 {
+        wr(next + 8, prev as u32);
+    }
+}
+
+/// Make the block at `b` (whose lower neighbour is in use) a free block of
+/// `size` bytes, on the free list, and tell the block above it.
+fn make_free(b: usize, size: usize) {
+    wr(b, size as u32 | BLOCK_FREE);
+    wr(b + size - 4, size as u32);
+    freelist_push(b);
+    set_prev_free(b + size, true);
+}
+
 /// Allocate `payload` bytes; returns the payload offset. NEVER returns 0:
 /// exhaustion traps with a message (silent-0 corrupted the heap head or hung
-/// list growth — the spectralnorm anomaly). The block carries a u32 size
-/// header just before the payload (for `free`).
+/// list growth — the spectralnorm anomaly). The block's u32 header sits just
+/// before the payload.
 fn alloc(payload: usize) -> usize {
-    let need = align4(4 + payload);
+    let need = align4(4 + payload).max(MIN_BLOCK);
     unsafe {
         ALLOCS += 1;
-        // First-fit reuse from the free list (whole block; no splitting).
-        let mut prev = 0usize;
+        // First fit from the free list, splitting off a usable remainder.
         let mut cur = FREELIST;
         while cur != 0 {
-            let bsize = rd(cur) as usize;
-            let next = rd(cur + 4) as usize;
-            if bsize >= need {
-                if prev == 0 {
-                    FREELIST = next;
+            let size = block_size(cur);
+            if size >= need {
+                freelist_unlink(cur);
+                // A free block's lower neighbour is always in use, so the
+                // allocated block's BLOCK_PREV_FREE is clear.
+                if size - need >= MIN_BLOCK {
+                    wr(cur, need as u32);
+                    make_free(cur + need, size - need);
                 } else {
-                    wr(prev + 4, next as u32);
+                    wr(cur, size as u32);
+                    set_prev_free(cur + size, false);
                 }
                 return cur + 4;
             }
-            prev = cur;
-            cur = next;
+            cur = rd(cur + 4) as usize;
         }
-        // Bump.
+        // Bump. No free block touches CURSOR, so the lower neighbour is in
+        // use.
         let blk = CURSOR;
         if !ensure_capacity(blk + need) {
             trap("out of memory");
@@ -647,11 +730,70 @@ fn alloc(payload: usize) -> usize {
     }
 }
 
+/// Free the block whose payload starts at `payload_off`, merging it with
+/// free neighbours, and returning it to the untouched arena if it ends at
+/// CURSOR.
 fn dealloc(payload_off: usize) {
-    let block = payload_off - 4;
+    let mut b = payload_off - 4;
+    let mut size = block_size(b);
+    let below_free = rd(b) & BLOCK_PREV_FREE != 0;
     unsafe {
-        wr(block + 4, FREELIST as u32); // reuse the payload's first word as `next`
-        FREELIST = block;
+        let above = b + size;
+        if above < CURSOR && rd(above) & BLOCK_FREE != 0 {
+            freelist_unlink(above);
+            size += block_size(above);
+        }
+        if below_free {
+            let below_size = rd(b - 4) as usize; // the footer
+            b -= below_size;
+            freelist_unlink(b);
+            size += below_size;
+        }
+        if b + size == CURSOR {
+            CURSOR = b;
+        } else {
+            make_free(b, size);
+        }
+    }
+}
+
+/// Walk the heap and assert the allocator's invariants (tests).
+#[cfg(test)]
+fn heap_check() {
+    let cursor = unsafe { CURSOR };
+    unsafe {
+        let mut b = 4;
+        let mut free_blocks = 0;
+        let mut prev_free = false;
+        while b < cursor {
+            let h = rd(b);
+            let size = block_size(b);
+            assert!(size >= MIN_BLOCK && size.is_multiple_of(4), "block size");
+            assert!(b + size <= cursor, "block inside the heap");
+            let free = h & BLOCK_FREE != 0;
+            assert_eq!(h & BLOCK_PREV_FREE != 0, prev_free, "PREV_FREE bit");
+            if free {
+                assert!(!prev_free, "two adjacent free blocks");
+                assert_eq!(rd(b + size - 4) as usize, size, "footer");
+                assert!(b + size < cursor, "a free block touches CURSOR");
+                free_blocks += 1;
+            }
+            prev_free = free;
+            b += size;
+        }
+        assert_eq!(b, cursor, "blocks tile the heap");
+        let mut n = 0;
+        let mut prev = 0;
+        let mut cur = FREELIST;
+        while cur != 0 {
+            assert!(rd(cur) & BLOCK_FREE != 0, "free list holds a used block");
+            assert_eq!(rd(cur + 8) as usize, prev, "free list back link");
+            n += 1;
+            assert!(n <= free_blocks, "free list longer than the free blocks");
+            prev = cur;
+            cur = rd(cur + 4) as usize;
+        }
+        assert_eq!(n, free_blocks, "every free block is on the free list");
     }
 }
 
@@ -5673,6 +5815,95 @@ mod tests {
     }
 
     #[test]
+    fn freed_neighbours_merge_and_serve_a_larger_request() {
+        let _g = heap_guard();
+        // Three adjacent blocks of different sizes, a guard above them.
+        let a = alloc(20);
+        let b = alloc(44);
+        let c = alloc(12);
+        let guard = alloc(8);
+        dealloc(a);
+        dealloc(c);
+        dealloc(b); // merges with both neighbours
+        heap_check();
+        // One request bigger than any of the three fits where they were.
+        let big = alloc(20 + 44 + 12);
+        assert_eq!(big, a, "the merged block is reused");
+        assert!(big + 76 <= guard - 4, "and stays below the guard");
+        heap_check();
+    }
+
+    #[test]
+    fn freeing_the_top_block_returns_memory_to_the_arena() {
+        let _g = heap_guard();
+        let start = unsafe { CURSOR };
+        let a = alloc(40);
+        let b = alloc(40);
+        dealloc(a); // a free block below b
+        dealloc(b); // b merges with a and both go back
+        assert_eq!(unsafe { CURSOR }, start);
+        assert_eq!(unsafe { FREELIST }, 0);
+        heap_check();
+    }
+
+    #[test]
+    fn a_large_free_block_is_split_for_a_small_request() {
+        let _g = heap_guard();
+        let a = alloc(200);
+        let _guard = alloc(8);
+        dealloc(a);
+        let small = alloc(8);
+        assert_eq!(small, a, "first fit takes the front of the block");
+        heap_check();
+        // The remainder is still free and serves the next request.
+        let rest = alloc(150);
+        assert!(rest > small && rest + 150 <= a + 200);
+        heap_check();
+    }
+
+    #[test]
+    fn random_alloc_and_free_keep_the_heap_consistent() {
+        let _g = heap_guard();
+        // Deterministic xorshift; each live block is filled with a pattern
+        // derived from its offset, checked before it is freed.
+        let mut seed: u32 = 0x9e37_79b9;
+        let mut rnd = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed
+        };
+        let mut live: Vec<(usize, usize)> = Vec::new();
+        // Miri interprets every byte write; fewer steps keep it to seconds.
+        let steps = if cfg!(miri) { 1_500 } else { 20_000 };
+        for step in 0..steps {
+            let r = rnd();
+            if live.len() < 60 && (live.is_empty() || r % 3 != 0) {
+                let n = [4, 8, 12, 16, 20, 40, 100, 300, 900][(r >> 8) as usize % 9];
+                let p = alloc(n);
+                for i in 0..n {
+                    wr_byte(p + i, (p + i) as u8 ^ 0x5a);
+                }
+                live.push((p, n));
+            } else {
+                let (p, n) = live.swap_remove((r >> 8) as usize % live.len());
+                for i in 0..n {
+                    assert_eq!(rd_byte(p + i), (p + i) as u8 ^ 0x5a, "payload disturbed");
+                }
+                dealloc(p);
+            }
+            if step % 97 == 0 {
+                heap_check();
+            }
+        }
+        for (p, _) in live.drain(..) {
+            dealloc(p);
+        }
+        heap_check();
+        assert_eq!(unsafe { CURSOR }, 4, "everything freed: the heap is empty");
+    }
+
+    #[test]
     fn floats_print_inside_containers_and_release() {
         let _g = heap_guard();
         let xs = p2w_list_new();
@@ -6372,8 +6603,30 @@ mod proofs {
         assert!(a + a_n <= b || b + b_n <= a, "live blocks must be disjoint");
     }
 
-    /// Free-then-alloc of the same size reuses the freed block (first-fit,
-    /// whole-block) and the reused offset still satisfies the postcondition.
+    /// Freeing two neighbouring blocks merges them: for any sizes in bound,
+    /// a request as large as both together reuses their space. (The heap
+    /// invariants themselves are checked by the stress test: walking the
+    /// heap with symbolic block sizes is too much for the solver.)
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn freed_neighbours_merge() {
+        heap_reset();
+        let a_n: usize = kani::any();
+        let b_n: usize = kani::any();
+        kani::assume(a_n <= 32 && b_n <= 32);
+        let a = alloc(a_n);
+        let b = alloc(b_n);
+        let guard = alloc(4);
+        let both = block_size(a - 4) + block_size(b - 4) - 4;
+        dealloc(a);
+        dealloc(b);
+        let c = alloc(both);
+        assert!(c == a, "the merged block is reused");
+        assert!(c + both <= guard - 4, "and ends below the guard");
+    }
+
+    /// Free-then-alloc of the same size reuses the freed block (first fit)
+    /// and the reused offset still satisfies the postcondition.
     #[kani::proof]
     #[kani::unwind(6)]
     fn freelist_reuse_returns_the_freed_block() {

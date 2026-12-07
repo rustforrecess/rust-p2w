@@ -249,16 +249,17 @@ sensor-log case → needs RC), and must not churn memory each tick. Perceus
 which is exactly what RT/micro-ROS wants (it favors static pools). The
 no-mutation fast path compounds this.
 
-Watch-items for an RT-hardening phase (not blocking): O(1) size-class allocator +
-coalescing (our first-fit fragments over long runs — reuse mostly sidesteps it);
+Watch-items for an RT-hardening phase (not blocking): an O(1) size-class
+allocator (allocation is still a first-fit list walk; freed blocks are split and
+merged, so memory freed in pieces of different sizes no longer fragments);
 fault-safe behavior for `trap`/OOM in a robot (halt motors, not loop forever);
 float/fixed-point for robotics math (M33 has an FPU).
 
 ## Status (Jul 2026)
 - **Built and measured — the Perceus tier is live** (see `docs/REUSE_PLAN.md`
   for detail and `docs/COMPILER_FRONTIER.md` for the proof table):
-  - the runtime (`p2w-rt`): arena + first-fit free list (block-size headers =
-    capacity metadata), full RC across strings/lists/dicts/sets/tuples/packed
+  - the runtime (`p2w-rt`): arena + first-fit free list that splits and merges
+    blocks (boundary tags; block-size headers = capacity metadata), full RC across strings/lists/dicts/sets/tuples/packed
     arrays, `p2w_unique`, `p2w_can_reuse_*`, `p2w_add_assign`, and the
     `p2w_live`/`p2w_allocs`/`p2w_peak` counters;
   - the emitter RC pass (transfer-based, borrowed params) **plus** last-mention
