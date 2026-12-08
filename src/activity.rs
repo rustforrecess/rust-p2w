@@ -209,7 +209,8 @@ impl Builder {
             let target = match s.kind {
                 StmtKind::Break => Target::LoopExit,
                 StmtKind::Continue => Target::LoopBack,
-                StmtKind::Return(_) => Target::Return,
+                // An uncaught raise ends the run; drawn as leaving, like return.
+                StmtKind::Return(_) | StmtKind::Raise { .. } => Target::Return,
                 _ => continue,
             };
             if let Some((_, tail)) = chain {
@@ -241,7 +242,7 @@ impl Builder {
                 let n = self.push(ActivityNode::Action(action_span(s)), s.line);
                 Some((n, n))
             }
-            StmtKind::Return(Some(_)) => {
+            StmtKind::Return(Some(_)) | StmtKind::Raise { .. } => {
                 let n = self.push(ActivityNode::Action(action_span(s)), s.line);
                 Some((n, n))
             }

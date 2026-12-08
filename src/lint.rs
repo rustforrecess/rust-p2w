@@ -302,7 +302,8 @@ fn stmt_may_cycle(s: &Stmt) -> bool {
         StmtKind::Expr(e) => expr_may_cycle(e),
         StmtKind::Assign(_, e)
         | StmtKind::AnnAssign { value: e, .. }
-        | StmtKind::Return(Some(e)) => expr_may_cycle(e),
+        | StmtKind::Return(Some(e))
+        | StmtKind::Raise { message: e, .. } => expr_may_cycle(e),
         // Storing a non-scalar into a container/attribute is the cycle source.
         StmtKind::SetIndex { value, .. } | StmtKind::SetAttr { value, .. } => {
             !expr_is_cycle_safe(value)
@@ -803,7 +804,9 @@ fn check_reads(
                     check_reads(b, allowed, out);
                 }
             }
-            StmtKind::Return(Some(e)) | StmtKind::Expr(e) => read_expr(e, allowed, out),
+            StmtKind::Return(Some(e)) | StmtKind::Raise { message: e, .. } | StmtKind::Expr(e) => {
+                read_expr(e, allowed, out)
+            }
             StmtKind::SetIndex {
                 target,
                 index,
@@ -1138,7 +1141,9 @@ fn collect_all_reads(stmts: &[Stmt], out: &mut HashSet<String>) {
                     collect_all_reads(b, out);
                 }
             }
-            StmtKind::Return(Some(e)) | StmtKind::Expr(e) => reads_of(e, out),
+            StmtKind::Return(Some(e)) | StmtKind::Raise { message: e, .. } | StmtKind::Expr(e) => {
+                reads_of(e, out)
+            }
             StmtKind::SetIndex {
                 target,
                 index,
@@ -1337,6 +1342,7 @@ pub(crate) fn for_each_child_block<'a>(s: &'a Stmt, mut f: impl FnMut(&'a [Stmt]
         | StmtKind::Pass
         | StmtKind::Global(_)
         | StmtKind::Return(_)
+        | StmtKind::Raise { .. }
         | StmtKind::SetIndex { .. }
         | StmtKind::SetAttr { .. }
         | StmtKind::UnpackAssign { .. }
@@ -1351,7 +1357,8 @@ pub(crate) fn stmt_exprs(s: &Stmt, f: &mut impl FnMut(&Expr)) {
         StmtKind::Expr(e)
         | StmtKind::Assign(_, e)
         | StmtKind::AnnAssign { value: e, .. }
-        | StmtKind::Return(Some(e)) => f(e),
+        | StmtKind::Return(Some(e))
+        | StmtKind::Raise { message: e, .. } => f(e),
         StmtKind::If { cond, elifs, .. } => {
             f(cond);
             for (c, _) in elifs {
@@ -1572,6 +1579,7 @@ pub fn unreachable_code_warnings(stmts: &[Stmt]) -> Vec<(usize, (usize, usize), 
 fn terminator_kw(s: &Stmt) -> Option<&'static str> {
     match &s.kind {
         StmtKind::Return(_) => Some("return"),
+        StmtKind::Raise { .. } => Some("raise"),
         StmtKind::Break => Some("break"),
         StmtKind::Continue => Some("continue"),
         _ => None,

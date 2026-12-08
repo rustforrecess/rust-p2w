@@ -246,6 +246,7 @@ fn stmt_mentions(s: &Stmt, out: &mut BTreeSet<String>, pinned: &mut BTreeSet<Str
                 vars_read(e, out);
             }
         }
+        StmtKind::Raise { message, .. } => vars_read(message, out),
         StmtKind::SetIndex {
             target,
             index,

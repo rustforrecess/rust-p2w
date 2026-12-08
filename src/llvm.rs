@@ -127,6 +127,7 @@ declare void @p2w_write_char(i32)
 ; whole-number overflow: checked arithmetic + the runtime's reporter
 declare void @p2w_overflow()
 declare void @p2w_zero_div()
+declare void @p2w_raise(i32, i32)
 declare void @p2w_unpack_check(i32, i32)
 declare {i32, i1} @llvm.sadd.with.overflow.i32(i32, i32)
 declare {i32, i1} @llvm.ssub.with.overflow.i32(i32, i32)
@@ -3003,6 +3004,21 @@ impl<'a> FuncEmitter<'a> {
                 Ok(())
             }
             StmtKind::UnpackAssign { targets, value } => self.emit_unpack(targets, value, s.line),
+            StmtKind::Raise { class, message } => {
+                // Uncaught (there is no `try` yet): the runtime prints and
+                // halts, so nothing is released; the program ends here.
+                let name = Expr {
+                    kind: ExprKind::Str(class.clone()),
+                    line: s.line,
+                    span: (0, 0),
+                    full_span: (0, 0),
+                };
+                let n = self.expr(&name)?;
+                let m = self.expr(message)?;
+                self.line(&format!("call void @p2w_raise(i32 {n}, i32 {m})"));
+                self.terminator("unreachable");
+                Ok(())
+            }
             _ => nope("this statement"),
         }
     }

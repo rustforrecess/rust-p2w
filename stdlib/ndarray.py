@@ -81,12 +81,14 @@ class ndarray:
             if step < 0 and stop < start:
                 count = (start - stop - step - 1) // (-step)
             return (start, count, step)
-        if k < 0:
-            k = k + n
-        if k < 0 or k >= n:
-            # NumPy's words, which name the axis and its size.
+        i = k
+        if i < 0:
+            i = i + n
+        if i < 0 or i >= n:
+            # NumPy's words, which name the index as written, the axis and
+            # its size.
             _index_error(k, axis, n)
-        return (k, -1, 0)
+        return (i, -1, 0)
 
     def _view(self, key):
         # The view `key` selects: a tuple of per-axis (start, count, step),
@@ -215,9 +217,9 @@ class ndarray:
 
 
 def _index_error(k, axis, n):
-    # IndexError with NumPy's message would need `raise`; until then the
-    # list's own IndexError stops the program at the right place.
-    return [][k]
+    raise IndexError(
+        "index " + str(k) + " is out of bounds for axis " + str(axis) + " with size " + str(n)
+    )
 
 
 def _store(value, kind):
@@ -286,10 +288,38 @@ def _binary(a, b, op):
     return _new(out, shape, kind)
 
 
+def _shape_text(s):
+    # NumPy writes shapes without spaces: (3,) and (2,3).
+    if len(s) == 1:
+        return "(" + str(s[0]) + ",)"
+    return "(" + str(s[0]) + "," + str(s[1]) + ")"
+
+
+def _could_broadcast(s1, s2):
+    # NumPy's rule: line the shapes up from the right; each pair of sizes
+    # must be equal, or one of them 1.
+    i = len(s1) - 1
+    j = len(s2) - 1
+    while i >= 0 and j >= 0:
+        if s1[i] != s2[j] and s1[i] != 1 and s2[j] != 1:
+            return False
+        i = i - 1
+        j = j - 1
+    return True
+
+
 def _shape_error(s1, s2):
-    # ValueError: operands could not be broadcast together with shapes ...
-    # needs `raise`; stop the program meanwhile.
-    return [][len(s1) + len(s2) + 100]
+    if _could_broadcast(s1, s2):
+        # NumPy would combine these (a row against a matrix, say); this
+        # subset only combines equal shapes, or an array and a number.
+        raise NotImplementedError(
+            "combining shapes " + _shape_text(s1) + " and " + _shape_text(s2)
+            + " (broadcasting) isn't supported here yet"
+        )
+    raise ValueError(
+        "operands could not be broadcast together with shapes "
+        + _shape_text(s1) + " " + _shape_text(s2) + " "
+    )
 
 
 # Making arrays.

@@ -6,16 +6,15 @@ Regenerate with `P2W_BLESS=1 cargo test --test upstream_gap`. **A row moving is 
 
 See `UPSTREAM_GAP.md` for what these gaps mean and which of upstream p2w's designs are worth taking.
 
-## Rejected (22)
+## Rejected (21)
 
 | feature | message |
 |---|---|
 | `match / case` | expected a new line, but found `x` |
 | `walrus :=` | expected ')', but found `:` |
 | `yield / generator function` | expected a new line, but found the number 1 |
-| `try / except` | expected a value, found the end of the line |
-| `try / finally` | expected a value, found the end of the line |
-| `raise` | expected a new line, but found `ValueError` |
+| `try / except` | `try` / `except` isn't supported yet: a program here stops at its first error. Y… |
+| `try / finally` | `try` / `except` isn't supported yet: a program here stops at its first error. Y… |
 | `assert` | expected a new line, but found the number 1 |
 | `nonlocal` | expected a new line, but found `x` |
 | `del name` | `del` removes an item like `del xs[0]` or `del d[key]` — deleting a whole variab… |
@@ -33,9 +32,10 @@ See `UPSTREAM_GAP.md` for what these gaps mean and which of upstream p2w's desig
 | `percent formatting` | `%` after text is Python's old way of filling in values, which this subset doesn… |
 | `type()` | unknown function 'type' |
 
-## Compiles (20)
+## Compiles (21)
 
 - `with / context manager`
+- `raise`
 - `global`
 - `is / is not`
 - `pass in a class body`

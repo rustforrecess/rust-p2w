@@ -1,0 +1,3 @@
+[2. 4. 6.]
+
+ValueError: operands could not be broadcast together with shapes (3,) (2,) 

@@ -115,6 +115,12 @@ void p2w_host_file_close(int handle) {
 __attribute__((constructor)) static void init(void) { atexit(report); }
 EOF
 
+# The same shim, flushing every character: for programs that end in an error
+# (run_case_trap), whose output must survive the halt.
+sed 's/void p2w_putc(unsigned char c) { putchar(c); }/void p2w_putc(unsigned char c) { putchar(c); fflush(stdout); }/' \
+  "$OUT/putc.c" > "$OUT/putc_flush.c"
+grep -q 'fflush(stdout); }' "$OUT/putc_flush.c" || { echo "FAIL: couldn't make the flushing shim"; exit 1; }
+
 # A case: name | source | expected-stdout.  Use \n in source for newlines.
 run_case() {
   local name="$1" src="$2" want="$3"
@@ -142,6 +148,30 @@ run_case() {
     return 1
   fi
   echo "PASS [$name]  live=$live"
+  return 0
+}
+
+# Like run_case, for a program that ends in an error. On a board the runtime
+# prints the message and halts (it spins: there is no process to exit), so
+# the run must time out, and everything printed, the message included, must
+# match. It links the flushing shim, so nothing printed is lost in the buffer
+# when the run is stopped. No leak check: a halted program frees nothing.
+run_case_trap() {
+  local name="$1" src="$2" want="$3"
+  printf '%b' "$src" | cargo run -q --example emit_ll > "$OUT/$name.ll" 2>"$OUT/$name.err" || {
+    echo "FAIL [$name]: emit"; cat "$OUT/$name.err"; return 1; }
+  clang -Wno-override-module "$OUT/$name.ll" "$OUT/putc_flush.c" "$LIB" -o "$OUT/$name.exe" \
+    2>"$OUT/$name.err" || { echo "FAIL [$name]: build"; cat "$OUT/$name.err"; return 1; }
+  timeout 5 "$OUT/$name.exe" > "$OUT/$name.out" 2>/dev/null
+  local code=$?
+  local got; got=$(tr -d '\r' < "$OUT/$name.out")
+  if [ "$code" -ne 124 ]; then
+    echo "FAIL [$name]: exited ($code) instead of halting on the error"; return 1
+  fi
+  if [ "$got" != "$(printf '%b' "$want")" ]; then
+    echo "FAIL [$name]: got [$got] want [$(printf '%b' "$want")]"; return 1
+  fi
+  echo "PASS [$name]  halted on the error"
   return 0
 }
 
@@ -665,11 +695,24 @@ if [ -n "$PY" ]; then
   done
 fi
 
+# `raise`: the last line of CPython's traceback, then the halt.
+run_case_trap raise_message 'print(1)\nraise ValueError("bad")\nprint(2)\n' '1\n\nValueError: bad' || fails=$((fails+1))
+run_case_trap raise_bare_class 'raise ValueError\n' '\nValueError' || fails=$((fails+1))
+run_case_trap raise_keyerror_repr 'raise KeyError("x")\n' "\nKeyError: 'x'" || fails=$((fails+1))
+run_case_trap raise_in_function 'def check(n):\n    if n > 3:\n        raise ValueError("too big: " + str(n))\n    return n\nprint(check(2))\nprint(check(7))\nprint("never")\n' '2\n\nValueError: too big: 7' || fails=$((fails+1))
+
 # The NumPy subset (stdlib/ndarray.py): each tests/numpy program must print
 # its .out, which tools/check_numpy.py takes from real NumPy.
 for ncase in tests/numpy/*.py; do
   nname="numpy_$(basename "$ncase" .py)"
   run_case "$nname" "$(cat "$ncase")" "$(cat "${ncase%.py}.out")" || fails=$((fails+1))
+done
+
+# The NumPy subset's errors (tests/numpy/errors): what NumPy prints, then
+# the last line of its traceback, then the halt.
+for ecase in tests/numpy/errors/*.py; do
+  ename="numpy_error_$(basename "$ecase" .py)"
+  run_case_trap "$ename" "$(cat "$ecase")" "$(cat "${ecase%.py}.out")" || fails=$((fails+1))
 done
 
 echo "---"

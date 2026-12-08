@@ -1242,6 +1242,28 @@ fn raise_helpers() -> Vec<Func> {
         body: b,
     });
 
+    // $raise_user: `raise Name(message)`. Prints `Name: message` on its own
+    // line (only `Name` when the message is empty), the last line of
+    // CPython's traceback for an uncaught raise, then traps. `$name` and
+    // `$msg` are strings: the parser already turned the argument into
+    // str(argument), or repr() for KeyError.
+    let mut b = Body::new();
+    b.push("(call $write_char (i32.const 10))");
+    b.push("(call $print_str (local.get $name))");
+    b.push("(if (i32.ne (call $py_len (local.get $msg)) (i32.const 0))");
+    b.push_in(
+        1,
+        "(then (call $write_char (i32.const 58)) (call $write_char (i32.const 32)) (call $print_str (local.get $msg))))",
+    );
+    b.push("(call $write_char (i32.const 10))");
+    b.push("unreachable");
+    fs.push(Func {
+        signature: "(func $raise_user (param $name (ref null any)) (param $msg (ref null any))"
+            .into(),
+        locals: vec![],
+        body: b,
+    });
+
     // $raise_overflow: whole-number arithmetic left the 32-bit range.
     //
     // CPython's ints are arbitrary precision, so this is a real divergence —
@@ -7611,6 +7633,21 @@ impl Gen {
                     None => "(global.get $NONE)".to_string(),
                 };
                 out.push(format!("(return {v})"));
+                Ok(())
+            }
+            StmtKind::Raise { class, message } => {
+                // Uncaught (there is no `try` yet): print and trap.
+                let name = Expr {
+                    kind: ExprKind::Str(class.clone()),
+                    line: s.line,
+                    span: (0, 0),
+                    full_span: (0, 0),
+                };
+                self.type_of(cx, message)?;
+                let n = self.value_expr(cx, &name)?;
+                let m = self.value_expr(cx, message)?;
+                out.push(format!("(call $raise_user {n} {m})"));
+                out.push("unreachable");
                 Ok(())
             }
             StmtKind::If {

@@ -412,6 +412,17 @@ impl<'a> Parser<'a> {
             )
             .with_kind(crate::error::ErrorKind::NotSupported));
         }
+        if self.is_keyword("try") {
+            return Err(CompileError::at(
+                line,
+                "`try` / `except` isn't supported yet: a program here stops at its first \
+                 error. You can stop it yourself with `raise ValueError(\"...\")`",
+            )
+            .with_kind(crate::error::ErrorKind::NotSupported));
+        }
+        if self.is_keyword("raise") {
+            return self.raise_stmt();
+        }
         if self.is_keyword("if") {
             return self.if_stmt();
         }
@@ -858,6 +869,92 @@ impl<'a> Parser<'a> {
         self.expect(&Tok::Newline, "a new line")?;
         Ok(Stmt {
             kind: StmtKind::Expr(e),
+            line,
+            span: (0, 0),
+        })
+    }
+
+    /// `raise Name`, `raise Name()` or `raise Name(argument)`, for a built-in
+    /// error class. The argument becomes the message CPython prints after
+    /// `Name: `, so the backends only print text (see `StmtKind::Raise`).
+    fn raise_stmt(&mut self) -> Result<Stmt> {
+        use crate::error::ErrorKind::NotSupported;
+        let line = self.line();
+        self.eat_keyword("raise")?;
+        if matches!(self.peek(), Tok::Newline) {
+            return Err(CompileError::at(
+                line,
+                "a bare `raise` repeats the error being handled, and there is no \
+                 `try` here yet: name the error, like `raise ValueError(\"...\")`",
+            )
+            .with_kind(NotSupported));
+        }
+        let what = self.expr(0)?;
+        if self.is_keyword("from") {
+            return Err(CompileError::at(
+                line,
+                "`raise ... from ...` isn't supported: raise the error on its own",
+            )
+            .with_kind(NotSupported));
+        }
+        self.expect(&Tok::Newline, "a new line")?;
+        let (class, args) = match what.kind {
+            ExprKind::Name(n) => (n, Vec::new()),
+            ExprKind::Call(n, args) => (n, args),
+            _ => {
+                return Err(CompileError::at(
+                    line,
+                    "`raise` needs an error to raise, like `raise ValueError(\"too big\")`",
+                ));
+            }
+        };
+        if !BUILTIN_ERRORS.contains(&class.as_str()) {
+            return Err(CompileError::at(
+                line,
+                format!(
+                    "`{class}` isn't one of Python's built-in errors that `raise` can use \
+                     here; try `ValueError`, `TypeError` or `IndexError` \
+                     (your own error classes aren't supported yet)"
+                ),
+            )
+            .with_kind(NotSupported));
+        }
+        if args.iter().any(|a| matches!(a.kind, ExprKind::Kwarg(..))) {
+            return Err(CompileError::at(
+                line,
+                format!("give `{class}` its message without a name, like `{class}(\"...\")`"),
+            )
+            .with_kind(NotSupported));
+        }
+        let message = match args.len() {
+            0 => Expr {
+                kind: ExprKind::Str(String::new()),
+                line,
+                span: (0, 0),
+                full_span: (0, 0),
+            },
+            1 => {
+                let arg = args.into_iter().next().expect("one argument");
+                // CPython prints str(argument), except KeyError, whose
+                // message is the key's repr (`KeyError: 'x'`).
+                let f = if class == "KeyError" { "repr" } else { "str" };
+                Expr {
+                    kind: ExprKind::Call(f.into(), vec![arg]),
+                    line,
+                    span: (0, 0),
+                    full_span: (0, 0),
+                }
+            }
+            _ => {
+                return Err(CompileError::at(
+                    line,
+                    format!("give `{class}` one message, like `{class}(\"what went wrong\")`"),
+                )
+                .with_kind(NotSupported));
+            }
+        };
+        Ok(Stmt {
+            kind: StmtKind::Raise { class, message },
             line,
             span: (0, 0),
         })
@@ -2536,7 +2633,28 @@ fn contains_call(e: &Expr) -> bool {
 /// Statement-starting keywords we offer "did you mean" suggestions for.
 const STMT_KEYWORDS: &[&str] = &[
     "if", "elif", "else", "for", "while", "def", "class", "return", "import", "from", "pass",
-    "break", "continue", "del", "global",
+    "break", "continue", "del", "global", "raise",
+];
+
+/// The errors `raise` accepts: built-in exception classes, named as CPython
+/// prints them. (User-defined error classes and a `try` to catch them come
+/// later; see SUBSET_POLICY.md, "Exceptions".)
+pub const BUILTIN_ERRORS: &[&str] = &[
+    "Exception",
+    "ArithmeticError",
+    "AssertionError",
+    "AttributeError",
+    "FileNotFoundError",
+    "IndexError",
+    "KeyError",
+    "LookupError",
+    "NotImplementedError",
+    "OSError",
+    "OverflowError",
+    "RuntimeError",
+    "TypeError",
+    "ValueError",
+    "ZeroDivisionError",
 ];
 
 /// Closest candidate within an edit-distance threshold that scales with word

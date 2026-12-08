@@ -62,16 +62,19 @@ with (rerun after upgrading NumPy). The comparisons:
 To add a feature: write the program in `tests/numpy/`, bless, make all
 three surfaces print it.
 
+**Errors use NumPy's words.** An index out of range and shapes that can't
+be combined stop the program with NumPy's own message (`IndexError: index 5
+is out of bounds for axis 0 with size 3`; `ValueError: operands could not
+be broadcast together with shapes (3,) (2,) `), raised with `raise`.
+`tests/numpy/errors/` holds those programs: each `.out` is what NumPy
+prints, then a blank line and the last line of its traceback.
+
 ## Not yet
 
-- **Errors with NumPy's words.** Mismatched shapes and an index out of
-  range do stop the program, but they print `IndexError: list index out of
-  range`, about a list the student never wrote. NumPy says `IndexError:
-  index 5 is out of bounds for axis 0 with size 3`, and for shapes
-  `ValueError: operands could not be broadcast together with shapes (3,)
-  (4,) `. Writing NumPy's words needs `raise`, which p2w doesn't have yet.
-  This is the first thing to fix before students use the module.
-- Broadcasting beyond a single number (a row against a matrix).
+- Broadcasting beyond a single number (a row against a matrix). Shapes
+  NumPy would combine stop with `NotImplementedError: combining shapes
+  (2,2) and (2,) (broadcasting) isn't supported here yet`, never with
+  NumPy's "could not be broadcast", which would be false.
 - `dtype=` arguments, complex numbers, `float32`.
 - Summarised printing (`...`) for arrays over 1000 items.
 - Scalars come back as Python `int`/`float`. They print the same, but
@@ -80,8 +83,9 @@ three surfaces print it.
   whose order (and use of fused multiply-add) varies by machine, so the
   last digit of a long dot product can differ. Printed at NumPy's precision
   8, it doesn't show.
-- `solve` or `inv` on a singular matrix stops with ZeroDivisionError;
-  NumPy's `LinAlgError: Singular matrix` needs `raise` too. (`det` of a
+- `solve` or `inv` on a singular matrix stops with ZeroDivisionError.
+  NumPy's `LinAlgError: Singular matrix` waits on how standard-library
+  errors are named (see SUBSET_POLICY.md, "Exceptions"). (`det` of a
   singular matrix is 0.0, as in NumPy.)
 - Still to come from the ENGR 351 list: `linalg.cond`/`eig`/`lstsq`,
   `polyfit`/`polyval`, `interp`, `gradient`, `roots`, `fft`, fancy indexing

@@ -195,7 +195,7 @@ impl Counter {
                     self.cur_def = prev;
                 }
             }
-            StmtKind::Return(Some(e)) => self.walk_expr(e),
+            StmtKind::Return(Some(e)) | StmtKind::Raise { message: e, .. } => self.walk_expr(e),
             StmtKind::Return(None)
             | StmtKind::Break
             | StmtKind::Continue

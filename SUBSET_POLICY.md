@@ -114,7 +114,7 @@ These are recorded as much for the *method* as for the conclusions. Two of
 the three known Tier 1 gaps remain; first-class functions (the monomorphic
 case) shipped — see below.
 
-### Exceptions — blocked at gate 1
+### Exceptions — `raise` SHIPPED; `try` blocked at gate 1 until the review's groundwork
 
 Cheap in the browser: codegen emits WASM-GC, so unwinding needs no cleanup
 paths, and WASM has native exception instructions. Expensive on the Pico for
@@ -250,6 +250,59 @@ compete with this.
 6. Should `int-overflow` stay uncatchable (it is the subset's limit, not
    the program's mistake), or be catchable as `OverflowError`, which
    CPython raises for floats but never for `int`?
+
+#### Reviewed 2026-12-07: `raise` first, `try` after groundwork
+
+**Verdict:** gate 1 is passable on both targets, but this case has not yet
+shown it, so the work is split in two.
+
+**Step A, SHIPPED: `raise` with no `try`.** An uncaught raise needs no
+unwinding on any target: it prints the last line of CPython's traceback and
+stops, like every runtime error here. On all three surfaces:
+
+- `raise Name`, `raise Name()` and `raise Name(argument)`, where `Name` is
+  a built-in error class (`BUILTIN_ERRORS` in `src/parser.rs`). It prints
+  `Name: text`, with text `str(argument)`, or `repr()` for `KeyError`, and
+  just `Name` when the text is empty, as CPython does.
+- Refused, each as "not supported", never as a syntax error: a bare
+  `raise`, `raise ... from ...`, an error class that isn't built in (your
+  own classes included), more than one argument, a named argument, and
+  `try`.
+- A `raise` ends its path for the checker (a function may end in one) and
+  for the "unreachable code" lint.
+
+The first user is the NumPy subset, which now stops with NumPy's own
+words. Not yet decided: how to name errors from the standard library, such
+as NumPy's `LinAlgError`: a table of standard-library errors, or allowing
+the one form `class LinAlgError(Exception): pass`.
+
+**Step B, `try` / `except`: not started.** The review found the cleanup
+cost understated and named what must come before any compiler code:
+
+1. Write the semantics down: the catchable classes and their hierarchy,
+   which error layers are catchable (`int-overflow`, out of memory,
+   internal errors and the subset refusals stay uncatchable), what
+   `except ... as e` shows, and what an uncaught error in a callback does.
+   Refuse `except Exception:` as well as a bare `except:`.
+2. Write the CPython oracle programs first: nesting, re-raise, `else`,
+   `finally` ordering, `return` inside `try`, `with` plus raise.
+3. A Wasm exceptions spike: one tag carrying the error, `try_table` only
+   around `try` regions (no `exnref`, never `catch_all`, so fuel traps pass
+   through), under wasmtime and in Chrome, Firefox and Safari.
+4. Measure the Pico's code size on a program that uses `try`. A program
+   without one compiles exactly as today, so the robot programs would
+   measure nothing.
+5. Audit the runtime's roughly 141 error sites and the five places it
+   calls back into compiled code (a user `__repr__` that raises).
+6. Native cleanup: a raise happens mid-expression, so live temporaries
+   (in `f(a) + g(b)`, `f`'s result while `g` runs) need releasing too;
+   `emit_exit_releases` alone is not enough.
+7. Reuse: `try_reuse_literal` and `try_inplace_map` (`src/llvm.rs`)
+   overwrite the old list before all fallible work is done, so a caught
+   error would leave it half rewritten. Turn them off inside `try` (and for
+   globals in a program with `try`).
+8. `with` must run `__exit__` when its body raises.
+9. The Stepper's errors become structured (class and message).
 
 ### First-class functions — passes, and is aligned; the monomorphic case SHIPPED
 

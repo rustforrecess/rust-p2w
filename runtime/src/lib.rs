@@ -1772,6 +1772,21 @@ pub extern "C" fn p2w_zero_div() -> ! {
     trap(messages::ZERO_DIVISION.text)
 }
 
+/// `raise Class(message)`: stop with `Class: message`, or just `Class` when
+/// the message is empty, the last line of CPython's traceback for an
+/// uncaught raise. Both are strings: the compiler passes the class name, and
+/// the message is already str() of the argument (repr() for KeyError). With
+/// no `try` yet, a raise always ends the program.
+#[unsafe(no_mangle)]
+pub extern "C" fn p2w_raise(class: Value, message: Value) -> ! {
+    let (c, m) = (str_as_str(class), str_as_str(message));
+    if m.is_empty() {
+        trap_fmt(format_args!("{c}"))
+    } else {
+        trap_fmt(format_args!("{c}: {m}"))
+    }
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_div(a: Value, b: Value) -> Value {
     if is_obj(a) || is_obj(b) {

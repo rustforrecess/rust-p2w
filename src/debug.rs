@@ -964,6 +964,10 @@ impl Stepper {
             StmtKind::Return(_) => {
                 Err("`return` outside a function — did you mean to indent it?".to_string())
             }
+            StmtKind::Raise { class, message } => {
+                let m = self.eval(message)?;
+                Err(raised(class, &m))
+            }
             StmtKind::Import(names) => check_import(names),
             StmtKind::ClassDef { .. } | StmtKind::SetAttr { .. } => Err(format!(
                 "{} isn't in the step debugger yet — use Run for that",
@@ -1287,6 +1291,8 @@ impl Stepper {
             ("add_element", [_parent, _tag, _id]) => Ok(Value::None),
             ("pointer_x", []) | ("pointer_y", []) => Ok(Value::Int(0)),
             ("on_frame", [_h]) => Ok(Value::None),
+            // No classes in this stepper, so no __repr__ to call.
+            ("repr", [v]) => Ok(Value::Str(v.py_repr())),
             _ => match builtin_extra(name, vals.as_slice())? {
                 Some(v) => Ok(v),
                 None => Err(format!(
@@ -1541,6 +1547,10 @@ impl Stepper {
                     None => Value::None,
                 };
                 Ok(Flow::Return(v))
+            }
+            StmtKind::Raise { class, message } => {
+                let m = Self::eval_in(funcs, scope, out, message)?;
+                Err(raised(class, &m))
             }
             StmtKind::UnpackAssign { targets, value } => {
                 let v = Self::eval_in(funcs, scope, out, value)?;
@@ -1937,10 +1947,23 @@ fn type_name(v: &Value) -> &'static str {
     }
 }
 
+/// The error line for `raise Class(message)`, as CPython's traceback ends:
+/// `Class: message`, or just `Class` when the message is empty. `message` is
+/// already `str()` of the argument (`repr()` for KeyError; see the parser).
+fn raised(class: &str, message: &Value) -> String {
+    let m = message.py_str();
+    if m.is_empty() {
+        class.to_string()
+    } else {
+        format!("{class}: {m}")
+    }
+}
+
 fn describe_stmt(k: &StmtKind) -> &'static str {
     match k {
         StmtKind::Def { .. } => "defining a function",
         StmtKind::Return(_) => "`return`",
+        StmtKind::Raise { .. } => "`raise`",
         StmtKind::ClassDef { .. } => "classes",
         StmtKind::SetAttr { .. } => "attribute assignment",
         StmtKind::UnpackAssign { .. } => "tuple unpacking",
@@ -2047,6 +2070,8 @@ enum Task {
     IsInstance(Vec<crate::builtins::IsKind>),
     /// After a `__float__` frame returns: its result must be a float.
     FloatResult,
+    /// `raise Class(...)`: pops the message (a string) and stops with it.
+    Raise(String),
     Bin(BinOp),
     Unary(UnOp),
     /// Short-circuit `and`/`or`: inspect the operand on top, maybe eval the rhs.
@@ -2613,6 +2638,10 @@ impl Vm {
                 };
                 self.push_task(Task::Eval(Rc::new(e)));
             }
+            StmtKind::Raise { class, message } => {
+                self.push_task(Task::Raise(class.clone()));
+                self.push_task(Task::Eval(Rc::new(message.clone())));
+            }
             StmtKind::Def {
                 name,
                 params,
@@ -2921,6 +2950,10 @@ impl Vm {
                 self.pop_op()?;
             }
             Task::Call(name, argc) => self.do_call(&name, argc)?,
+            Task::Raise(class) => {
+                let m = self.pop_op()?;
+                return Err(raised(&class, &m));
+            }
             Task::FloatResult => {
                 let v = self.pop_op()?;
                 if !matches!(v, Value::Float(_)) {
@@ -7429,6 +7462,48 @@ mod tests {
             assert!(guard < 100_000, "ran away");
         }
         (v.output().to_string(), v.status().clone())
+    }
+
+    /// `raise` stops both steppers with CPython's last traceback line, after
+    /// whatever the program printed first.
+    #[test]
+    fn raise_stops_both_steppers_with_cpythons_last_line() {
+        let cases = [
+            (
+                "print(1)\nraise ValueError(\"bad\")\nprint(2)\n",
+                "1\n",
+                "ValueError: bad",
+            ),
+            ("raise ValueError\n", "", "ValueError"),
+            ("raise ValueError(\"\")\n", "", "ValueError"),
+            ("raise KeyError(\"x\")\n", "", "KeyError: 'x'"),
+            ("raise IndexError(42)\n", "", "IndexError: 42"),
+            (
+                "def check(n):\n    if n > 3:\n        raise ValueError(\"too big: \" + str(n))\n    return n\nprint(check(2))\nprint(check(7))\n",
+                "2\n",
+                "ValueError: too big: 7",
+            ),
+        ];
+        for (src, out, msg) in cases {
+            let (got, status) = run_vm_to_end(src);
+            assert_eq!(got, out, "Vm output for:\n{src}");
+            match status {
+                Status::Error { message, .. } => assert_eq!(message, msg, "Vm, for:\n{src}"),
+                other => panic!("Vm should stop with {msg:?}, got {other:?}"),
+            }
+            let mut s = Stepper::new(src).expect("parse");
+            let mut guard = 0;
+            while s.is_paused() {
+                s.step();
+                guard += 1;
+                assert!(guard < 100_000, "ran away");
+            }
+            assert_eq!(s.output(), out, "Stepper output for:\n{src}");
+            match s.status() {
+                Status::Error { message, .. } => assert_eq!(message, msg, "Stepper, for:\n{src}"),
+                other => panic!("Stepper should stop with {msg:?}, got {other:?}"),
+            }
+        }
     }
 
     /// **Fixed 2026-11-01**: a list passed into a function and mutated

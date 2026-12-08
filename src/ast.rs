@@ -92,6 +92,13 @@ pub enum StmtKind {
     },
     /// `return [expr]` (inside a function; bare return yields None)
     Return(Option<Expr>),
+    /// `raise Name(argument)`: stop with one of Python's built-in errors
+    /// (`BUILTIN_ERRORS`). `message` is the text CPython prints after
+    /// `Name: `: `str()` of the argument (`repr()` for `KeyError`), or `""`
+    /// with no argument, in which case only `Name` is printed. There is no
+    /// `try` yet, so a raise always ends the program, as an uncaught one does
+    /// in CPython.
+    Raise { class: String, message: Expr },
     /// `target[index] = value`
     SetIndex {
         target: Expr,

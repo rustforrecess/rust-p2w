@@ -402,7 +402,8 @@ pub(crate) fn stmt_exprs_mut(s: &mut Stmt, f: &mut impl FnMut(&mut Expr)) {
         StmtKind::Expr(e)
         | StmtKind::Assign(_, e)
         | StmtKind::AnnAssign { value: e, .. }
-        | StmtKind::Return(Some(e)) => f(e),
+        | StmtKind::Return(Some(e))
+        | StmtKind::Raise { message: e, .. } => f(e),
         StmtKind::If { cond, elifs, .. } => {
             f(cond);
             for (c, _) in elifs {

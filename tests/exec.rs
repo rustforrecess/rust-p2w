@@ -1191,6 +1191,75 @@ fn index_and_key_errors() {
     );
 }
 
+/// `raise`: the program stops, printing the last line of CPython's
+/// traceback, `Class: message`. CPython prints `str()` of the argument
+/// (`repr()` for KeyError) and no colon when that is empty. Every expected
+/// line below is what CPython 3.12 prints for the same program.
+#[test]
+fn raise_stops_with_cpythons_last_line() {
+    for (src, want) in [
+        (
+            "print(1)\nraise ValueError(\"bad\")\nprint(2)",
+            "1\n\nValueError: bad\n",
+        ),
+        ("raise ValueError", "\nValueError\n"),
+        ("raise ValueError()", "\nValueError\n"),
+        ("raise ValueError(\"\")", "\nValueError\n"),
+        ("raise KeyError(\"x\")", "\nKeyError: 'x'\n"),
+        ("raise KeyError(5)", "\nKeyError: 5\n"),
+        ("raise IndexError(42)", "\nIndexError: 42\n"),
+        ("raise ValueError(3.5)", "\nValueError: 3.5\n"),
+        (
+            "n = 7\nraise ZeroDivisionError(f\"{n} pieces\")",
+            "\nZeroDivisionError: 7 pieces\n",
+        ),
+        (
+            "def check(n):\n    if n > 3:\n        raise ValueError(\"too big: \" + str(n))\n    return n\nprint(check(2))\nprint(check(7))\nprint(\"never\")",
+            "2\n\nValueError: too big: 7\n",
+        ),
+    ] {
+        assert_eq!(run_expect_error(src), want, "program:\n{src}");
+    }
+}
+
+/// What `raise` refuses, and `try`, which isn't supported yet: each is real
+/// Python, so each is a "not supported" refusal with advice, not a syntax
+/// error.
+#[test]
+fn raise_forms_not_supported_say_what_to_write() {
+    for (src, says) in [
+        ("raise\n", "name the error"),
+        (
+            "raise ValueError(\"a\") from None\n",
+            "raise the error on its own",
+        ),
+        (
+            "class Oops(Exception):\n    pass\nraise Oops(\"x\")\n",
+            "own error classes",
+        ),
+        (
+            "raise Banana(\"x\")\n",
+            "isn't one of Python's built-in errors",
+        ),
+        ("raise ValueError(\"a\", \"b\")\n", "one message"),
+        ("raise ValueError(msg=\"a\")\n", "without a name"),
+        (
+            "try:\n    x = 1\nexcept ValueError:\n    x = 2\n",
+            "`try` / `except` isn't supported yet",
+        ),
+    ] {
+        let err = rust_p2w::try_compile(src).expect_err(src);
+        assert!(err.to_string().contains(says), "{src}: got {err}");
+        assert_eq!(
+            err.kind,
+            rust_p2w::ErrorKind::NotSupported,
+            "{src}: a refusal of real Python, not a syntax error"
+        );
+    }
+    let err = rust_p2w::compile_to_wat("raise 5\n").expect_err("raise 5");
+    assert!(err.to_string().contains("needs an error to raise"), "{err}");
+}
+
 #[test]
 fn zero_division_errors() {
     assert_raises(
