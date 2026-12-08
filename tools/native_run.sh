@@ -316,6 +316,11 @@ run_case loop_comp_reentry 'a: list[int] = [1, 2, 3, 4]\nr = 0\nwhile r < 3:\n  
 run_case loop_comp_src_inside 'r = 0\nlast = 0\nwhile r < 3:\n    a: list[int] = [1, 2, 3, 4]\n    b = [x + 1 for x in a]\n    last = b[3]\n    r = r + 1\nprint(last)\n' '5' || fails=$((fails+1))
 run_case loop_foreach_packed 'a: list[int] = [7, 8]\nr = 0\nwhile r < 2:\n    for x in a:\n        print(x)\n    r = r + 1\n' '7\n8\n7\n8' || fails=$((fails+1))
 run_case nested_for_packed 'a: list[int] = [1, 2]\nfor i in range(2):\n    for x in a:\n        print(x)\n' '1\n2\n1\n2' || fails=$((fails+1))
+# `for x in xs` reads the length at every step (CPython's list iterator):
+# appending inside the body adds iterations. The packed loop once read it
+# once before the loop and stopped after 3.
+run_case foreach_packed_grows 'xs: list[int] = [1, 2, 3]\nn: int = 0\nfor x in xs:\n    n = n + 1\n    if n < 6:\n        xs.append(x)\nprint(n, xs)\n' '8 [1, 2, 3, 1, 2, 3, 1, 2]' || fails=$((fails+1))
+run_case foreach_boxed_grows 'xs = [1, 2, 3]\nn = 0\nfor x in xs:\n    n = n + 1\n    if n < 6:\n        xs.append(x)\nprint(n, xs)\n' '8 [1, 2, 3, 1, 2, 3, 1, 2]' || fails=$((fails+1))
 run_case loop_comp_float 'd: list[float] = [1.5, 2.5]\nr = 0\nwhile r < 2:\n    e = [v * 2.0 for v in d]\n    print(e[1])\n    r = r + 1\n' '5.0\n5.0' || fails=$((fails+1))
 
 # --- FBIP drop-reuse: in-place map over a unique array; copy when aliased ---

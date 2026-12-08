@@ -3415,9 +3415,6 @@ impl<'a> FuncEmitter<'a> {
         if seq_owned {
             self.cleanups.push(seq.clone());
         }
-        let lenb = self.call_value(&format!("call i32 @p2w_len(i32 {seq})"));
-        let len = self.call_value(&format!("call i32 @p2w_unbox_int(i32 {lenb})"));
-        self.release(&lenb); // drop the boxed length temp (no-op for a small int)
         // Hidden index counter (not a user variable).
         let id = self.next_label;
         self.next_label += 1;
@@ -3452,6 +3449,13 @@ impl<'a> FuncEmitter<'a> {
         self.place_label(&head);
         let i = self.temp();
         self.line(&format!("{i} = load i32, ptr {ix}"));
+        // The length is read at every step, not once before the loop: a body
+        // that appends to or pops from the list changes how many times the
+        // loop runs, as in CPython. Hoisting it needs a proof that the body
+        // cannot resize this list.
+        let lenb = self.call_value(&format!("call i32 @p2w_len(i32 {seq})"));
+        let len = self.call_value(&format!("call i32 @p2w_unbox_int(i32 {lenb})"));
+        self.release(&lenb); // drop the boxed length temp (no-op for a small int)
         let c = self.temp();
         self.line(&format!("{c} = icmp slt i32 {i}, {len}"));
         self.terminator(&format!("br i1 {c}, label %{body_l}, label %{end}"));

@@ -412,10 +412,12 @@ enum Cont {
         step: i64,
         body: Rc<Vec<Stmt>>,
     },
-    /// A for-each over a fixed sequence captured at loop entry.
+    /// A for-each loop. For a list, `items` IS the list, read afresh at
+    /// every step (CPython's list iterator); other iterables are copied at
+    /// loop entry.
     ForEach {
         var: String,
-        items: Rc<Vec<Value>>,
+        items: Rc<std::cell::RefCell<Vec<Value>>>,
         idx: usize,
         body: Rc<Vec<Stmt>>,
     },
@@ -787,8 +789,9 @@ impl Stepper {
                     else {
                         unreachable!()
                     };
-                    if idx < items.len() {
-                        self.scope.insert(var.clone(), items[idx].clone());
+                    let item = items.borrow().get(idx).cloned();
+                    if let Some(item) = item {
+                        self.scope.insert(var.clone(), item);
                         self.stack.push(Cont::ForEach {
                             var,
                             items: items.clone(),
@@ -914,7 +917,7 @@ impl Stepper {
                 let items = self.iterable_items(iterable)?;
                 self.stack.push(Cont::ForEach {
                     var: var.clone(),
-                    items: Rc::new(items),
+                    items,
                     idx: 0,
                     body: Rc::new(body.clone()),
                 });
@@ -1008,12 +1011,16 @@ impl Stepper {
         as_int(&v).ok_or_else(|| format!("{what} must be an integer"))
     }
 
-    fn iterable_items(&mut self, e: &Expr) -> Result<Vec<Value>, String> {
+    /// What a for-each walks: the list itself (so the loop sees appends and
+    /// pops, as in CPython), or a copy of any other iterable.
+    fn iterable_items(&mut self, e: &Expr) -> Result<Rc<std::cell::RefCell<Vec<Value>>>, String> {
+        let copy = |v: Vec<Value>| Ok(Rc::new(std::cell::RefCell::new(v)));
         match self.eval(e)? {
-            Value::List(v) | Value::Set(v) => Ok(v.borrow().clone()),
-            Value::Tuple(v) => Ok(v),
-            Value::Str(s) => Ok(s.chars().map(|c| Value::Str(c.to_string())).collect()),
-            Value::Dict(d) => Ok(d.borrow().iter().map(|(k, _)| k.clone()).collect()),
+            Value::List(v) => Ok(v),
+            Value::Set(v) => copy(v.borrow().clone()),
+            Value::Tuple(v) => copy(v),
+            Value::Str(s) => copy(s.chars().map(|c| Value::Str(c.to_string())).collect()),
+            Value::Dict(d) => copy(d.borrow().iter().map(|(k, _)| k.clone()).collect()),
             other => Err(fill_msg(
                 &crate::messages::TYPE_FOR_NOT_ITERABLE,
                 &[("type", &type_label(&other))],
@@ -1517,10 +1524,15 @@ impl Stepper {
                 iterable,
                 body,
             } => {
+                // A list is read afresh at every step, as in CPython.
                 let items = match Self::eval_in(funcs, scope, out, iterable)? {
-                    Value::List(v) => v.borrow().clone(),
-                    Value::Str(s) => s.chars().map(|c| Value::Str(c.to_string())).collect(),
-                    Value::Dict(d) => d.borrow().iter().map(|(k, _)| k.clone()).collect(),
+                    Value::List(v) => v,
+                    Value::Str(s) => Rc::new(std::cell::RefCell::new(
+                        s.chars().map(|c| Value::Str(c.to_string())).collect(),
+                    )),
+                    Value::Dict(d) => Rc::new(std::cell::RefCell::new(
+                        d.borrow().iter().map(|(k, _)| k.clone()).collect(),
+                    )),
                     other => {
                         return Err(fill_msg(
                             &crate::messages::TYPE_FOR_NOT_ITERABLE,
@@ -1528,7 +1540,12 @@ impl Stepper {
                         ));
                     }
                 };
-                for it in items {
+                let mut idx = 0;
+                loop {
+                    let Some(it) = items.borrow().get(idx).cloned() else {
+                        break;
+                    };
+                    idx += 1;
                     scope.insert(var.clone(), it);
                     match Self::exec_block(funcs, scope, out, body)? {
                         Flow::Break => break,
@@ -2161,10 +2178,13 @@ enum Task {
         pos: usize,
         owner_type: String,
     },
-    /// A live for-each loop (also a break/continue marker).
+    /// A live for-each loop (also a break/continue marker). For a list,
+    /// `items` IS the list, read afresh at every step, so a body that
+    /// appends to or pops from it changes how many times the loop runs, as
+    /// in CPython. Other iterables are copied when the loop starts.
     ForEachHead {
         var: String,
-        items: Rc<Vec<Value>>,
+        items: Rc<std::cell::RefCell<Vec<Value>>>,
         idx: usize,
         body: Rc<Vec<Stmt>>,
     },
@@ -3197,10 +3217,15 @@ impl Vm {
                     }
                 }
                 let items = match v {
-                    Value::List(v) | Value::Set(v) => v.borrow().clone(),
-                    Value::Tuple(v) => v,
-                    Value::Str(s) => s.chars().map(|c| Value::Str(c.to_string())).collect(),
-                    Value::Dict(d) => d.borrow().iter().map(|(k, _)| k.clone()).collect(),
+                    Value::List(v) => v,
+                    Value::Set(v) => Rc::new(std::cell::RefCell::new(v.borrow().clone())),
+                    Value::Tuple(v) => Rc::new(std::cell::RefCell::new(v)),
+                    Value::Str(s) => Rc::new(std::cell::RefCell::new(
+                        s.chars().map(|c| Value::Str(c.to_string())).collect(),
+                    )),
+                    Value::Dict(d) => Rc::new(std::cell::RefCell::new(
+                        d.borrow().iter().map(|(k, _)| k.clone()).collect(),
+                    )),
                     other => {
                         return Err(fill_msg(
                             &crate::messages::TYPE_FOR_NOT_ITERABLE,
@@ -3210,7 +3235,7 @@ impl Vm {
                 };
                 self.push_task(Task::ForEachHead {
                     var,
-                    items: Rc::new(items),
+                    items,
                     idx: 0,
                     body,
                 });
@@ -3261,8 +3286,9 @@ impl Vm {
                 idx,
                 body,
             } => {
-                if idx < items.len() {
-                    self.set_var(var.clone(), items[idx].clone());
+                let item = items.borrow().get(idx).cloned();
+                if let Some(item) = item {
+                    self.set_var(var.clone(), item);
                     self.push_task(Task::ForEachHead {
                         var,
                         items: items.clone(),
@@ -7284,6 +7310,20 @@ mod tests {
         let src =
             "i = 0\nwhile i < 5:\n    i = i + 1\n    if i == 3:\n        continue\n    print(i)\n";
         assert_eq!(vm_run(src), "1\n2\n4\n5\n");
+    }
+
+    /// `for x in xs` reads the list afresh at every step, as CPython's list
+    /// iterator does: appending inside the body adds iterations, popping
+    /// removes them. Expected output is CPython's. (Both steppers used to
+    /// copy the list at loop entry and printed `3 ...` and `15`.)
+    #[test]
+    fn for_each_sees_the_list_change_under_it() {
+        let grow = "xs = [1, 2, 3]\nn = 0\nfor x in xs:\n    n = n + 1\n    if n < 6:\n        xs.append(x)\nprint(n, xs)\n";
+        let shrink = "def walk(xs):\n    t = 0\n    for x in xs:\n        t = t + x\n        if x == 5:\n            xs.pop()\n    return t\nprint(walk([4, 5, 6]))\n";
+        assert_eq!(vm_run(grow), "8 [1, 2, 3, 1, 2, 3, 1, 2]\n");
+        assert_eq!(vm_run(shrink), "9\n");
+        assert_eq!(run_to_end(grow), "8 [1, 2, 3, 1, 2, 3, 1, 2]\n");
+        assert_eq!(run_to_end(shrink), "9\n");
     }
 
     #[test]
