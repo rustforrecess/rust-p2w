@@ -134,6 +134,21 @@ const TABLE: &[Kid] = &[
         "Items start at 0, so check the number inside the [ ].",
     ),
     kid(
+        &msg::INDEX_POP_EMPTY,
+        "You asked to take an item out of the list, but the list is empty.",
+        "Check that the list has something in it before you pop.",
+    ),
+    kid(
+        &msg::INDEX_POP_RANGE,
+        "You asked to take out an item past the end of the list.",
+        "Items start at 0, so check the number inside pop( ).",
+    ),
+    kid(
+        &msg::KEY_POP_EMPTY_SET,
+        "You asked to take an item out of the set, but the set is empty.",
+        "Check that the set has something in it before you pop.",
+    ),
+    kid(
         &msg::INDEX_CHOICE_EMPTY,
         "There's nothing to choose from, because the list is empty.",
         "Add something to the list before choosing.",

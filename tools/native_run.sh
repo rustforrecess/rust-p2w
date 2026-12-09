@@ -359,6 +359,18 @@ run_case inplace_set_sub 's = {1, 2}\nt = s\ns -= {2}\nprint(sorted(s), sorted(t
 run_case inplace_set_param 'def visit(seen, x):\n    seen |= {x}\n    seen -= {0}\nseen = {0}\nvisit(seen, 3)\nvisit(seen, 5)\nprint(sorted(seen))\n' '[3, 5]' || fails=$((fails+1))
 run_case inplace_int_ops 'n = 6\nm = n\nn *= 2\nn |= 1\nn &= 13\nn ^= 4\nn -= 1\nprint(n, m)\n' '8 6' || fails=$((fails+1))
 run_case inplace_typed_nums 'n: int = 6\nn *= 3\nn -= 1\nn |= 64\nn &= 127\nn ^= 2\nf: float = 1.5\nf *= 2.0\nf -= 0.5\nprint(n, f)\n' '83 2.5' || fails=$((fails+1))
+# `pop` has its own wording in CPython: "pop from empty list" (checked
+# before the index, so `[].pop(5)` says it too), "pop index out of range",
+# and a KeyError for a set. All three used to say "list index out of range".
+run_case_trap pop_empty 'xs: list[int] = []\nprint(1)\nxs.pop()\n' "1\n\nIndexError: pop from empty list" || fails=$((fails+1))
+run_case_trap pop_empty_index 'xs: list[int] = []\nxs.pop(0)\n' "\nIndexError: pop from empty list" || fails=$((fails+1))
+run_case_trap pop_empty_far 'xs: list[str] = []\nxs.pop(-7)\n' "\nIndexError: pop from empty list" || fails=$((fails+1))
+run_case_trap pop_range_hi 'xs = [1, 2, 3]\nprint(xs.pop(2))\nxs.pop(2)\n' "3\n\nIndexError: pop index out of range" || fails=$((fails+1))
+run_case_trap pop_range_lo 'xs = [1, 2, 3]\nprint(xs.pop(-3))\nxs.pop(-3)\n' "1\n\nIndexError: pop index out of range" || fails=$((fails+1))
+run_case_trap pop_float_list 'xs = [1.5]\nprint(xs.pop())\nxs.pop()\n' "1.5\n\nIndexError: pop from empty list" || fails=$((fails+1))
+run_case_trap set_pop_empty 's: set[int] = set()\nprint(1)\ns.pop()\n' "1\n\nKeyError: 'pop from an empty set'" || fails=$((fails+1))
+run_case pop_ok 'xs = [4, 5, 6, 7]\nprint(xs.pop(), xs.pop(0), xs.pop(-1), xs)\n' '7 4 6 [5]' || fails=$((fails+1))
+run_case set_pop_ok 's = {3, 1, 2}\nn = len(s)\ns.pop()\nprint(n, len(s))\n' '3 2' || fails=$((fails+1))
 run_case loop_comp_float 'd: list[float] = [1.5, 2.5]\nr = 0\nwhile r < 2:\n    e = [v * 2.0 for v in d]\n    print(e[1])\n    r = r + 1\n' '5.0\n5.0' || fails=$((fails+1))
 
 # --- FBIP drop-reuse: in-place map over a unique array; copy when aliased ---

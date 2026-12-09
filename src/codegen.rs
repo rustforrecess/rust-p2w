@@ -1197,6 +1197,25 @@ fn raise_helpers() -> Vec<Func> {
         body: b,
     });
 
+    // $raise_pop_empty / $raise_pop_range / $raise_pop_empty_set: `pop`'s
+    // own wording, which CPython keeps apart from subscript errors.
+    for (fname, msg) in [
+        ("$raise_pop_empty", &crate::messages::INDEX_POP_EMPTY),
+        ("$raise_pop_range", &crate::messages::INDEX_POP_RANGE),
+        ("$raise_pop_empty_set", &crate::messages::KEY_POP_EMPTY_SET),
+    ] {
+        let mut b = Body::new();
+        b.push("(call $write_char (i32.const 10))");
+        push_msg(&mut b, 0, msg, no_slots);
+        b.push("(call $write_char (i32.const 10))");
+        b.push("unreachable");
+        fs.push(Func {
+            signature: format!("(func {fname}"),
+            locals: vec![],
+            body: b,
+        });
+    }
+
     // $raise_key: dict lookup miss; the key prints in repr form.
     let mut b = Body::new();
     b.push("(call $write_char (i32.const 10))");
@@ -6471,6 +6490,12 @@ fn runtime_helpers(uses_math: bool) -> Vec<Func> {
     b.push_in(1, "(then");
     b.push_in(2, "(local.set $ll (ref.cast (ref $LIST) (local.get $r)))");
     b.push_in(2, "(local.set $n (struct.get $LIST 0 (local.get $ll)))");
+    // CPython checks emptiness before the index: `[].pop(5)` is "pop from
+    // empty list".
+    b.push_in(
+        2,
+        "(if (i32.eqz (local.get $n)) (then (call $raise_pop_empty) (unreachable)))",
+    );
     b.push_in(
         2,
         "(local.set $li (if (result i32) (i32.ge_s (local.get $nargs) (i32.const 1)) (then (call $unbox (local.get $arg))) (else (i32.sub (local.get $n) (i32.const 1)))))",
@@ -6481,13 +6506,32 @@ fn runtime_helpers(uses_math: bool) -> Vec<Func> {
     );
     b.push_in(
         2,
-        "(if (i32.or (i32.lt_s (local.get $li) (i32.const 0)) (i32.ge_s (local.get $li) (local.get $n))) (then (call $raise_index (local.get $r)) (unreachable)))",
+        "(if (i32.or (i32.lt_s (local.get $li) (i32.const 0)) (i32.ge_s (local.get $li) (local.get $n))) (then (call $raise_pop_range) (unreachable)))",
     );
     b.push_in(
         2,
         "(local.set $val (array.get $ITEMS (struct.get $LIST 1 (local.get $ll)) (local.get $li)))",
     );
     b.push_in(2, "(call $list_remove_at (local.get $ll) (local.get $li))");
+    b.push_in(2, "(return (local.get $val))))");
+    // set.pop(): our sets keep insertion order, so the last element goes —
+    // the same one the native runtime and the Stepper take.
+    b.push("(if (i32.and (ref.test (ref $SET) (local.get $r)) (i32.eqz (local.get $nargs)))");
+    b.push_in(1, "(then");
+    b.push_in(2, "(local.set $ss (ref.cast (ref $SET) (local.get $r)))");
+    b.push_in(2, "(local.set $n (struct.get $SET 0 (local.get $ss)))");
+    b.push_in(
+        2,
+        "(if (i32.eqz (local.get $n)) (then (call $raise_pop_empty_set) (unreachable)))",
+    );
+    b.push_in(
+        2,
+        "(local.set $val (array.get $ITEMS (struct.get $SET 1 (local.get $ss)) (i32.sub (local.get $n) (i32.const 1))))",
+    );
+    b.push_in(
+        2,
+        "(call $set_remove_at (local.get $ss) (i32.sub (local.get $n) (i32.const 1)))",
+    );
     b.push_in(2, "(return (local.get $val))))");
     b.push("(call $call_method (local.get $r) (local.get $name) (local.get $args))");
     fs.push(Func {
@@ -6497,6 +6541,7 @@ fn runtime_helpers(uses_math: bool) -> Vec<Func> {
         locals: vec![
             "(local $dd (ref null $DICT))".into(),
             "(local $ll (ref null $LIST))".into(),
+            "(local $ss (ref null $SET))".into(),
             "(local $idx i32)".into(),
             "(local $li i32)".into(),
             "(local $n i32)".into(),

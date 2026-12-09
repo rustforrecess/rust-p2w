@@ -182,6 +182,16 @@ pub const ATTR_SLOT_RANGE: Msg = m(
 
 pub const INDEX_OUT_OF_RANGE: Msg = m("index.out-of-range", "IndexError: {seq} index out of range");
 
+/// `list.pop()` / `list.pop(i)` on an empty list. CPython checks emptiness
+/// before the index, so `[].pop(0)` says this too.
+pub const INDEX_POP_EMPTY: Msg = m("index.pop-empty", "IndexError: pop from empty list");
+
+/// `list.pop(i)` with `i` past either end of a non-empty list.
+pub const INDEX_POP_RANGE: Msg = m("index.pop-range", "IndexError: pop index out of range");
+
+/// `set.pop()` on an empty set — a KeyError in CPython, message quoted.
+pub const KEY_POP_EMPTY_SET: Msg = m("key.pop-empty-set", "KeyError: 'pop from an empty set'");
+
 pub const INDEX_CHOICE_EMPTY: Msg = m(
     "index.choice-empty",
     "IndexError: cannot choose from an empty sequence",
@@ -298,6 +308,7 @@ pub const ALL: &[&Msg] = &[
     &TYPE_EXPECTED_NUMBER,
     &TYPE_NO_LEN,
     &TYPE_NOT_SUBSCRIPTABLE,
+    &TYPE_PACKED_ELEMENT,
     &TYPE_NO_ITEM_ASSIGN,
     &TYPE_ARG_NOT_ITERABLE,
     &TYPE_IN_STRING_LEFT,
@@ -315,6 +326,9 @@ pub const ALL: &[&Msg] = &[
     &ATTR_NO_SLOT,
     &ATTR_SLOT_RANGE,
     &INDEX_OUT_OF_RANGE,
+    &INDEX_POP_EMPTY,
+    &INDEX_POP_RANGE,
+    &KEY_POP_EMPTY_SET,
     &INDEX_CHOICE_EMPTY,
     &KEY_MISSING,
     &VALUE_INT_PARSE,

@@ -3930,7 +3930,7 @@ pub unsafe extern "C" fn p2w_method0(recv: Value, name: *const u8, name_len: i32
         if unsafe { name_eq(name, name_len, b"pop") } {
             let len = coll_len(o);
             if len == 0 {
-                trap_msg(&messages::INDEX_OUT_OF_RANGE, "list");
+                trap(messages::INDEX_POP_EMPTY.text);
             }
             let v = list_get(o, len - 1);
             set_len(o, len - 1);
@@ -3976,7 +3976,7 @@ pub unsafe extern "C" fn p2w_method0(recv: Value, name: *const u8, name_len: i32
         if unsafe { name_eq(name, name_len, b"pop") } {
             let len = coll_len(o);
             if len == 0 {
-                trap("pop from an empty set");
+                trap(messages::KEY_POP_EMPTY_SET.text);
             }
             let v = list_get(o, len - 1); // arbitrary element, transferred out
             set_len(o, len - 1);
@@ -4152,7 +4152,20 @@ pub unsafe extern "C" fn p2w_method1(
         if unsafe { name_eq(name, name_len, b"pop") } {
             let o = recv as usize;
             let n = coll_len(o) as i64;
-            let i = norm_index(a, n, "list") as usize;
+            // CPython checks emptiness before the index: `[].pop(5)` is
+            // "pop from empty list", not an index error.
+            if n == 0 {
+                trap(messages::INDEX_POP_EMPTY.text);
+            }
+            let k = match num(a) {
+                Some(k) => k,
+                None => trap_msg(&messages::TYPE_EXPECTED_NUMBER, type_label(a)),
+            };
+            let r = if k < 0 { k + n } else { k };
+            if r < 0 || r >= n {
+                trap(messages::INDEX_POP_RANGE.text);
+            }
+            let i = r as usize;
             let v = list_get(o, i);
             // shift the tail down by one
             for j in i..(coll_len(o) - 1) {

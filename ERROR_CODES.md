@@ -69,6 +69,10 @@ The **layer** says how a diagnostic relates to CPython, which is what makes code
 | 142 | `type.iter-non-iterator` | `TypeError` (as CPython) | `TypeError: iter() returned non-iterator of type '{type}'` |
 | 143 | `type.fill-char` | `TypeError` (as CPython) | `TypeError: The fill character must be exactly one character long` |
 | 144 | `type.strip-arg` | `TypeError` (as CPython) | `TypeError: strip arg must be None or str` |
+| 145 | `index.pop-empty` | `IndexError` (as CPython) | `IndexError: pop from empty list` |
+| 146 | `index.pop-range` | `IndexError` (as CPython) | `IndexError: pop index out of range` |
+| 147 | `key.pop-empty-set` | `KeyError` (as CPython) | `KeyError: 'pop from an empty set'` |
+| 148 | `type.packed-element` | p2w only | `TypeError: this list was declared {ann}, but the item read here is a '{type}'` |
 
 ## Type-checker codes (`src/check.rs`)
 

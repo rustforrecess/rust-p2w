@@ -5561,7 +5561,7 @@ fn set_method_mut(
         // Our sets are insertion-ordered, so pop removes the last element.
         ("pop", []) => items
             .pop()
-            .ok_or_else(|| "pop from an empty set".to_string()),
+            .ok_or_else(|| crate::messages::KEY_POP_EMPTY_SET.text.to_string()),
         ("clear", []) => {
             items.clear();
             Ok(Value::None)
@@ -5777,18 +5777,19 @@ fn container_method(recv: &mut Value, method: &str, args: Vec<Value>) -> Result<
                     items.push(v.clone());
                     Ok(Value::None)
                 }
-                ("pop", []) => items.pop().ok_or_else(|| {
-                    fill_msg(&crate::messages::INDEX_OUT_OF_RANGE, &[("seq", "list")])
-                }),
+                ("pop", []) => items
+                    .pop()
+                    .ok_or_else(|| crate::messages::INDEX_POP_EMPTY.text.to_string()),
                 ("pop", [i]) => {
+                    // CPython checks emptiness before the index.
+                    if items.is_empty() {
+                        return Err(crate::messages::INDEX_POP_EMPTY.text.into());
+                    }
                     let i = as_int(i).ok_or_else(|| expected_number(i))?;
                     let n = items.len() as i64;
                     let real = if i < 0 { i + n } else { i };
                     if real < 0 || real >= n {
-                        return Err(fill_msg(
-                            &crate::messages::INDEX_OUT_OF_RANGE,
-                            &[("seq", "list")],
-                        ));
+                        return Err(crate::messages::INDEX_POP_RANGE.text.into());
                     }
                     Ok(items.remove(real as usize))
                 }
@@ -7263,7 +7264,7 @@ mod tests {
                 "xs = [1, 'a']\nprint(xs[0] & xs[1])\n",
                 "TypeError: expected a number, got 'str'",
             ),
-            ("xs = []\nxs.pop()\n", "IndexError: list index out of range"),
+            ("xs = []\nxs.pop()\n", "IndexError: pop from empty list"),
             ("d = {'a': 1}\nprint(d.pop('b'))\n", "KeyError: 'b'"),
         ];
         for (src, want) in cases {
@@ -7425,6 +7426,32 @@ mod tests {
             assert_eq!(vm_run(src), want, "vm: {src}");
             assert_eq!(run_to_end(src), want, "stepper: {src}");
         }
+    }
+
+    /// `pop` keeps CPython's own wording, apart from subscript errors.
+    /// Emptiness is checked before the index, so `[].pop(5)` is "empty".
+    #[test]
+    fn pop_errors_use_cpythons_words() {
+        let cases = [
+            ("xs = []\nxs.pop()\n", "IndexError: pop from empty list"),
+            ("xs = []\nxs.pop(5)\n", "IndexError: pop from empty list"),
+            (
+                "xs = [1]\nxs.pop(1)\n",
+                "IndexError: pop index out of range",
+            ),
+            (
+                "xs = [1]\nxs.pop(-2)\n",
+                "IndexError: pop index out of range",
+            ),
+            ("s = set()\ns.pop()\n", "KeyError: 'pop from an empty set'"),
+        ];
+        for (src, want) in cases {
+            assert_eq!(vm_err(src).as_deref(), Some(want), "for {src}");
+        }
+        assert_eq!(
+            vm_run("xs = [4, 5, 6]\nprint(xs.pop(-3), xs)\n"),
+            "4 [5, 6]\n"
+        );
     }
 
     #[test]
