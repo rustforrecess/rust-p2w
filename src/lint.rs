@@ -90,7 +90,7 @@ fn lint_ty(e: &Expr) -> Option<LintTy> {
         // overloaded (str/list concat too), so it only stays a number when
         // BOTH sides are known-numbers.
         ExprKind::Bin(op, a, b) => match op {
-            BinOp::Add => match (lint_ty(a), lint_ty(b)) {
+            BinOp::Add | BinOp::IAdd => match (lint_ty(a), lint_ty(b)) {
                 (Some(LintTy::Number), Some(LintTy::Number)) => Some(LintTy::Number),
                 (Some(LintTy::Text), Some(LintTy::Text)) => Some(LintTy::Text),
                 (Some(LintTy::List), Some(LintTy::List)) => Some(LintTy::List),
@@ -422,7 +422,9 @@ pub(crate) fn is_str_expr(e: &Expr, strs: &HashSet<String>) -> bool {
         ExprKind::Name(n) => strs.contains(n),
         // Concatenation: `+` with a known-string side is string-valued (with a
         // non-string other side it would be a runtime error, not a number).
-        ExprKind::Bin(BinOp::Add, a, b) => is_str_expr(a, strs) || is_str_expr(b, strs),
+        ExprKind::Bin(BinOp::Add | BinOp::IAdd, a, b) => {
+            is_str_expr(a, strs) || is_str_expr(b, strs)
+        }
         // Builtins that return strings.
         ExprKind::Call(name, _) => {
             matches!(
@@ -2230,7 +2232,7 @@ fn outside_msg(name: &str, instance: &str) -> String {
 fn literal_head(e: &Expr) -> Option<&str> {
     match &e.kind {
         ExprKind::Str(s) => Some(s),
-        ExprKind::Bin(BinOp::Add, l, _) => literal_head(l),
+        ExprKind::Bin(BinOp::Add | BinOp::IAdd, l, _) => literal_head(l),
         _ => None,
     }
 }

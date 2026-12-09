@@ -4432,6 +4432,24 @@ fn runtime_helpers(uses_math: bool) -> Vec<Func> {
         body: b,
     });
 
+    // $py_iadd: the `+` of `+=`. A list on the left is extended in place and
+    // returned, so every other name for it sees the change (CPython's
+    // list.__iadd__); anything else is $py_add. $list_extend reads the
+    // length once, so `xs += xs` doubles the list once.
+    let mut b = Body::new();
+    b.push(
+        "(if (i32.and (ref.test (ref $LIST) (local.get $a)) (ref.test (ref $LIST) (local.get $b)))",
+    );
+    b.push_in(1, "(then (drop (call $list_extend (local.get $a) (local.get $b) (global.get $NONE) (global.get $NONE))) (return (local.get $a))))");
+    b.push("(call $py_add (local.get $a) (local.get $b))");
+    fs.push(Func {
+        signature:
+            "(func $py_iadd (param $a (ref null any)) (param $b (ref null any)) (result (ref null any))"
+                .into(),
+        locals: vec![],
+        body: b,
+    });
+
     // $py_sub / $py_mul: a left operand's dunder first, then float promotion,
     // else i32.
     for (name, f_instr, i_instr, dunder, reflected) in [
@@ -9093,12 +9111,18 @@ impl Gen {
                     "(if (result (ref null any)) (call $truthy (local.tee ${t} {lhs})) (then (local.get ${t})) (else {rhs}))"
                 ))
             }
-            ExprKind::Bin(BinOp::Add, a, b) => {
+            ExprKind::Bin(op @ (BinOp::Add | BinOp::IAdd), a, b) => {
                 // `+` is concatenation when both sides are strings — runtime
-                // dispatch via $py_add.
+                // dispatch via $py_add. The `+` of `+=` extends a list in
+                // place ($py_iadd).
                 let lhs = self.value_expr(cx, a)?;
                 let rhs = self.value_expr(cx, b)?;
-                Ok(format!("(call $py_add {lhs} {rhs})"))
+                let f = if *op == BinOp::IAdd {
+                    "$py_iadd"
+                } else {
+                    "$py_add"
+                };
+                Ok(format!("(call {f} {lhs} {rhs})"))
             }
             ExprKind::Bin(op @ (BinOp::Eq | BinOp::Ne), a, b) => {
                 // The comparison's value: an instance's dunder answers with
@@ -10998,7 +11022,7 @@ impl Gen {
                 // call (the trap gate needs its operand twice — a helper is
                 // cleaner than a scratch local per expression).
                 let wide = match op {
-                    BinOp::Add => Some("i64.add"),
+                    BinOp::Add | BinOp::IAdd => Some("i64.add"),
                     BinOp::Sub => Some("i64.sub"),
                     BinOp::Mul => Some("i64.mul"),
                     _ => None,
@@ -11038,7 +11062,7 @@ impl Gen {
                 let x = self.scalar_expr(cx, a, Repr::Float)?;
                 let y = self.scalar_expr(cx, b, Repr::Float)?;
                 match op {
-                    BinOp::Add => Some(format!("(f64.add {x} {y})")),
+                    BinOp::Add | BinOp::IAdd => Some(format!("(f64.add {x} {y})")),
                     BinOp::Sub => Some(format!("(f64.sub {x} {y})")),
                     BinOp::Mul => Some(format!("(f64.mul {x} {y})")),
                     BinOp::Div => Some(format!("(call $f_div {x} {y})")),
@@ -11690,7 +11714,7 @@ impl Gen {
                     | BinOp::BitXor => Ok(Ty::Value),
                     // `+` concatenates strings or adds numbers — never across
                     // (only flagged when both sides are statically known).
-                    BinOp::Add => match (ta, tb) {
+                    BinOp::Add | BinOp::IAdd => match (ta, tb) {
                         (Ty::Str, Ty::Str) => Ok(Ty::Str),
                         (Ty::Str, Ty::Num) | (Ty::Num, Ty::Str) => Err(CompileError::at_expr(
                             e,

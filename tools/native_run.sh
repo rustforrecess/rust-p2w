@@ -337,6 +337,18 @@ run_case packed_truthy "zs: list[int] = []\nprint(bool(zs))\nif zs:\n    print('
 # An alias put a str in a list[int]; the declared name reads it. CPython
 # prints 'a'; native code needs an int, so it stops and says why.
 run_case_trap packed_element_wrong_kind 'zs: list[int] = [1]\nws = zs\nws.append("a")\nprint(zs[0])\nprint(zs[1])\n' "1\n\nTypeError: this list was declared list[int], but the item read here is a 'str'" || fails=$((fails+1))
+# `xs += ys` extends the list xs names, so every other name for it sees
+# the change (CPython's list.__iadd__); `xs = xs + ys` builds a new list.
+# `+=` used to be `xs = xs + ys` and left aliases and callers unchanged.
+run_case iadd_alias 'zs = [5, 3]\nws = zs\nws += [1]\nprint(zs, ws)\n' '[5, 3, 1] [5, 3, 1]' || fails=$((fails+1))
+run_case iadd_param 'def add(xs):\n    xs += [1]\nzs = [5, 3]\nadd(zs)\nprint(zs)\n' '[5, 3, 1]' || fails=$((fails+1))
+run_case iadd_self_double 'xs = [1, 2]\nys = xs\nxs += xs\nprint(xs, ys)\n' '[1, 2, 1, 2] [1, 2, 1, 2]' || fails=$((fails+1))
+run_case iadd_plus_copies 'zs = [5, 3]\nws = zs\nws = ws + [1]\nprint(zs, ws)\n' '[5, 3] [5, 3, 1]' || fails=$((fails+1))
+run_case iadd_index_target 'grid = [[1], [2]]\nrow = grid[0]\ngrid[0] += [9]\nprint(grid, row)\n' '[[1, 9], [2]] [1, 9]' || fails=$((fails+1))
+run_case iadd_attr_target 'class Bag:\n    def __init__(self):\n        self.items = []\nb = Bag()\nkept = b.items\nb.items += [4]\nb.items += [5]\nprint(b.items, kept)\n' '[4, 5] [4, 5]' || fails=$((fails+1))
+run_case iadd_packed_alias 'zs: list[int] = [5, 3]\nws = zs\nws += [1]\nzs += [2]\nprint(zs, ws, zs[2])\n' '[5, 3, 1, 2] [5, 3, 1, 2] 1' || fails=$((fails+1))
+run_case iadd_packed_float 'fs: list[float] = [1.5]\ngs = fs\nfs += [2.5]\nprint(fs, gs, fs[-1])\n' '[1.5, 2.5] [1.5, 2.5] 2.5' || fails=$((fails+1))
+run_case iadd_str_unchanged "s = 'ab'\nt = s\ns += 'c'\nprint(s, t)\n" "abc ab" || fails=$((fails+1))
 run_case loop_comp_float 'd: list[float] = [1.5, 2.5]\nr = 0\nwhile r < 2:\n    e = [v * 2.0 for v in d]\n    print(e[1])\n    r = r + 1\n' '5.0\n5.0' || fails=$((fails+1))
 
 # --- FBIP drop-reuse: in-place map over a unique array; copy when aliased ---

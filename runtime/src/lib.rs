@@ -415,6 +415,37 @@ pub extern "C" fn p2w_add_assign(a: Value, b: Value) -> Value {
     r
 }
 
+/// The `+` of `target += value`, when the old value is ours to consume
+/// (the `x = x + b` reuse path). On a list it extends THAT list, shared or
+/// not, and hands it back: every other name for it sees the change, as in
+/// CPython's `list.__iadd__`. Anything else is `p2w_add_assign`. CONSUMES
+/// `a`, BORROWS `b`.
+#[unsafe(no_mangle)]
+pub extern "C" fn p2w_iadd_assign(a: Value, b: Value) -> Value {
+    demote(a);
+    demote(b);
+    if is_heap(a) && obj_tag(a) == T_LIST && is_heap(b) && obj_tag(b) == T_LIST {
+        list_extend_impl(a, b); // reads b's length once: `xs += xs` doubles once
+        return a;
+    }
+    p2w_add_assign(a, b)
+}
+
+/// The `+` of `target += value` where the old value is borrowed (a
+/// parameter, an index, an attribute). Like `p2w_iadd_assign`, but BORROWS
+/// both and returns an owned value: the same list, retained.
+#[unsafe(no_mangle)]
+pub extern "C" fn p2w_iadd(a: Value, b: Value) -> Value {
+    demote(a);
+    demote(b);
+    if is_heap(a) && obj_tag(a) == T_LIST && is_heap(b) && obj_tag(b) == T_LIST {
+        list_extend_impl(a, b);
+        p2w_retain(a);
+        return a;
+    }
+    p2w_add(a, b)
+}
+
 /// `str(v)` — the value's display form as a fresh heap string. Runs the print
 /// formatter twice: once to size the buffer, once to fill it (no_std, no Vec).
 #[unsafe(no_mangle)]
@@ -5818,6 +5849,32 @@ mod tests {
         heap_check();
         p2w_release(xs);
         assert_eq!(p2w_live(), 0, "the boxed floats are freed with the list");
+    }
+
+    /// `+=` on a shared list extends it in place (both entry points), and
+    /// `xs += xs` doubles it once; plain `+` on the same list copies.
+    #[test]
+    fn iadd_extends_a_shared_list_in_place() {
+        let _g = heap_guard();
+        let xs = p2w_list_new();
+        p2w_list_append(xs, p2w_int(1));
+        p2w_retain(xs); // a second name for the list
+        let tail = p2w_list_new();
+        p2w_list_append(tail, p2w_int(2));
+        let r = p2w_iadd(xs, tail); // borrows both, returns xs retained
+        assert_eq!(r, xs, "the same list, not a copy");
+        p2w_release(r);
+        let r = p2w_iadd_assign(xs, xs); // consumes one ref, hands it back
+        assert_eq!(r, xs);
+        assert_eq!(ints_released(xs), vec![1, 2, 1, 2]);
+        let copy = p2w_add(xs, tail);
+        assert_ne!(copy, xs, "plain + builds a new list");
+        assert_eq!(ints_released(xs), vec![1, 2, 1, 2]);
+        heap_check();
+        for v in [copy, tail, xs, xs] {
+            p2w_release(v);
+        }
+        assert_eq!(p2w_live(), 0);
     }
 
     #[test]

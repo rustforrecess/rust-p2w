@@ -140,6 +140,8 @@ declare i1 @p2w_can_reuse_list(i32, i32)
 declare i1 @p2w_can_reuse_iarray(i32, i32)
 declare i1 @p2w_can_reuse_farray(i32, i32)
 declare i32 @p2w_add_assign(i32, i32)
+declare i32 @p2w_iadd_assign(i32, i32)
+declare i32 @p2w_iadd(i32, i32)
 ; containers
 declare i32 @p2w_list_new()
 declare i32 @p2w_list_append(i32, i32)
@@ -2342,7 +2344,9 @@ impl<'a> FuncEmitter<'a> {
     /// (including `x = x + x` and escapes through calls in `rhs`) is handled by
     /// the runtime's uniqueness + pointer-equality guards: any other live
     /// reference implies rc >= 2, which falls back to copy semantics.
-    fn try_add_assign(&mut self, name: &str, rhs: &Expr) -> Result<bool, String> {
+    /// `op` is `Add` for `x = x + e` and `IAdd` for `x += e`: the second
+    /// extends a list in place even when it is shared (p2w_iadd_assign).
+    fn try_add_assign(&mut self, name: &str, op: BinOp, rhs: &Expr) -> Result<bool, String> {
         // Only Boxed slots take the dynamic p2w_add path (typed Int/Float slots
         // use native instructions; packed arrays don't support `+`).
         if !self.vars.iter().any(|v| v == name) || self.slot_repr(name) != Repr::Boxed {
@@ -2358,7 +2362,12 @@ impl<'a> FuncEmitter<'a> {
         let (vb, br, bo) = self.expr_borrow_typed(rhs)?;
         let b_owned = boxes_to_new_temp(br) || bo;
         let vb = self.as_boxed(vb, br);
-        let new = self.call_value(&format!("call i32 @p2w_add_assign(i32 {old}, i32 {vb})"));
+        let f = if op == BinOp::IAdd {
+            "p2w_iadd_assign"
+        } else {
+            "p2w_add_assign"
+        };
+        let new = self.call_value(&format!("call i32 @{f}(i32 {old}, i32 {vb})"));
         self.release_if_owned(&vb, b_owned);
         self.line(&format!("store i32 {new}, ptr %v_{name}"));
         Ok(true)
@@ -2756,9 +2765,9 @@ impl<'a> FuncEmitter<'a> {
                 // the old x as the token — unique strings grow in place
                 // (amortized via slack), unique lists extend in place; aliased
                 // or non-string/list values fall back with identical semantics.
-                if let ExprKind::Bin(BinOp::Add, lhs, rhs) = &value.kind
+                if let ExprKind::Bin(op @ (BinOp::Add | BinOp::IAdd), lhs, rhs) = &value.kind
                     && matches!(&lhs.kind, ExprKind::Name(n) if n == name)
-                    && self.try_add_assign(name, rhs)?
+                    && self.try_add_assign(name, *op, rhs)?
                 {
                     return Ok(());
                 }
@@ -5219,6 +5228,7 @@ impl<'a> FuncEmitter<'a> {
         // Boxed fallback: box each operand, call the runtime, release temps.
         let rt = match op {
             BinOp::Add => "p2w_add",
+            BinOp::IAdd => "p2w_iadd",
             BinOp::Sub => "p2w_sub",
             BinOp::Mul => "p2w_mul",
             BinOp::MatMul => "p2w_matmul",
@@ -5517,7 +5527,7 @@ impl FuncEmitter<'_> {
 /// emitter wraps each in an `llvm.*.with.overflow` intrinsic and traps.
 fn int_native_op(op: BinOp) -> Option<&'static str> {
     match op {
-        BinOp::Add => Some("add"),
+        BinOp::Add | BinOp::IAdd => Some("add"),
         BinOp::Sub => Some("sub"),
         BinOp::Mul => Some("mul"),
         _ => None,
@@ -5541,7 +5551,7 @@ fn int_cmp_pred(op: BinOp) -> Option<&'static str> {
 /// fall back to the runtime (Python's float floor/mod/pow semantics).
 fn float_native_op(op: BinOp) -> Option<&'static str> {
     match op {
-        BinOp::Add => Some("fadd"),
+        BinOp::Add | BinOp::IAdd => Some("fadd"),
         BinOp::Sub => Some("fsub"),
         BinOp::Mul => Some("fmul"),
         BinOp::Div => Some("fdiv"),

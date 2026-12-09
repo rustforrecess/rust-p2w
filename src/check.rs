@@ -719,7 +719,7 @@ impl Checker {
         let (ta, pa) = self.expr(a, env);
         let (tb, pb) = self.expr(b, env);
         match op {
-            BinOp::Add => match (&ta, &tb) {
+            BinOp::Add | BinOp::IAdd => match (&ta, &tb) {
                 (Ty::Str, Ty::Str) => (Ty::Str, None),
                 (Ty::Str, t) | (t, Ty::Str) if t.numeric() => {
                     let sp = if ta == Ty::Str { &pa } else { &pb };

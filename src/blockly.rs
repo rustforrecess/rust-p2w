@@ -768,7 +768,7 @@ impl Builder {
     /// into its operands, in source order — string concat renders as ONE
     /// variadic text_join, not a nest of two-item joins.
     fn flatten_add<'e>(e: &'e Expr, out: &mut Vec<&'e Expr>) {
-        if let ExprKind::Bin(BinOp::Add, x, y) = &e.kind {
+        if let ExprKind::Bin(BinOp::Add | BinOp::IAdd, x, y) = &e.kind {
             Self::flatten_add(x, out);
             Self::flatten_add(y, out);
         } else {
@@ -782,7 +782,7 @@ impl Builder {
         // globally loosened to tolerate; with text_join the checker can stay
         // honest. Under-approximating inference: an unknown-typed `+` still
         // renders as math (safe — the checker is permissive during OUR loads).
-        if matches!(op, BinOp::Add)
+        if matches!(op, BinOp::Add | BinOp::IAdd)
             && (crate::lint::is_str_expr(a, &self.str_names)
                 || crate::lint::is_str_expr(b, &self.str_names))
         {
@@ -802,7 +802,7 @@ impl Builder {
         let arith = |op: &str| block("math_arithmetic", &field("OP", &jstr(op)), &ab, "", "");
         let compare = |op: &str| block("logic_compare", &field("OP", &jstr(op)), &ab, "", "");
         Ok(match op {
-            BinOp::Add => arith("ADD"),
+            BinOp::Add | BinOp::IAdd => arith("ADD"),
             BinOp::Sub => arith("MINUS"),
             BinOp::Mul => arith("MULTIPLY"),
             BinOp::Div | BinOp::FloorDiv => arith("DIVIDE"),

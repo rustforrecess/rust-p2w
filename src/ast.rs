@@ -250,6 +250,12 @@ pub enum UnOp {
 pub enum BinOp {
     // Arithmetic
     Add,
+    /// The `+` of `target += value`. Exactly `Add`, except when the left
+    /// side is a list: then it extends that list in place and the result IS
+    /// that list (CPython's `list.__iadd__`), so every other name for the
+    /// list sees the change. `target = target + value` builds a new list
+    /// instead; the parser emits `IAdd` only for `+=`.
+    IAdd,
     Sub,
     Mul,
     /// `@`: matrix multiplication. No built-in type defines it (as in

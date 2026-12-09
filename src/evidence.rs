@@ -231,6 +231,7 @@ impl Counter {
             ExprKind::Bin(op, a, b) => {
                 match op {
                     BinOp::Add
+                    | BinOp::IAdd
                     | BinOp::Sub
                     | BinOp::Mul
                     | BinOp::MatMul

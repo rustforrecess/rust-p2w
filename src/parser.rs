@@ -644,9 +644,12 @@ impl<'a> Parser<'a> {
         }
         // Augmented assignment `target OP= rhs` desugars to `target = target OP
         // rhs` (the target is read once textually; a side-effecting index is
-        // re-evaluated — a documented v1 simplification).
+        // re-evaluated — a documented v1 simplification). `+=` keeps its own
+        // operator, IAdd: on a list it extends that list in place, which
+        // `target = target + rhs` must not.
         if let Tok::AugAssign(op) = self.peek().clone() {
             self.advance();
+            let op = if op == BinOp::Add { BinOp::IAdd } else { op };
             let rhs = self.expr(0)?;
             self.expect(&Tok::Newline, "a new line")?;
             let combined = |read: Expr, rhs: Expr| Expr {

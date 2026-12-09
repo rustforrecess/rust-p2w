@@ -1201,6 +1201,7 @@ impl Stepper {
             BinOp::NotIn => Ok(Value::Bool(!contains(&r, &l)?)),
             BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => compare(op, &l, &r),
             BinOp::Add => add(&l, &r),
+            BinOp::IAdd => iadd(&l, &r),
             BinOp::MatMul => Err(matmul_unsupported(&l, &r)),
             BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::FloorDiv | BinOp::Mod | BinOp::Pow => {
                 arith(op, &l, &r)
@@ -1763,6 +1764,19 @@ fn add(l: &Value, r: &Value) -> Result<Value, String> {
     }
 }
 
+/// The `+` of `+=`: on a list, extend THAT list and hand it back, so every
+/// other name for it sees the change (CPython's `list.__iadd__`). Anything
+/// else is plain `+`. The right side is copied first, so `xs += xs`
+/// doubles the list once.
+fn iadd(l: &Value, r: &Value) -> Result<Value, String> {
+    if let (Value::List(x), Value::List(y)) = (l, r) {
+        let tail = y.borrow().clone();
+        x.borrow_mut().extend(tail);
+        return Ok(Value::List(x.clone()));
+    }
+    add(l, r)
+}
+
 /// Numeric arithmetic with Python semantics: `/` is always float, `//` floors,
 /// `%` follows the divisor's sign, mixed int/float promotes to float.
 fn arith(op: BinOp, l: &Value, r: &Value) -> Result<Value, String> {
@@ -1804,7 +1818,7 @@ fn arith(op: BinOp, l: &Value, r: &Value) -> Result<Value, String> {
         // would otherwise happily return 1000000000000 for a program that traps
         // when compiled — the Stepper must not show an answer the run cannot
         // produce.
-        BinOp::Add => int_result(x + y, ints),
+        BinOp::Add | BinOp::IAdd => int_result(x + y, ints),
         BinOp::Sub => int_result(x - y, ints),
         BinOp::Mul => int_result(x * y, ints),
         BinOp::Div => {
@@ -1937,7 +1951,7 @@ fn matmul_unsupported(l: &Value, r: &Value) -> String {
 
 fn expected_number_bin(op: BinOp, l: &Value, r: &Value) -> String {
     let (lstr, rstr) = (matches!(l, Value::Str(_)), matches!(r, Value::Str(_)));
-    let blame = if matches!(op, BinOp::Add) && lstr != rstr {
+    let blame = if matches!(op, BinOp::Add | BinOp::IAdd) && lstr != rstr {
         if lstr { l } else { r }
     } else if as_num(l).is_none() {
         l
@@ -4294,7 +4308,7 @@ impl Vm {
     /// a pre-pushed `not` task, so the method's own result flows through it).
     fn bin_dunder(&mut self, op: BinOp, l: Value, r: Value) -> Result<(), String> {
         let dunder = match op {
-            BinOp::Add => "__add__",
+            BinOp::Add | BinOp::IAdd => "__add__",
             BinOp::Sub => "__sub__",
             BinOp::Mul => "__mul__",
             BinOp::Div => "__truediv__",
@@ -4350,7 +4364,7 @@ impl Vm {
         }
         // Reflected: `2 * v` runs v.__rmul__(2) (CPython's order).
         let reflected = match op {
-            BinOp::Add => Some("__radd__"),
+            BinOp::Add | BinOp::IAdd => Some("__radd__"),
             BinOp::Sub => Some("__rsub__"),
             BinOp::Mul => Some("__rmul__"),
             BinOp::Div => Some("__rtruediv__"),
@@ -5584,6 +5598,7 @@ fn apply_bin(op: BinOp, l: &Value, r: &Value) -> Result<Value, String> {
         BinOp::NotIn => Ok(Value::Bool(!contains(r, l)?)),
         BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => compare(op, l, r),
         BinOp::Add => add(l, r),
+        BinOp::IAdd => iadd(l, r),
         BinOp::MatMul => Err(matmul_unsupported(l, r)),
         BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::FloorDiv | BinOp::Mod | BinOp::Pow => {
             arith(op, l, r)
@@ -7324,6 +7339,42 @@ mod tests {
         assert_eq!(vm_run(shrink), "9\n");
         assert_eq!(run_to_end(grow), "8 [1, 2, 3, 1, 2, 3, 1, 2]\n");
         assert_eq!(run_to_end(shrink), "9\n");
+    }
+
+    /// `xs += ys` extends the list xs names, so every other name for it sees
+    /// the change (CPython's list.__iadd__); `xs = xs + ys` builds a new
+    /// list and leaves the others alone. Expected output is CPython's.
+    #[test]
+    fn plus_equals_extends_the_list_in_place() {
+        let cases = [
+            (
+                "zs = [5, 3]\nws = zs\nws += [1]\nprint(zs, ws)\n",
+                "[5, 3, 1] [5, 3, 1]\n",
+            ),
+            (
+                "def add(xs):\n    xs += [1]\nzs = [5, 3]\nadd(zs)\nprint(zs)\n",
+                "[5, 3, 1]\n",
+            ),
+            (
+                "xs = [1, 2]\nys = xs\nxs += xs\nprint(xs, ys)\n",
+                "[1, 2, 1, 2] [1, 2, 1, 2]\n",
+            ),
+            (
+                "zs = [5, 3]\nws = zs\nws = ws + [1]\nprint(zs, ws)\n",
+                "[5, 3] [5, 3, 1]\n",
+            ),
+            (
+                "grid = [[1], [2]]\nrow = grid[0]\ngrid[0] += [9]\nprint(grid, row)\n",
+                "[[1, 9], [2]] [1, 9]\n",
+            ),
+            ("s = 'ab'\nt = s\ns += 'c'\nprint(s, t)\n", "abc ab\n"),
+        ];
+        for (src, want) in cases {
+            assert_eq!(vm_run(src), want, "vm: {src}");
+            assert_eq!(run_to_end(src), want, "stepper: {src}");
+        }
+        let attr = "class Bag:\n    def __init__(self):\n        self.items = []\nb = Bag()\nkept = b.items\nb.items += [4]\nprint(b.items, kept)\n";
+        assert_eq!(vm_run(attr), "[4] [4]\n");
     }
 
     #[test]
