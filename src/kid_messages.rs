@@ -44,6 +44,11 @@ const TABLE: &[Kid] = &[
         "For a list of lists, pick the row, then the column: a[row][col].",
     ),
     kid(
+        &msg::TYPE_PACKED_ELEMENT,
+        "This list was set up as {ann}, but the item read here is {type}. Another name for the same list put it there.",
+        "Keep one kind of item in the list, or remove the {ann} on its first line.",
+    ),
+    kid(
         &msg::TYPE_NO_ITEM_ASSIGN,
         "You can't change one item inside {type}.",
         "Build a new value instead, or use a list if you need to change items.",

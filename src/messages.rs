@@ -78,6 +78,15 @@ pub const TYPE_INDEX_NOT_INT: Msg = m(
     "TypeError: {seq} indices must be integers or slices, not {type}",
 );
 
+/// Native only: a list declared `list[int]` (or `list[float]`), changed
+/// through another name, now holds something else, and the declared name
+/// reads it. CPython and the browser do not check the annotation and print
+/// the value; the board needs the declared kind.
+pub const TYPE_PACKED_ELEMENT: Msg = m(
+    "type.packed-element",
+    "TypeError: this list was declared {ann}, but the item read here is a '{type}'",
+);
+
 pub const TYPE_NO_ITEM_ASSIGN: Msg = m(
     "type.no-item-assign",
     "TypeError: '{type}' object does not support item assignment",

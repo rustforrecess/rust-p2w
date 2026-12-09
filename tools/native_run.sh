@@ -321,6 +321,22 @@ run_case nested_for_packed 'a: list[int] = [1, 2]\nfor i in range(2):\n    for x
 # once before the loop and stopped after 3.
 run_case foreach_packed_grows 'xs: list[int] = [1, 2, 3]\nn: int = 0\nfor x in xs:\n    n = n + 1\n    if n < 6:\n        xs.append(x)\nprint(n, xs)\n' '8 [1, 2, 3, 1, 2, 3, 1, 2]' || fails=$((fails+1))
 run_case foreach_boxed_grows 'xs = [1, 2, 3]\nn = 0\nfor x in xs:\n    n = n + 1\n    if n < 6:\n        xs.append(x)\nprint(n, xs)\n' '8 [1, 2, 3, 1, 2, 3, 1, 2]' || fails=$((fails+1))
+# A list[int] / list[float] reached through another name, or a plain list
+# passed where one is declared. The packed array becomes an ordinary list
+# in place when generic code reaches it (runtime `demote`), and the packed
+# accessors accept an ordinary list. These used to stop with "expected an
+# array", "does not support item assignment" or "method not supported".
+run_case packed_param_boxed_arg 'def total(xs: list[int]) -> int:\n    t: int = 0\n    for x in xs:\n        t = t + x\n    return t\ndef bump(xs: list[int]) -> None:\n    xs[0] = xs[0] + 100\n    xs.append(7)\nys = [1, 2, 3]\nprint(total(ys), ys[-1])\nbump(ys)\nprint(ys)\n' '6 3\n[101, 2, 3, 7]' || fails=$((fails+1))
+run_case packed_float_param_boxed_arg 'def ftotal(xs: list[float]) -> float:\n    t: float = 0.0\n    for i in range(len(xs)):\n        t = t + xs[i]\n    return t\nprint(ftotal([1.5, 2.5]))\n' '4.0' || fails=$((fails+1))
+run_case packed_alias_setitem 'def first(xs: list[int]) -> int:\n    return xs[0]\nzs: list[int] = [4, 5, 6]\nws = zs\nws[0] = 40\nprint(zs, first(zs), zs[-1])\n' '[40, 5, 6] 40 6' || fails=$((fails+1))
+run_case packed_pop 'zs: list[int] = [4, 5, 6]\nzs.pop()\nprint(zs, zs.pop(0), zs)\nfs: list[float] = [1.5, 2.5]\nprint(fs.pop(), fs)\n' '[5] 4 [5]\n2.5 [1.5]' || fails=$((fails+1))
+run_case packed_alias_methods 'zs: list[int] = [5, 3, 8, 3]\nws = zs\nws.append(1)\nws.extend([9])\nprint(zs, ws.count(3), ws.index(8), 8 in ws)\nws.sort()\nprint(zs)\nws.reverse()\nprint(zs[0], zs[-1])\n' '[5, 3, 8, 3, 1, 9] 2 2 True\n[1, 3, 3, 5, 8, 9]\n9 1' || fails=$((fails+1))
+run_case packed_alias_generic 'zs: list[int] = [5, 3, 8]\nws = zs\nprint(ws == [5, 3, 8], ws + [0], ws * 2, ws[1:], sum(ws), min(ws), max(ws), sorted(ws))\nfor i, w in enumerate(ws):\n    print(i, w)\n' 'True [5, 3, 8, 0] [5, 3, 8, 5, 3, 8] [3, 8] 16 3 8 [3, 5, 8]\n0 5\n1 3\n2 8' || fails=$((fails+1))
+run_case packed_float_alias 'fs: list[float] = [1.5, 0.5]\ngs = fs\ngs.append(2.5)\ngs[0] = 4.0\nprint(fs, sum(gs), sorted(gs), gs.pop(), fs[-1])\n' '[4.0, 0.5] 7.0 [0.5, 2.5, 4.0] 2.5 0.5' || fails=$((fails+1))
+run_case packed_truthy "zs: list[int] = []\nprint(bool(zs))\nif zs:\n    print('yes')\nelse:\n    print('no')\nzs.append(1)\nif zs:\n    print('now yes')\n" 'False\nno\nnow yes' || fails=$((fails+1))
+# An alias put a str in a list[int]; the declared name reads it. CPython
+# prints 'a'; native code needs an int, so it stops and says why.
+run_case_trap packed_element_wrong_kind 'zs: list[int] = [1]\nws = zs\nws.append("a")\nprint(zs[0])\nprint(zs[1])\n' "1\n\nTypeError: this list was declared list[int], but the item read here is a 'str'" || fails=$((fails+1))
 run_case loop_comp_float 'd: list[float] = [1.5, 2.5]\nr = 0\nwhile r < 2:\n    e = [v * 2.0 for v in d]\n    print(e[1])\n    r = r + 1\n' '5.0\n5.0' || fails=$((fails+1))
 
 # --- FBIP drop-reuse: in-place map over a unique array; copy when aliased ---

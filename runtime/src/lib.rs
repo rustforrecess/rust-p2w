@@ -358,6 +358,8 @@ pub extern "C" fn p2w_can_reuse_farray(v: Value, n: i32) -> bool {
 /// plain copy path with identical semantics.
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_add_assign(a: Value, b: Value) -> Value {
+    demote(a);
+    demote(b); // packed -> list (see demote)
     // Unique string append.
     if is_heap(a)
         && obj_tag(a) == T_STR
@@ -490,6 +492,7 @@ fn slice_bounds(len: i64, start_v: Value, stop_v: Value, step_v: Value) -> (i64,
 /// An instance gets `obj.__getitem__(slice(start, stop, step))`, as in CPython.
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_slice(obj: Value, start_v: Value, stop_v: Value, step_v: Value) -> Value {
+    demote(obj); // packed -> list (see demote)
     if is_obj(obj) {
         let s = unsafe { p2w_make_slice(start_v, stop_v, step_v) };
         if s != 0 {
@@ -559,6 +562,7 @@ pub extern "C" fn p2w_slice_assign(
     stop_v: Value,
     step_v: Value,
 ) -> Value {
+    demote(obj); // packed -> list (see demote)
     if is_heap(obj) && matches!(obj_tag(obj), T_STR | T_LIST) && rd(obj as usize + 4) == 1 {
         let o = obj as usize;
         let len = rd(o + 8) as i64;
@@ -1645,6 +1649,8 @@ fn arith<FI: Fn(i64, i64) -> i64, FF: Fn(f64, f64) -> f64>(
 
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_add(a: Value, b: Value) -> Value {
+    demote(a);
+    demote(b); // packed -> list (see demote)
     if is_obj(a) || is_obj(b) {
         return unsafe { p2w_obj_op(OP_ADD, a, b) };
     }
@@ -1693,6 +1699,8 @@ pub extern "C" fn p2w_sub(a: Value, b: Value) -> Value {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_mul(a: Value, b: Value) -> Value {
+    demote(a);
+    demote(b); // packed -> list (see demote)
     if is_obj(a) || is_obj(b) {
         return unsafe { p2w_obj_op(OP_MUL, a, b) };
     }
@@ -1993,6 +2001,8 @@ pub extern "C" fn p2w_ne(a: Value, b: Value) -> Value {
 }
 
 fn value_eq(a: Value, b: Value) -> bool {
+    demote(a);
+    demote(b); // packed -> list (see demote)
     // Instances dispatch through the generated __eq__ logic (direct, then
     // reflected, then identity) — this single hook covers `==`, `!=`, `in`,
     // and dict-key lookups at once. The generated identity fallback compares
@@ -2051,6 +2061,7 @@ fn value_eq(a: Value, b: Value) -> bool {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_truthy(v: Value) -> bool {
+    demote(v); // packed -> list (see demote)
     if let Some(n) = num(v) {
         return n != 0;
     }
@@ -2347,6 +2358,7 @@ fn norm_index(index: Value, n: i64, seq: &str) -> i64 {
 /// before any target is bound, so a mismatch never half-assigns.
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_unpack_check(v: Value, n: i32) {
+    demote(v); // packed -> list (see demote)
     if !(is_heap(v) && matches!(obj_tag(v), T_STR | T_LIST | T_DICT | T_SET | T_TUPLE)) {
         trap_msg(&messages::TYPE_NO_LEN, type_label(v));
     }
@@ -2425,6 +2437,7 @@ pub extern "C" fn p2w_index(target: Value, index: Value) -> Value {
 /// `target[index] = value` — list element or dict entry.
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_setindex(target: Value, index: Value, value: Value) {
+    demote(target); // packed -> list (see demote)
     // An instance: its class's __setitem__ (key and value pass to it).
     if is_obj(target) && unsafe { p2w_obj_setitem(target, index, value) } != 0 {
         return;
@@ -2470,6 +2483,7 @@ pub extern "C" fn p2w_tuple_of(iterable: Value) -> Value {
 }
 
 fn seq_of(iterable: Value, tag: u32, err: &str) -> Value {
+    demote(iterable); // packed -> list (see demote)
     if !(is_heap(iterable)
         && matches!(obj_tag(iterable), T_STR | T_LIST | T_DICT | T_SET | T_TUPLE))
     {
@@ -2484,6 +2498,7 @@ fn seq_of(iterable: Value, tag: u32, err: &str) -> Value {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_list_append(list: Value, v: Value) -> Value {
+    demote(list); // packed -> list (see demote)
     if !(is_heap(list) && obj_tag(list) == T_LIST) {
         trap_msg(&messages::ATTR_NO_APPEND, type_label(list));
     }
@@ -2862,9 +2877,72 @@ pub extern "C" fn p2w_iarray_new() -> Value {
     coll_new(T_IARRAY)
 }
 
+/// Turn a packed array into an ordinary list IN PLACE: same object, same
+/// address, so every name bound to it sees the change, as in CPython.
+///
+/// A `list[int]` / `list[float]` the compiler can see stays packed. Once it
+/// reaches code that only knows ordinary lists (an unannotated alias, a
+/// method the packed path lacks, `+`, `==`, `sorted`, ...), that code calls
+/// this first. The packed accessors below accept the result, so the
+/// annotated name keeps working, on the slower boxed path. One way only:
+/// a list is never packed again.
+///
+/// The buffer is rewritten in place. An int slot and a Value slot are both
+/// 4 bytes; a float slot is 8, and writing Value `i` (bytes 4i..4i+4) never
+/// reaches float `i + 1` (from byte 8i+8), so a forward pass is safe. The
+/// capacity counts slots, so it stays valid.
+fn demote(v: Value) {
+    if !is_heap(v) {
+        return;
+    }
+    let o = v as usize;
+    match obj_tag(v) {
+        T_IARRAY => {
+            for i in 0..coll_len(o) {
+                list_set_at(o, i, make_int(list_get(o, i) as i32 as i64));
+            }
+            wr(o, T_LIST);
+        }
+        T_FARRAY => {
+            for i in 0..coll_len(o) {
+                let x = farray_get(o, i);
+                list_set_at(o, i, float_alloc(x));
+            }
+            wr(o, T_LIST);
+        }
+        _ => {}
+    }
+}
+
+/// Whether `arr` is an ordinary list standing where a packed array of `tag`
+/// was expected: a demoted one, or a plain `[1, 2, 3]` passed to a
+/// `list[int]` parameter.
+fn is_boxed_list(arr: Value) -> bool {
+    is_heap(arr) && obj_tag(arr) == T_LIST
+}
+
+/// The element at `i` of a boxed list read through a `list[int]` name. The
+/// annotation is not checked at run time in CPython, so an alias can have
+/// put anything there; native code needs an int, so anything else stops
+/// with the element's type.
+fn boxed_int(arr: Value, i: usize) -> i32 {
+    let v = list_get(arr as usize, i);
+    match num(v) {
+        Some(n) => n as i32,
+        None => trap_named(
+            &messages::TYPE_PACKED_ELEMENT,
+            &[("ann", "list[int]"), ("type", type_label(v))],
+        ),
+    }
+}
+
 /// Append a raw int element.
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_iarray_push(arr: Value, x: i32) {
+    if is_boxed_list(arr) {
+        list_push(arr as usize, make_int(x as i64));
+        return;
+    }
     if !(is_heap(arr) && obj_tag(arr) == T_IARRAY) {
         trap("expected an int array");
     }
@@ -2875,6 +2953,9 @@ pub extern "C" fn p2w_iarray_push(arr: Value, x: i32) {
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_iarray_get(arr: Value, idx: i32) -> i32 {
     let o = arr as usize;
+    if is_boxed_list(arr) {
+        return boxed_int(arr, checked_index(o, idx, T_LIST));
+    }
     let i = checked_index(o, idx, T_IARRAY);
     list_get(o, i) as i32
 }
@@ -2883,11 +2964,17 @@ pub extern "C" fn p2w_iarray_get(arr: Value, idx: i32) -> i32 {
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_iarray_set(arr: Value, idx: i32, x: i32) {
     let o = arr as usize;
+    if is_boxed_list(arr) {
+        let i = checked_index(o, idx, T_LIST);
+        p2w_release(list_get(o, i));
+        list_set_at(o, i, make_int(x as i64));
+        return;
+    }
     let i = checked_index(o, idx, T_IARRAY);
     list_set_at(o, i, x as Value);
 }
 
-/// Normalize + bounds-check a raw index against a packed array of the given tag
+/// Normalize + bounds-check a raw index against a collection of the given tag
 /// (traps on a wrong type or out-of-range index).
 fn checked_index(o: usize, idx: i32, tag: u32) -> usize {
     if !(is_heap(o as Value) && obj_tag(o as Value) == tag) {
@@ -2928,6 +3015,10 @@ pub extern "C" fn p2w_farray_new() -> Value {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_farray_push(arr: Value, x: f64) {
+    if is_boxed_list(arr) {
+        list_push(arr as usize, float_alloc(x));
+        return;
+    }
     if !(is_heap(arr) && obj_tag(arr) == T_FARRAY) {
         trap("expected a float array");
     }
@@ -2937,6 +3028,21 @@ pub extern "C" fn p2w_farray_push(arr: Value, x: f64) {
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_farray_get(arr: Value, idx: i32) -> f64 {
     let o = arr as usize;
+    if is_boxed_list(arr) {
+        // As a packed list[float] already does, an int element reads as
+        // its float value.
+        let v = list_get(o, checked_index(o, idx, T_LIST));
+        if is_float(v) {
+            return as_f64(v);
+        }
+        return match num(v) {
+            Some(n) => n as f64,
+            None => trap_named(
+                &messages::TYPE_PACKED_ELEMENT,
+                &[("ann", "list[float]"), ("type", type_label(v))],
+            ),
+        };
+    }
     let i = checked_index(o, idx, T_FARRAY);
     farray_get(o, i)
 }
@@ -2944,6 +3050,12 @@ pub extern "C" fn p2w_farray_get(arr: Value, idx: i32) -> f64 {
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_farray_set(arr: Value, idx: i32, x: f64) {
     let o = arr as usize;
+    if is_boxed_list(arr) {
+        let i = checked_index(o, idx, T_LIST);
+        p2w_release(list_get(o, i));
+        list_set_at(o, i, float_alloc(x));
+        return;
+    }
     let i = checked_index(o, idx, T_FARRAY);
     farray_set_at(o, i, x);
 }
@@ -2967,6 +3079,7 @@ pub extern "C" fn p2w_set_new() -> Value {
 /// Borrows the iterable; the set takes its own (retained) refs.
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_set_of(iterable: Value) -> Value {
+    demote(iterable); // packed -> list (see demote)
     if !(is_heap(iterable)
         && matches!(obj_tag(iterable), T_STR | T_LIST | T_DICT | T_SET | T_TUPLE))
     {
@@ -3021,6 +3134,7 @@ pub extern "C" fn p2w_round2(v: Value, ndigits: Value) -> Value {
 /// (leak-free; oracle-gated).
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_sum(iterable: Value) -> Value {
+    demote(iterable); // packed -> list (see demote)
     if !(is_heap(iterable)
         && matches!(obj_tag(iterable), T_STR | T_LIST | T_DICT | T_SET | T_TUPLE))
     {
@@ -3067,6 +3181,7 @@ pub extern "C" fn p2w_max(iterable: Value) -> Value {
 }
 
 fn min_max(iterable: Value, want_min: bool) -> Value {
+    demote(iterable); // packed -> list (see demote)
     if !(is_heap(iterable)
         && matches!(obj_tag(iterable), T_STR | T_LIST | T_DICT | T_SET | T_TUPLE))
     {
@@ -3196,6 +3311,7 @@ pub extern "C" fn p2w_range_list(start: i32, end: i32, step: i32) -> Value {
 /// `enumerate(iterable, start)` — a list of `(index, element)` tuples.
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_enumerate(iterable: Value, start: i32) -> Value {
+    demote(iterable); // packed -> list (see demote)
     if !(is_heap(iterable)
         && matches!(obj_tag(iterable), T_STR | T_LIST | T_DICT | T_SET | T_TUPLE))
     {
@@ -3212,6 +3328,8 @@ pub extern "C" fn p2w_enumerate(iterable: Value, start: i32) -> Value {
 /// `zip(a, b)` — a list of `(a_i, b_i)` tuples, truncated to the shorter input.
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_zip2(a: Value, b: Value) -> Value {
+    demote(a);
+    demote(b); // packed -> list (see demote)
     for v in [a, b] {
         if !(is_heap(v) && matches!(obj_tag(v), T_STR | T_LIST | T_DICT | T_SET | T_TUPLE)) {
             trap_msg(&messages::TYPE_NO_LEN, type_label(v));
@@ -3231,6 +3349,7 @@ pub extern "C" fn p2w_zip2(a: Value, b: Value) -> Value {
 /// `$py_sorted`. Elements are owned copies; `reverse` is borrowed.
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_sorted(iterable: Value, reverse: Value) -> Value {
+    demote(iterable); // packed -> list (see demote)
     if !(is_heap(iterable)
         && matches!(obj_tag(iterable), T_STR | T_LIST | T_DICT | T_SET | T_TUPLE))
     {
@@ -3325,6 +3444,7 @@ pub extern "C" fn p2w_set_add(set: Value, v: Value) {
 /// substrings. Returns a boxed bool.
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_in(value: Value, container: Value) -> Value {
+    demote(container); // packed -> list (see demote)
     if !is_heap(container) {
         trap_msg(&messages::TYPE_ARG_NOT_ITERABLE, type_label(container));
     }
@@ -3586,6 +3706,7 @@ fn element_at(c: Value, i: usize) -> Value {
 /// owned iterator.
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_iter(c: Value) -> Value {
+    demote(c); // packed -> list (see demote)
     if is_heap(c) && obj_tag(c) == T_ITER {
         p2w_retain(c);
         return c;
@@ -3742,6 +3863,7 @@ unsafe fn name_eq(ptr: *const u8, len: i32, expected: &[u8]) -> bool {
 /// `name` must point to `name_len` valid bytes.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn p2w_method0(recv: Value, name: *const u8, name_len: i32) -> Value {
+    demote(recv); // packed -> list (see demote)
     if is_heap(recv) && obj_tag(recv) == T_LIST {
         let o = recv as usize;
         if unsafe { name_eq(name, name_len, b"pop") } {
@@ -3873,6 +3995,8 @@ pub unsafe extern "C" fn p2w_method1(
     name_len: i32,
     a: Value,
 ) -> Value {
+    demote(recv);
+    demote(a); // packed -> list (see demote)
     if is_heap(recv) && obj_tag(recv) == T_FILE && unsafe { name_eq(name, name_len, b"write") } {
         if !(is_heap(a) && obj_tag(a) == T_STR) {
             trap("file.write() needs text");
@@ -4097,6 +4221,9 @@ pub unsafe extern "C" fn p2w_method2(
     a: Value,
     b: Value,
 ) -> Value {
+    demote(recv);
+    demote(a);
+    demote(b); // packed -> list (see demote)
     if is_heap(recv) && obj_tag(recv) == T_STR && unsafe { name_eq(name, name_len, b"replace") } {
         let r = str_replace(recv, a, b);
         p2w_release(a);
@@ -4893,6 +5020,7 @@ pub extern "C" fn p2w_randint(a: Value, b: Value) -> Value {
 /// A uniform element of any container `p2w_len` accepts (owned).
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_choice(xs: Value) -> Value {
+    demote(xs); // packed -> list (see demote)
     if !(is_heap(xs) && matches!(obj_tag(xs), T_STR | T_LIST | T_DICT | T_SET | T_TUPLE)) {
         trap_msg(&messages::TYPE_NO_LEN, type_label(xs));
     }
@@ -4907,6 +5035,7 @@ pub extern "C" fn p2w_choice(xs: Value) -> Value {
 /// ownership, no retain/release needed).
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_shuffle(xs: Value) {
+    demote(xs); // packed -> list (see demote)
     if !(is_heap(xs) && obj_tag(xs) == T_LIST) {
         trap_msg(&messages::TYPE_NO_LEN, type_label(xs));
     }
@@ -5626,6 +5755,69 @@ mod tests {
             0,
             "releasing a container must free its children"
         );
+    }
+
+    /// A packed int array reached by generic code becomes an ordinary list
+    /// in place: same object, same elements, and the packed accessors keep
+    /// working on it (what a `list[int]` name does after an alias changed
+    /// the list).
+    /// `collect_ints` without the leak: releases its iterator (which holds
+    /// a reference to the list), so a test can then count live objects.
+    fn ints_released(c: Value) -> Vec<i64> {
+        let it = p2w_iter(c);
+        let mut out = Vec::new();
+        while p2w_iter_has(it) {
+            out.push(as_int(p2w_iter_next(it)));
+        }
+        p2w_release(it);
+        out
+    }
+
+    #[test]
+    fn demoted_int_array_is_the_same_list() {
+        let _g = heap_guard();
+        let xs = p2w_iarray_new();
+        for x in [5, -3, 1 << 20] {
+            p2w_iarray_push(xs, x);
+        }
+        let ys = unsafe { p2w_method1(xs, "append".as_ptr(), 6, p2w_int(9)) };
+        assert_eq!(ys, V_NONE);
+        assert_eq!(obj_tag(xs), T_LIST, "generic append demotes in place");
+        assert_eq!(ints_released(xs), vec![5, -3, 1 << 20, 9]);
+        // The packed accessors read, write and append the boxed list.
+        assert_eq!(p2w_iarray_get(xs, -1), 9);
+        p2w_iarray_set(xs, 0, 40);
+        p2w_iarray_push(xs, 7);
+        assert_eq!(ints_released(xs), vec![40, -3, 1 << 20, 9, 7]);
+        heap_check();
+        p2w_release(xs);
+        assert_eq!(p2w_live(), 0);
+    }
+
+    /// A float array demotes by rewriting its 8-byte slots as 4-byte boxed
+    /// values, front to back, in the same buffer. Every float survives and
+    /// every box is freed with the list.
+    #[test]
+    fn demoted_float_array_keeps_every_value() {
+        let _g = heap_guard();
+        let xs = p2w_farray_new();
+        let vals = [1.5, -0.25, 1e300, 3.0, 0.1];
+        for x in vals {
+            p2w_farray_push(xs, x);
+        }
+        demote(xs);
+        assert_eq!(obj_tag(xs), T_LIST);
+        for (i, &x) in vals.iter().enumerate() {
+            assert_eq!(as_f64(list_get(xs as usize, i)), x);
+            assert_eq!(p2w_farray_get(xs, i as i32), x);
+        }
+        p2w_farray_set(xs, 1, 2.5);
+        p2w_farray_push(xs, 4.5);
+        assert_eq!(p2w_farray_get(xs, 1), 2.5);
+        assert_eq!(p2w_farray_get(xs, -1), 4.5);
+        heap_check();
+        p2w_release(xs);
+        assert_eq!(p2w_live(), 0, "the boxed floats are freed with the list");
     }
 
     #[test]
