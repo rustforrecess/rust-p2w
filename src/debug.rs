@@ -1201,7 +1201,12 @@ impl Stepper {
             BinOp::NotIn => Ok(Value::Bool(!contains(&r, &l)?)),
             BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => compare(op, &l, &r),
             BinOp::Add => add(&l, &r),
-            BinOp::IAdd => iadd(&l, &r),
+            op @ (BinOp::IAdd
+            | BinOp::IMul
+            | BinOp::ISub
+            | BinOp::IBitOr
+            | BinOp::IBitAnd
+            | BinOp::IBitXor) => in_place(op, &l, &r),
             BinOp::MatMul => Err(matmul_unsupported(&l, &r)),
             BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::FloorDiv | BinOp::Mod | BinOp::Pow => {
                 arith(op, &l, &r)
@@ -1764,22 +1769,27 @@ fn add(l: &Value, r: &Value) -> Result<Value, String> {
     }
 }
 
-/// The `+` of `+=`: on a list, extend THAT list and hand it back, so every
-/// other name for it sees the change (CPython's `list.__iadd__`). Anything
-/// else is plain `+`. The right side is copied first, so `xs += xs`
-/// doubles the list once.
-fn iadd(l: &Value, r: &Value) -> Result<Value, String> {
-    if let (Value::List(x), Value::List(y)) = (l, r) {
-        let tail = y.borrow().clone();
-        x.borrow_mut().extend(tail);
-        return Ok(Value::List(x.clone()));
+/// `l OP= r` (`+=`, `*=`, `-=`, `|=`, `&=`, `^=`): the base operator's
+/// result, and when `l` is a list or set it takes that result's contents
+/// and is the answer, so every other name for it sees the change (CPython's
+/// `__iadd__`, `__imul__`, `__ior__`, ...). Numbers and text are plain. The
+/// result is computed from both operands first, so `xs += xs` doubles once.
+fn in_place(op: BinOp, l: &Value, r: &Value) -> Result<Value, String> {
+    let out = apply_bin(op.base(), l, r)?;
+    match (l, &out) {
+        (Value::List(x), Value::List(y)) | (Value::Set(x), Value::Set(y)) => {
+            let items = y.borrow().clone();
+            *x.borrow_mut() = items;
+            Ok(l.clone())
+        }
+        _ => Ok(out),
     }
-    add(l, r)
 }
 
 /// Numeric arithmetic with Python semantics: `/` is always float, `//` floors,
 /// `%` follows the divisor's sign, mixed int/float promotes to float.
 fn arith(op: BinOp, l: &Value, r: &Value) -> Result<Value, String> {
+    let op = op.base(); // an in-place form computes its base operator
     // `set - set` is set difference, not arithmetic.
     if op == BinOp::Sub && matches!((l, r), (Value::Set(_), Value::Set(_))) {
         return set_binop(BinOp::Sub, l, r);
@@ -1950,6 +1960,7 @@ fn matmul_unsupported(l: &Value, r: &Value) -> String {
 }
 
 fn expected_number_bin(op: BinOp, l: &Value, r: &Value) -> String {
+    let op = op.base(); // an in-place form computes its base operator
     let (lstr, rstr) = (matches!(l, Value::Str(_)), matches!(r, Value::Str(_)));
     let blame = if matches!(op, BinOp::Add | BinOp::IAdd) && lstr != rstr {
         if lstr { l } else { r }
@@ -4307,6 +4318,7 @@ impl Vm {
     /// `==`/`!=` try direct, then reflected, then identity (`!=` negates via
     /// a pre-pushed `not` task, so the method's own result flows through it).
     fn bin_dunder(&mut self, op: BinOp, l: Value, r: Value) -> Result<(), String> {
+        let op = op.base(); // an in-place form computes its base operator
         let dunder = match op {
             BinOp::Add | BinOp::IAdd => "__add__",
             BinOp::Sub => "__sub__",
@@ -5145,6 +5157,7 @@ fn make_set(v: &Value) -> Result<Value, String> {
 /// A set-theory operation on two sets: `|` union, `&` intersection, `^`
 /// symmetric difference, `-` difference. Insertion-order preserving.
 fn set_binop(op: BinOp, l: &Value, r: &Value) -> Result<Value, String> {
+    let op = op.base(); // an in-place form computes its base operator
     let (Value::Set(a), Value::Set(b)) = (l, r) else {
         return Err(expected_number_bin(op, l, r));
     };
@@ -5176,6 +5189,7 @@ fn set_binop(op: BinOp, l: &Value, r: &Value) -> Result<Value, String> {
 /// `&`/`|`/`^`: a set operation when both sides are sets, else integer bitwise
 /// (matching Python and the native backend).
 fn bitwise_or_set(op: BinOp, l: &Value, r: &Value) -> Result<Value, String> {
+    let op = op.base(); // an in-place form computes its base operator
     if matches!((l, r), (Value::Set(_), Value::Set(_))) {
         return set_binop(op, l, r);
     }
@@ -5598,7 +5612,12 @@ fn apply_bin(op: BinOp, l: &Value, r: &Value) -> Result<Value, String> {
         BinOp::NotIn => Ok(Value::Bool(!contains(r, l)?)),
         BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => compare(op, l, r),
         BinOp::Add => add(l, r),
-        BinOp::IAdd => iadd(l, r),
+        op @ (BinOp::IAdd
+        | BinOp::IMul
+        | BinOp::ISub
+        | BinOp::IBitOr
+        | BinOp::IBitAnd
+        | BinOp::IBitXor) => in_place(op, l, r),
         BinOp::MatMul => Err(matmul_unsupported(l, r)),
         BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::FloorDiv | BinOp::Mod | BinOp::Pow => {
             arith(op, l, r)
@@ -7375,6 +7394,37 @@ mod tests {
         }
         let attr = "class Bag:\n    def __init__(self):\n        self.items = []\nb = Bag()\nkept = b.items\nb.items += [4]\nprint(b.items, kept)\n";
         assert_eq!(vm_run(attr), "[4] [4]\n");
+    }
+
+    /// The other in-place operators work the same way on lists and sets
+    /// (`*=`, `|=`, `&=`, `^=`, `-=`), and stay plain on numbers. Expected
+    /// output is CPython's.
+    #[test]
+    fn in_place_operators_change_the_shared_container() {
+        let cases = [
+            (
+                "xs = [1, 2]\nys = xs\nxs *= 2\nprint(xs, ys)\n",
+                "[1, 2, 1, 2] [1, 2, 1, 2]\n",
+            ),
+            (
+                "s = {1}\nt = s\ns |= {2}\nprint(sorted(s), sorted(t))\n",
+                "[1, 2] [1, 2]\n",
+            ),
+            ("s = {1, 2}\nt = s\ns &= {2}\nprint(sorted(t))\n", "[2]\n"),
+            (
+                "s = {1, 2}\nt = s\ns ^= {2, 3}\nprint(sorted(t))\n",
+                "[1, 3]\n",
+            ),
+            ("s = {1, 2}\nt = s\ns -= {2}\nprint(sorted(t))\n", "[1]\n"),
+            (
+                "n = 6\nm = n\nn *= 2\nn |= 1\nn &= 13\nn ^= 4\nn -= 1\nprint(n, m)\n",
+                "8 6\n",
+            ),
+        ];
+        for (src, want) in cases {
+            assert_eq!(vm_run(src), want, "vm: {src}");
+            assert_eq!(run_to_end(src), want, "stepper: {src}");
+        }
     }
 
     #[test]

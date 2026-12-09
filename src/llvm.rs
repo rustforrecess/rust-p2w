@@ -142,6 +142,7 @@ declare i1 @p2w_can_reuse_farray(i32, i32)
 declare i32 @p2w_add_assign(i32, i32)
 declare i32 @p2w_iadd_assign(i32, i32)
 declare i32 @p2w_iadd(i32, i32)
+declare i32 @p2w_inplace(i32, i32)
 ; containers
 declare i32 @p2w_list_new()
 declare i32 @p2w_list_append(i32, i32)
@@ -5104,6 +5105,13 @@ impl<'a> FuncEmitter<'a> {
         if matches!(op, BinOp::And | BinOp::Or) {
             return Ok((self.short_circuit(op, a, b)?, Repr::Boxed));
         }
+        // An in-place form (`-=`, `*=`, `|=`, ...) computes its base operator
+        // everywhere below; only the boxed path differs, where a list or set
+        // on the left takes the result (p2w_inplace). `+=` has its own
+        // runtime entry, p2w_iadd, which extends without building a copy.
+        let iadd = op == BinOp::IAdd;
+        let in_place = op.in_place() && !iadd;
+        let op = op.base();
         let (va, ar, ao) = self.expr_borrow_typed(a)?;
         let (vb, br, bo) = self.expr_borrow_typed(b)?;
         // `is None` / `is not None` — the parser only accepts this against
@@ -5227,8 +5235,8 @@ impl<'a> FuncEmitter<'a> {
 
         // Boxed fallback: box each operand, call the runtime, release temps.
         let rt = match op {
+            BinOp::Add if iadd => "p2w_iadd",
             BinOp::Add => "p2w_add",
-            BinOp::IAdd => "p2w_iadd",
             BinOp::Sub => "p2w_sub",
             BinOp::Mul => "p2w_mul",
             BinOp::MatMul => "p2w_matmul",
@@ -5268,7 +5276,11 @@ impl<'a> FuncEmitter<'a> {
         let b_owned = boxes_to_new_temp(br) || bo;
         let va = self.as_boxed(va, ar);
         let vb = self.as_boxed(vb, br);
-        let r = self.call_value(&format!("call i32 @{rt}(i32 {va}, i32 {vb})"));
+        let mut r = self.call_value(&format!("call i32 @{rt}(i32 {va}, i32 {vb})"));
+        // A left side the compiler knows is a number can't be a list or set.
+        if in_place && !matches!(ar, Repr::Int | Repr::Bool | Repr::Float) {
+            r = self.call_value(&format!("call i32 @p2w_inplace(i32 {va}, i32 {r})"));
+        }
         self.release_if_owned(&va, a_owned);
         self.release_if_owned(&vb, b_owned);
         Ok((r, Repr::Boxed))

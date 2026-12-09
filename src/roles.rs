@@ -1230,7 +1230,7 @@ fn expr_has_index(e: &Expr) -> bool {
 /// `mid - 1`)?
 fn is_index_advance(value: &Expr) -> bool {
     if let ExprKind::Bin(op, a, b) = &value.kind
-        && matches!(op, BinOp::Add | BinOp::IAdd | BinOp::Sub)
+        && matches!(op.base(), BinOp::Add | BinOp::Sub)
     {
         return matches!(a.kind, ExprKind::Int(_)) || matches!(b.kind, ExprKind::Int(_));
     }

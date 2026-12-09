@@ -718,7 +718,7 @@ impl Checker {
     ) -> (Ty, Option<Fact>) {
         let (ta, pa) = self.expr(a, env);
         let (tb, pb) = self.expr(b, env);
-        match op {
+        match op.base() {
             BinOp::Add | BinOp::IAdd => match (&ta, &tb) {
                 (Ty::Str, Ty::Str) => (Ty::Str, None),
                 (Ty::Str, t) | (t, Ty::Str) if t.numeric() => {
@@ -1147,6 +1147,7 @@ fn str_plus_number_message(p: &Option<Fact>) -> String {
 /// TYPE_ERROR_MESSAGES.md, "`\"hello world\" - \"world\"`": the expectation is
 /// reasonable (`+` joins text), so the message says why THIS one can't work.
 fn str_in_arithmetic_message(op: BinOp, p: &Option<Fact>, text_on_left: bool) -> String {
+    let op = op.base(); // an in-place form computes its base operator
     // `"..." % x` is Python's old formatting trick, not arithmetic — a
     // student who wrote it meant formatting, and the subset's answer is
     // f-strings. (The feature-probe doc pins this wording.)

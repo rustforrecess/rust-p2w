@@ -254,8 +254,19 @@ pub enum BinOp {
     /// side is a list: then it extends that list in place and the result IS
     /// that list (CPython's `list.__iadd__`), so every other name for the
     /// list sees the change. `target = target + value` builds a new list
-    /// instead; the parser emits `IAdd` only for `+=`.
+    /// instead; the parser emits `IAdd` only for `+=`. The other in-place
+    /// forms below work the same way; see [`BinOp::base`].
     IAdd,
+    /// `*=`: on a list, repeats THAT list in place.
+    IMul,
+    /// `-=`: on a set, removes from THAT set in place.
+    ISub,
+    /// `|=`: on a set, adds to THAT set in place.
+    IBitOr,
+    /// `&=`: on a set, keeps only the shared members of THAT set.
+    IBitAnd,
+    /// `^=`: on a set, THAT set becomes the symmetric difference.
+    IBitXor,
     Sub,
     Mul,
     /// `@`: matrix multiplication. No built-in type defines it (as in
@@ -299,4 +310,45 @@ pub enum BinOp {
     // Membership: `x in seq` / `x not in seq` (lists, dict keys, substrings)
     In,
     NotIn,
+}
+
+impl BinOp {
+    /// The plain operator an in-place form computes (`IMul` -> `Mul`);
+    /// any other operator is its own base. Typing, lints and every numeric
+    /// path use the base: an in-place form differs from it only when the
+    /// left side is a list or a set, and only at run time.
+    pub fn base(self) -> BinOp {
+        match self {
+            BinOp::IAdd => BinOp::Add,
+            BinOp::IMul => BinOp::Mul,
+            BinOp::ISub => BinOp::Sub,
+            BinOp::IBitOr => BinOp::BitOr,
+            BinOp::IBitAnd => BinOp::BitAnd,
+            BinOp::IBitXor => BinOp::BitXor,
+            op => op,
+        }
+    }
+
+    /// Whether this is the operator of `target OP= value` that changes a
+    /// list or set in place (CPython's `__iadd__`, `__imul__`, `__ior__`,
+    /// ...): the result IS the left-hand container, changed, so every other
+    /// name for it sees the change.
+    pub fn in_place(self) -> bool {
+        self.base() != self
+    }
+
+    /// The operator the parser gives `target OP= value`: the in-place form
+    /// where one exists. `/=`, `//=`, `%=`, `**=`, `<<=`, `>>=` have none (no
+    /// list or set defines them), so they stay plain.
+    pub fn in_place_form(self) -> BinOp {
+        match self {
+            BinOp::Add => BinOp::IAdd,
+            BinOp::Mul => BinOp::IMul,
+            BinOp::Sub => BinOp::ISub,
+            BinOp::BitOr => BinOp::IBitOr,
+            BinOp::BitAnd => BinOp::IBitAnd,
+            BinOp::BitXor => BinOp::IBitXor,
+            op => op,
+        }
+    }
 }

@@ -229,7 +229,7 @@ impl Counter {
                 self.walk_expr(x);
             }
             ExprKind::Bin(op, a, b) => {
-                match op {
+                match op.base() {
                     BinOp::Add
                     | BinOp::IAdd
                     | BinOp::Sub
@@ -251,6 +251,9 @@ impl Counter {
                     BinOp::In | BinOp::NotIn => self.bump("membership"),
                     // Bitwise / set / shift operators — not in the core concept vocab.
                     BinOp::BitOr | BinOp::BitAnd | BinOp::BitXor | BinOp::Shl | BinOp::Shr => {}
+                    BinOp::IMul | BinOp::ISub | BinOp::IBitOr | BinOp::IBitAnd | BinOp::IBitXor => {
+                        unreachable!("base() is never an in-place form")
+                    }
                 }
                 self.walk_expr(a);
                 self.walk_expr(b);

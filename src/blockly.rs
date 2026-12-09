@@ -801,7 +801,10 @@ impl Builder {
         let ab = format!("{},{}", input("A", &av), input("B", &bv));
         let arith = |op: &str| block("math_arithmetic", &field("OP", &jstr(op)), &ab, "", "");
         let compare = |op: &str| block("logic_compare", &field("OP", &jstr(op)), &ab, "", "");
-        Ok(match op {
+        Ok(match op.base() {
+            BinOp::IMul | BinOp::ISub | BinOp::IBitOr | BinOp::IBitAnd | BinOp::IBitXor => {
+                unreachable!("base() is never an in-place form")
+            }
             BinOp::Add | BinOp::IAdd => arith("ADD"),
             BinOp::Sub => arith("MINUS"),
             BinOp::Mul => arith("MULTIPLY"),

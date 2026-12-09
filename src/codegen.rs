@@ -4450,6 +4450,28 @@ fn runtime_helpers(uses_math: bool) -> Vec<Func> {
         body: b,
     });
 
+    // $py_inplace: `a OP= b` after the base operator gave `r`. A list or set
+    // on the left takes r's contents and is the result, so every other name
+    // for it sees the change; anything else is r.
+    let mut b = Body::new();
+    b.push("(if (i32.and (ref.test (ref $LIST) (local.get $a)) (ref.test (ref $LIST) (local.get $r))) (then");
+    b.push_in(1, "(struct.set $LIST 0 (ref.cast (ref $LIST) (local.get $a)) (struct.get $LIST 0 (ref.cast (ref $LIST) (local.get $r))))");
+    b.push_in(1, "(struct.set $LIST 1 (ref.cast (ref $LIST) (local.get $a)) (struct.get $LIST 1 (ref.cast (ref $LIST) (local.get $r))))");
+    b.push_in(1, "(return (local.get $a))))");
+    b.push("(if (i32.and (ref.test (ref $SET) (local.get $a)) (ref.test (ref $SET) (local.get $r))) (then");
+    b.push_in(1, "(struct.set $SET 0 (ref.cast (ref $SET) (local.get $a)) (struct.get $SET 0 (ref.cast (ref $SET) (local.get $r))))");
+    b.push_in(1, "(struct.set $SET 1 (ref.cast (ref $SET) (local.get $a)) (struct.get $SET 1 (ref.cast (ref $SET) (local.get $r))))");
+    b.push_in(1, "(struct.set $SET 2 (ref.cast (ref $SET) (local.get $a)) (struct.get_u $SET 2 (ref.cast (ref $SET) (local.get $r))))");
+    b.push_in(1, "(return (local.get $a))))");
+    b.push("(local.get $r)");
+    fs.push(Func {
+        signature:
+            "(func $py_inplace (param $a (ref null any)) (param $r (ref null any)) (result (ref null any))"
+                .into(),
+        locals: vec![],
+        body: b,
+    });
+
     // $py_sub / $py_mul: a left operand's dunder first, then float promotion,
     // else i32.
     for (name, f_instr, i_instr, dunder, reflected) in [
@@ -9152,6 +9174,32 @@ impl Gen {
                 let rhs = self.value_expr(cx, b)?;
                 Ok(format!("(call $py_div {lhs} {rhs})"))
             }
+            // `-=`, `*=`, `|=`, `&=`, `^=`: the base operator's result, then
+            // $py_inplace copies it into a list or set on the left (CPython's
+            // __isub__, __imul__, ...), so every other name for it sees the
+            // change. The left side is evaluated once, into a local.
+            ExprKind::Bin(
+                op @ (BinOp::ISub | BinOp::IMul | BinOp::IBitOr | BinOp::IBitAnd | BinOp::IBitXor),
+                a,
+                b,
+            ) => {
+                let lhs = self.value_expr(cx, a)?;
+                let rhs = self.value_expr(cx, b)?;
+                let t = cx.scratch_local(VAL);
+                let base = match op.base() {
+                    BinOp::Sub => format!("(call $py_sub (local.get ${t}) {rhs})"),
+                    BinOp::Mul => format!("(call $py_mul (local.get ${t}) {rhs})"),
+                    other => {
+                        let mode = match other {
+                            BinOp::BitOr => 0,
+                            BinOp::BitAnd => 1,
+                            _ => 2,
+                        };
+                        format!("(call $py_setop (local.get ${t}) {rhs} (i32.const {mode}))")
+                    }
+                };
+                Ok(format!("(call $py_inplace (local.tee ${t} {lhs}) {base})"))
+            }
             ExprKind::Bin(BinOp::Sub, a, b) => {
                 let lhs = self.value_expr(cx, a)?;
                 let rhs = self.value_expr(cx, b)?;
@@ -11021,7 +11069,7 @@ impl Gen {
                 // +,-,* inline the i64 widen directly; $ck32 stays the one
                 // call (the trap gate needs its operand twice — a helper is
                 // cleaner than a scratch local per expression).
-                let wide = match op {
+                let wide = match op.base() {
                     BinOp::Add | BinOp::IAdd => Some("i64.add"),
                     BinOp::Sub => Some("i64.sub"),
                     BinOp::Mul => Some("i64.mul"),
@@ -11698,7 +11746,7 @@ impl Gen {
             }
             ExprKind::Bin(op, a, b) => {
                 let (ta, tb) = (self.type_of(cx, a)?, self.type_of(cx, b)?);
-                match op {
+                match op.base() {
                     // Equality, membership, and/or, and set operators accept any
                     // mix (the result isn't a plain number).
                     BinOp::Eq

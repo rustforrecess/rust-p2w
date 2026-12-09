@@ -90,7 +90,7 @@ pub(crate) fn infer_expr_repr(
             if !matches!(ta, Repr::Int | Repr::Float) || !matches!(tb, Repr::Int | Repr::Float) {
                 return None;
             }
-            match op {
+            match op.base() {
                 BinOp::Div => Some(Repr::Float), // true division: always float
                 BinOp::Add | BinOp::IAdd | BinOp::Sub | BinOp::Mul => {
                     if ta == Repr::Float || tb == Repr::Float {

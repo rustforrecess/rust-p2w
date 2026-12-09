@@ -446,6 +446,36 @@ pub extern "C" fn p2w_iadd(a: Value, b: Value) -> Value {
     p2w_add(a, b)
 }
 
+/// `a OP= b` (`*=`, `-=`, `|=`, `&=`, `^=`) after the base operator gave
+/// `r`. A list or set on the left takes r's contents and is the result, so
+/// every other name for it sees the change (CPython's `__imul__`,
+/// `__ior__`, ...); anything else is `r`. BORROWS `a`, CONSUMES `r`,
+/// returns an owned value.
+///
+/// The two collection headers swap their length, capacity and buffer, so
+/// no element is copied; releasing `r` then frees a's old elements.
+#[unsafe(no_mangle)]
+pub extern "C" fn p2w_inplace(a: Value, r: Value) -> Value {
+    demote(a);
+    if a != r
+        && is_heap(a)
+        && is_heap(r)
+        && matches!(obj_tag(a), T_LIST | T_SET)
+        && obj_tag(a) == obj_tag(r)
+    {
+        let (ao, ro) = (a as usize, r as usize);
+        for off in [8, 12, 16] {
+            let x = rd(ao + off);
+            wr(ao + off, rd(ro + off));
+            wr(ro + off, x);
+        }
+        p2w_release(r);
+        p2w_retain(a);
+        return a;
+    }
+    r
+}
+
 /// `str(v)` — the value's display form as a fresh heap string. Runs the print
 /// formatter twice: once to size the buffer, once to fill it (no_std, no Vec).
 #[unsafe(no_mangle)]
@@ -5872,6 +5902,35 @@ mod tests {
         assert_eq!(ints_released(xs), vec![1, 2, 1, 2]);
         heap_check();
         for v in [copy, tail, xs, xs] {
+            p2w_release(v);
+        }
+        assert_eq!(p2w_live(), 0);
+    }
+
+    /// `s |= t` and `xs *= 2` on shared containers: the left object takes
+    /// the result's contents (headers swapped, nothing copied) and is the
+    /// answer; a number on the left just gets the result.
+    #[test]
+    fn inplace_swaps_the_result_into_the_left_container() {
+        let _g = heap_guard();
+        let s = p2w_set_new();
+        p2w_set_add(s, p2w_int(1));
+        p2w_retain(s); // a second name for the set
+        let t = p2w_set_new();
+        p2w_set_add(t, p2w_int(2));
+        let r = p2w_inplace(s, p2w_bor(s, t));
+        assert_eq!(r, s, "the same set");
+        assert_eq!(as_int(p2w_len(s)), 2);
+        p2w_release(r);
+        let xs = p2w_list_new();
+        p2w_list_append(xs, p2w_int(7));
+        let r = p2w_inplace(xs, p2w_mul(xs, p2w_int(3)));
+        assert_eq!(r, xs);
+        assert_eq!(ints_released(xs), vec![7, 7, 7]);
+        p2w_release(r);
+        assert_eq!(as_int(p2w_inplace(p2w_int(5), p2w_int(9))), 9);
+        heap_check();
+        for v in [t, s, s, xs] {
             p2w_release(v);
         }
         assert_eq!(p2w_live(), 0);

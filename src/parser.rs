@@ -644,12 +644,13 @@ impl<'a> Parser<'a> {
         }
         // Augmented assignment `target OP= rhs` desugars to `target = target OP
         // rhs` (the target is read once textually; a side-effecting index is
-        // re-evaluated — a documented v1 simplification). `+=` keeps its own
-        // operator, IAdd: on a list it extends that list in place, which
-        // `target = target + rhs` must not.
+        // re-evaluated — a documented v1 simplification). `+=`, `*=`, `-=`,
+        // `|=`, `&=`, `^=` keep their own in-place operators (IAdd, ...): on
+        // a list or set they change that object, which `target = target OP
+        // rhs` must not.
         if let Tok::AugAssign(op) = self.peek().clone() {
             self.advance();
-            let op = if op == BinOp::Add { BinOp::IAdd } else { op };
+            let op = op.in_place_form();
             let rhs = self.expr(0)?;
             self.expect(&Tok::Newline, "a new line")?;
             let combined = |read: Expr, rhs: Expr| Expr {

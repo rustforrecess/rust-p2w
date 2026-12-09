@@ -89,7 +89,7 @@ fn lint_ty(e: &Expr) -> Option<LintTy> {
         // Arithmetic/comparison over knowable operands stays a number; `+` is
         // overloaded (str/list concat too), so it only stays a number when
         // BOTH sides are known-numbers.
-        ExprKind::Bin(op, a, b) => match op {
+        ExprKind::Bin(op, a, b) => match op.base() {
             BinOp::Add | BinOp::IAdd => match (lint_ty(a), lint_ty(b)) {
                 (Some(LintTy::Number), Some(LintTy::Number)) => Some(LintTy::Number),
                 (Some(LintTy::Text), Some(LintTy::Text)) => Some(LintTy::Text),
@@ -505,7 +505,7 @@ fn spans_in_stmts(stmts: &[Stmt], sets: &HashSet<String>, out: &mut Vec<crate::a
 fn spans_in_expr(e: &Expr, sets: &HashSet<String>, out: &mut Vec<crate::ast::Span>) {
     if let ExprKind::Bin(op, a, b) = &e.kind
         && matches!(
-            op,
+            op.base(),
             BinOp::BitOr | BinOp::BitAnd | BinOp::BitXor | BinOp::Sub
         )
         && is_set_expr(a, sets)
@@ -629,7 +629,12 @@ fn is_set_expr(e: &Expr, sets: &HashSet<String>) -> bool {
         ExprKind::Call(name, _) => name == "set" || name == "frozenset",
         ExprKind::SetComp { .. } => true,
         ExprKind::Name(n) => sets.contains(n),
-        ExprKind::Bin(BinOp::BitOr | BinOp::BitAnd | BinOp::BitXor | BinOp::Sub, a, b) => {
+        ExprKind::Bin(op, a, b)
+            if matches!(
+                op.base(),
+                BinOp::BitOr | BinOp::BitAnd | BinOp::BitXor | BinOp::Sub
+            ) =>
+        {
             is_set_expr(a, sets) && is_set_expr(b, sets)
         }
         ExprKind::MethodCall(recv, m, _) => {
