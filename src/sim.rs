@@ -43,12 +43,33 @@ impl Build {
 pub struct Rules {
     /// Motor power cap, percent: a full 2S battery on 6 V motors.
     pub power_cap_pct: f64,
+    /// The IR link: an emitter sends one frame every `ir_frame_ms`. Short
+    /// frames (an id, a counter, a check: about 50 ms at 1 kbps) give a fine
+    /// grain; a full signed message (about 0.8 s) would make a pin a lock-on.
+    pub ir_frame_ms: u64,
+    /// The beam: a cone this wide either side of the robot's heading...
+    pub ir_half_angle_deg: f64,
+    /// ...reaching this far from the robot's front.
+    pub ir_range_mm: f64,
+    /// Tag rules over the frames: silence allowed beyond one frame interval
+    /// before a pin releases. 0: one missed frame releases.
+    pub tag_gap_ms: u64,
+    /// The longest a pin lasts, even with the beam held.
+    pub tag_max_ms: u64,
+    /// After a release, how long a robot can't be pinned again.
+    pub tag_immunity_ms: u64,
 }
 
 impl Default for Rules {
     fn default() -> Self {
         Rules {
             power_cap_pct: 70.0,
+            ir_frame_ms: 30,
+            ir_half_angle_deg: 10.0,
+            ir_range_mm: 1000.0,
+            tag_gap_ms: 0,
+            tag_max_ms: 10_000,
+            tag_immunity_ms: 3_000,
         }
     }
 }
@@ -74,6 +95,37 @@ impl Ring {
 pub enum Event {
     /// A robot's centre left the ring.
     LeftRing { robot: usize, at_ms: u64 },
+    /// `by`'s beam pinned `robot`: its motors stop while the frames keep
+    /// arriving.
+    Tagged { robot: usize, by: usize, at_ms: u64 },
+    /// A pin ended, after `held_ms` (a game can score the hold time): the
+    /// beam slipped off, or the longest pin was reached.
+    Released {
+        robot: usize,
+        by: usize,
+        at_ms: u64,
+        held_ms: u64,
+    },
+}
+
+/// One IR frame delivered: `from`'s beam reached `to`. The IR link knows
+/// only this; what a frame means is the business of a layer above it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IrFrame {
+    pub from: usize,
+    pub to: usize,
+}
+
+/// Where a robot stands under the tag rules.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct TagTrack {
+    /// `FREE`, `TAGGED` or `IMMUNE`: what `robot.tag_state()` answers.
+    pub state: i32,
+    /// Who pinned it, while `TAGGED`.
+    pub by: usize,
+    pub since_ms: u64,
+    pub last_frame_ms: u64,
+    pub immune_until_ms: u64,
 }
 
 /// How a robot without a student program drives itself. Built-in practice
@@ -108,6 +160,9 @@ pub struct Robot {
     pub command: (f64, f64),
     pub out_of_ring: bool,
     pub behaviour: Behaviour,
+    /// Whether its IR emitter is sending. Off until a game turns it on.
+    pub ir_on: bool,
+    pub tag: TagTrack,
 }
 
 /// A request the simulator cannot satisfy, worded for the student.
@@ -122,6 +177,8 @@ pub struct Arena {
     pub robots: Vec<Robot>,
     pub now_ms: u64,
     pub events: Vec<Event>,
+    /// The IR frames delivered at the last tick (for drawing beams).
+    pub ir_frames: Vec<IrFrame>,
     /// How far the distance sensor can see; also its "nothing there" value,
     /// matching the robot module's stand-in.
     pub sensor_range_mm: f64,
@@ -136,6 +193,7 @@ impl Arena {
             robots: Vec::new(),
             now_ms: 0,
             events: Vec::new(),
+            ir_frames: Vec::new(),
             sensor_range_mm: 2000.0,
         }
     }
@@ -151,6 +209,8 @@ impl Arena {
             command: (0.0, 0.0),
             out_of_ring: false,
             behaviour: Behaviour::Driven,
+            ir_on: false,
+            tag: TagTrack::default(),
         });
         self.robots.len() - 1
     }
@@ -275,6 +335,18 @@ impl Arena {
         Ok(px.hypot(py) >= self.ring.radius_mm - self.ring.edge_mm)
     }
 
+    /// Turn a robot's IR emitter on or off.
+    pub fn set_ir(&mut self, id: usize, on: bool) -> Result<(), SimError> {
+        self.robot(id)?;
+        self.robots[id].ir_on = on;
+        Ok(())
+    }
+
+    /// `robot.tag_state()`: `FREE`, `TAGGED` or `IMMUNE`, from the tag rules.
+    pub fn tag_state(&self, id: usize) -> Result<i32, SimError> {
+        self.robot(id).map(|r| r.tag.state)
+    }
+
     /// `robot.tilt()`: a flat world never tips, so robots read level until a
     /// game sets otherwise.
     pub fn tilt(&self, id: usize) -> Result<f64, SimError> {
@@ -293,7 +365,14 @@ impl Arena {
         let mut velocity = Vec::with_capacity(self.robots.len());
         for r in &mut self.robots {
             let to_speed = |pct: f64| pct / 100.0 * cap * self.build.top_speed_mm_s;
-            let (vl, vr) = (to_speed(r.command.0), to_speed(r.command.1));
+            // The arbiter: a pinned robot's motors stay at zero; its program
+            // (and its command) carry on.
+            let command = if r.tag.state == TAGGED {
+                (0.0, 0.0)
+            } else {
+                r.command
+            };
+            let (vl, vr) = (to_speed(command.0), to_speed(command.1));
             let v = (vl + vr) / 2.0;
             let w = (vr - vl) / self.build.wheelbase_mm;
             // Integrate along the arc at the midpoint heading: exact enough
@@ -313,6 +392,117 @@ impl Arena {
                     robot: id,
                     at_ms: self.now_ms,
                 });
+            }
+        }
+        self.ir_frames = self.ir_link();
+        self.tag_rules();
+    }
+
+    // --- IR: a transport, and the tag rules above it ---------------------
+
+    /// The IR link: at each frame time, every robot whose emitter is on
+    /// sends a frame, and it reaches each robot inside the beam's cone,
+    /// within range, with no robot in the way. It delivers frames; it doesn't
+    /// know what tagging is.
+    fn ir_link(&self) -> Vec<IrFrame> {
+        let mut frames = Vec::new();
+        if !self.now_ms.is_multiple_of(self.rules.ir_frame_ms.max(TICK_MS)) {
+            return frames;
+        }
+        let r = self.build.radius_mm;
+        let half = self.rules.ir_half_angle_deg.to_radians();
+        for (i, a) in self.robots.iter().enumerate() {
+            if !a.ir_on {
+                continue;
+            }
+            // The emitter sits on the front edge, facing forward.
+            let (hx, hy) = (a.heading.cos(), a.heading.sin());
+            let (ex, ey) = (a.x_mm + hx * r, a.y_mm + hy * r);
+            for (j, b) in self.robots.iter().enumerate() {
+                if j == i {
+                    continue;
+                }
+                let (vx, vy) = (b.x_mm - ex, b.y_mm - ey);
+                let dist = vx.hypot(vy);
+                if dist - r > self.rules.ir_range_mm {
+                    continue;
+                }
+                // Inside the cone when the angle to its centre is within the
+                // half-angle plus the angle its body takes up from here.
+                let body = if dist > r {
+                    (r / dist).asin()
+                } else {
+                    PI / 2.0
+                };
+                let off = wrap(vy.atan2(vx) - a.heading).abs();
+                if off > half + body {
+                    continue;
+                }
+                // Line of sight: no third robot nearer along the way.
+                let (ux, uy) = (vx / dist, vy / dist);
+                let blocked = self.robots.iter().enumerate().any(|(k, c)| {
+                    k != i
+                        && k != j
+                        && ray_circle(ex, ey, ux, uy, c.x_mm, c.y_mm, r)
+                            .is_some_and(|d| d < dist - r)
+                });
+                if !blocked {
+                    frames.push(IrFrame { from: i, to: j });
+                }
+            }
+        }
+        frames
+    }
+
+    /// The tag rules, a game layer over the IR frames: frames from another
+    /// robot arriving pin a free robot; the pin lasts while its pinner's
+    /// frames keep arriving (`tag_gap_ms` of silence beyond one frame
+    /// interval is allowed), up to `tag_max_ms`; then the robot is immune for
+    /// `tag_immunity_ms`.
+    fn tag_rules(&mut self) {
+        let now = self.now_ms;
+        let rules = self.rules;
+        for j in 0..self.robots.len() {
+            let t = &mut self.robots[j].tag;
+            if t.state == IMMUNE && now >= t.immune_until_ms {
+                t.state = FREE;
+            }
+            match t.state {
+                FREE => {
+                    if let Some(f) = self.ir_frames.iter().find(|f| f.to == j && f.from != j) {
+                        *t = TagTrack {
+                            state: TAGGED,
+                            by: f.from,
+                            since_ms: now,
+                            last_frame_ms: now,
+                            immune_until_ms: 0,
+                        };
+                        self.events.push(Event::Tagged {
+                            robot: j,
+                            by: f.from,
+                            at_ms: now,
+                        });
+                    }
+                }
+                TAGGED => {
+                    let by = t.by;
+                    if self.ir_frames.iter().any(|f| f.to == j && f.from == by) {
+                        t.last_frame_ms = now;
+                    }
+                    let held = now - t.since_ms;
+                    let missed = now - t.last_frame_ms >= rules.ir_frame_ms + rules.tag_gap_ms;
+                    if held >= rules.tag_max_ms || missed {
+                        t.state = IMMUNE;
+                        t.immune_until_ms = now + rules.tag_immunity_ms;
+                        self.events.push(Event::Released {
+                            robot: j,
+                            by,
+                            at_ms: now,
+                            held_ms: held,
+                        });
+                    }
+                }
+                _ => {}
             }
         }
     }
@@ -454,8 +644,10 @@ pub enum Topic {
 pub const LEVEL: i32 = 0;
 pub const TILTED: i32 = 1;
 pub const FLIPPED: i32 = 2;
-/// `robot.FREE`; `TAGGED` and `IMMUNE` follow once the IR tag exists.
+/// `robot.FREE`, `robot.TAGGED`, `robot.IMMUNE`: the tag rules' states.
 pub const FREE: i32 = 0;
+pub const TAGGED: i32 = 1;
+pub const IMMUNE: i32 = 2;
 
 /// The tilt state after `previous`, given a reading in degrees. A state is
 /// entered at its threshold (`robot.TILTED_DEG`, `robot.FLIPPED_DEG`) and
@@ -623,7 +815,9 @@ mod tests {
         a.set_motor(r, 100.0, 100.0).unwrap();
         a.run_for(3000);
         assert_eq!(a.events.len(), 1, "{:?}", a.events);
-        let Event::LeftRing { robot, at_ms } = a.events[0].clone();
+        let Event::LeftRing { robot, at_ms } = a.events[0].clone() else {
+            panic!("expected a LeftRing event")
+        };
         assert_eq!(robot, r);
         // 385 mm at 329 mm/s is a little over 1.17 s.
         assert!((1170..=1180).contains(&at_ms), "{at_ms}");
@@ -665,7 +859,9 @@ mod tests {
         while a.events.is_empty() && a.now_ms < 10_000 {
             a.tick();
         }
-        let Event::LeftRing { robot, .. } = a.events[0].clone();
+        let Event::LeftRing { robot, .. } = a.events[0].clone() else {
+            panic!("expected a LeftRing event")
+        };
         assert_eq!(robot, 1, "blue should be pushed out: {:?}", a.robots);
         assert!(!a.robots[0].out_of_ring, "{:?}", a.robots[0]);
     }
@@ -786,7 +982,9 @@ mod tests {
         while a.events.is_empty() && a.now_ms < 10_000 {
             a.tick();
         }
-        let Event::LeftRing { robot, .. } = a.events[0].clone();
+        let Event::LeftRing { robot, .. } = a.events[0].clone() else {
+            panic!("expected a LeftRing event")
+        };
         assert_eq!(robot, you, "{:?}", a.robots);
         assert!(!a.robots[them].out_of_ring);
     }
@@ -807,6 +1005,139 @@ mod tests {
         let before = a.robots[them].heading;
         a.run_for(500);
         assert_eq!(a.robots[them].heading, before);
+    }
+
+    /// Two robots 400 mm apart, `a` facing `b`; only `a`'s emitter on.
+    fn duel() -> (Arena, usize, usize) {
+        let mut a = Arena::new(Ring::MINI);
+        let shooter = a.spawn("a", -200.0, 0.0, 0.0);
+        let target = a.spawn("b", 200.0, 0.0, 180.0);
+        a.set_ir(shooter, true).unwrap();
+        (a, shooter, target)
+    }
+
+    fn released_after(a: &Arena, robot: usize) -> Option<u64> {
+        a.events.iter().find_map(|e| match e {
+            Event::Released {
+                robot: r, held_ms, ..
+            } if *r == robot => Some(*held_ms),
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn a_held_beam_pins_and_the_arbiter_stops_the_motors() {
+        let (mut a, shooter, target) = duel();
+        a.run_for(100);
+        assert_eq!(a.tag_state(target).unwrap(), TAGGED);
+        assert!(a.events.contains(&Event::Tagged {
+            robot: target,
+            by: shooter,
+            at_ms: 30
+        }));
+        assert_eq!(
+            a.tag_state(shooter).unwrap(),
+            FREE,
+            "its own beam doesn't pin it"
+        );
+        // The pinned robot's program asks to drive; it doesn't move.
+        a.set_motor(target, 100.0, 100.0).unwrap();
+        let before = (a.robots[target].x_mm, a.robots[target].y_mm);
+        a.run_for(500);
+        assert_eq!((a.robots[target].x_mm, a.robots[target].y_mm), before);
+        assert_eq!(
+            a.robots[target].command,
+            (100.0, 100.0),
+            "the command stands"
+        );
+    }
+
+    #[test]
+    fn the_beam_reaches_only_inside_its_cone_range_and_sight() {
+        // Behind the shooter: no frame.
+        let mut a = Arena::new(Ring::MINI);
+        let s = a.spawn("a", 0.0, 0.0, 0.0);
+        let behind = a.spawn("b", -300.0, 0.0, 0.0);
+        let aside = a.spawn("c", 0.0, 300.0, 0.0);
+        a.set_ir(s, true).unwrap();
+        a.run_for(100);
+        assert_eq!(a.tag_state(behind).unwrap(), FREE);
+        assert_eq!(a.tag_state(aside).unwrap(), FREE);
+        // A robot in between takes the beam; the one behind it is shielded.
+        let mut a = Arena::new(Ring::MINI);
+        let s = a.spawn("a", -300.0, 0.0, 0.0);
+        let shield = a.spawn("b", 0.0, 0.0, 0.0);
+        let hidden = a.spawn("c", 250.0, 0.0, 0.0);
+        a.set_ir(s, true).unwrap();
+        a.run_for(100);
+        assert_eq!(a.tag_state(shield).unwrap(), TAGGED);
+        assert_eq!(a.tag_state(hidden).unwrap(), FREE, "line of sight");
+        // Out of range.
+        let mut a = Arena::new(Ring::MINI);
+        a.rules.ir_range_mm = 200.0;
+        let s = a.spawn("a", -200.0, 0.0, 0.0);
+        let far = a.spawn("b", 200.0, 0.0, 180.0);
+        a.set_ir(s, true).unwrap();
+        a.run_for(100);
+        assert_eq!(a.tag_state(far).unwrap(), FREE);
+    }
+
+    #[test]
+    fn with_no_gap_one_missed_frame_releases_then_immunity() {
+        let (mut a, shooter, target) = duel();
+        a.run_for(300);
+        assert_eq!(a.tag_state(target).unwrap(), TAGGED);
+        // Turn the beam away: the next frame doesn't come.
+        a.robots[shooter].heading = PI / 2.0;
+        a.run_for(30);
+        assert_eq!(a.tag_state(target).unwrap(), IMMUNE);
+        assert!(released_after(&a, target).is_some());
+        // Back on target during immunity: no new pin.
+        a.robots[shooter].heading = 0.0;
+        a.run_for(2_000);
+        assert_eq!(a.tag_state(target).unwrap(), IMMUNE);
+        // After 3 s of immunity, the beam pins again.
+        a.run_for(1_200);
+        assert_eq!(a.tag_state(target).unwrap(), TAGGED);
+    }
+
+    #[test]
+    fn a_gap_tolerance_rides_over_a_short_break() {
+        let (mut a, shooter, target) = duel();
+        a.rules.tag_gap_ms = 200;
+        a.run_for(300);
+        a.robots[shooter].heading = PI / 2.0;
+        a.run_for(100); // a break shorter than the tolerance
+        a.robots[shooter].heading = 0.0;
+        a.run_for(300);
+        assert_eq!(a.tag_state(target).unwrap(), TAGGED, "still the same pin");
+        assert!(released_after(&a, target).is_none());
+    }
+
+    #[test]
+    fn a_pin_ends_at_the_longest_hold_with_its_time_for_scoring() {
+        let (mut a, _, target) = duel();
+        a.run_for(10_100);
+        assert_eq!(a.tag_state(target).unwrap(), IMMUNE);
+        assert_eq!(released_after(&a, target), Some(10_000));
+    }
+
+    #[test]
+    fn a_slow_signed_frame_makes_a_lock_on() {
+        // About 0.8 s per frame: a full signed Shuttle message at 1 kbps.
+        // The pin starts only when the first frame lands, and is checked
+        // once a frame after that.
+        let (mut a, shooter, target) = duel();
+        a.rules.ir_frame_ms = 800;
+        a.run_for(790);
+        assert_eq!(a.tag_state(target).unwrap(), FREE, "not locked on yet");
+        a.run_for(10);
+        assert_eq!(a.tag_state(target).unwrap(), TAGGED);
+        a.robots[shooter].heading = PI / 2.0;
+        a.run_for(790);
+        assert_eq!(a.tag_state(target).unwrap(), TAGGED, "checked once a frame");
+        a.run_for(10);
+        assert_eq!(a.tag_state(target).unwrap(), IMMUNE);
     }
 
     #[test]

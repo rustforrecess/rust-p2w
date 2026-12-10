@@ -194,13 +194,57 @@ overridden. Every number is a setting, tuned in play.
 |---|---|
 | Motor power cap (a full 2S battery on 6 V motors) | 70% |
 | IR tag freezes motion while the beam is received | up to 10 s |
-| Gap in the beam still counted as tagged | 0.2 s |
+| Gap in the beam still counted as tagged | none: one missed frame releases (a setting; see "IR") |
 | Immunity after a tag releases | 3 s |
 | Signal or power loss | stop |
 
 Tilt is measured by the firmware, not reported by student code, so a
 program cannot claim to be upright. Scoring for lifts and flips is the game
 layer's job and reads these states.
+
+## IR: a Shuttle transport, and the tag above it
+
+Infrared is a transport, not a tag sensor: a robot's emitter sends short
+frames, and whatever its beam reaches receives them, the way the relay
+carries bytes to a key in Shuttle (its design notes list IR among the
+transports, for boards). The tag is a game rule on top of that stream, and
+`tag_state()` is that rule's answer:
+
+| Layer | What it knows | Where |
+|---|---|---|
+| IR link | frames, and who could receive them: a cone from the emitter, within range, in line of sight | `sim::IrLink` / board firmware |
+| Tag rules | frames from another robot keep arriving: TAGGED; an expected one missing, or the cap reached: released into IMMUNE | `sim::TagRules` / board firmware |
+| Arbiter | TAGGED: the motors stay at zero; the program keeps running | as above |
+
+The same link can carry other things later (a beacon, a referee's command,
+robot-to-robot messages) without being about tagging.
+
+**Frames are short because IR is slow** (about 1 to 4 kbps). A Shuttle
+signed message is over 100 bytes, near half a second per frame: far too slow
+to notice a beam slipping off a moving robot. The plan is about six bytes: a
+sender id, a counter for the replay window, and a 4-byte MAC under a key the
+robots get over the network, sent every few tens of milliseconds. The
+simulator models delivery only: "a frame from robot N arrived".
+
+**A pin lasts while the beam stays on.** Holding a beam on one robot among
+several moving ones is hard, and catching it right is the skill (2026-12-10).
+With no gap tolerance, one missed frame releases; the frame interval is the
+only grace, and it is how a receiver tells "still on target" from "between
+frames".
+
+| Setting | Starting value |
+|---|---|
+| Frame interval | 30 ms |
+| Beam half-angle | 10 degrees |
+| Beam range | 1000 mm |
+| Gap tolerance beyond one frame | 0 (a setting) |
+| Longest pin | 10 s |
+| Immunity after release | 3 s |
+
+A tagged robot's own emitter keeps sending: whether a pinned robot may pin
+back is a game choice, made above this layer. Every `Tagged` and `Released`
+event names who pinned whom and for how long, so a game can score a pin by
+its hold time.
 
 ## Two hosts
 
@@ -209,11 +253,12 @@ clock. The simulator advances time in fixed steps and calls due callbacks,
 rather than using `setInterval`, so a run replays exactly and a test can step
 time without waiting. Sensors read the simulated world.
 
-**Board firmware.** `boot.c` (or its successor) becomes the executor: after
-`main` registers callbacks it runs a scheduler forever, calling due timers
-and pending events, with the arbiter applied before any motor write. This
-needs callback registration in the native backend, which today rejects
-`on_click` and has no `every`.
+**Board firmware.** `boot.c` is the executor: after `main` registers
+callbacks it runs a scheduler forever, calling due timers and the `on_`
+handlers whose state changed (built 2026-11-08; `every` measured on the
+board at 99.1 ms for a 100 ms timer). The arbiter, the IR link and the tag
+rules are still to come there: today `set_motor` does nothing and
+`tag_state()` stays FREE.
 
 Pin plan (provisional, checked against the RP2350 datasheet before any
 wiring):
