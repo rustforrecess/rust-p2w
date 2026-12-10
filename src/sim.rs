@@ -177,7 +177,9 @@ pub struct Arena {
     pub robots: Vec<Robot>,
     pub now_ms: u64,
     pub events: Vec<Event>,
-    /// The IR frames delivered at the last tick (for drawing beams).
+    /// The IR frames delivered at the most recent frame time, kept between
+    /// frame times (for drawing beams: a tick that sends no frame mustn't
+    /// make a held beam vanish).
     pub ir_frames: Vec<IrFrame>,
     /// How far the distance sensor can see; also its "nothing there" value,
     /// matching the robot module's stand-in.
@@ -394,8 +396,14 @@ impl Arena {
                 });
             }
         }
-        self.ir_frames = self.ir_link();
-        self.tag_rules();
+        // The tag rules see only this tick's frames (none between frame
+        // times), which is how a missed frame counts; the drawing keeps the
+        // latest frame time's.
+        let fresh = self.ir_link();
+        self.tag_rules(&fresh);
+        if self.is_frame_time() {
+            self.ir_frames = fresh;
+        }
     }
 
     // --- IR: a transport, and the tag rules above it ---------------------
@@ -404,9 +412,14 @@ impl Arena {
     /// sends a frame, and it reaches each robot inside the beam's cone,
     /// within range, with no robot in the way. It delivers frames; it doesn't
     /// know what tagging is.
+    fn is_frame_time(&self) -> bool {
+        self.now_ms
+            .is_multiple_of(self.rules.ir_frame_ms.max(TICK_MS))
+    }
+
     fn ir_link(&self) -> Vec<IrFrame> {
         let mut frames = Vec::new();
-        if !self.now_ms.is_multiple_of(self.rules.ir_frame_ms.max(TICK_MS)) {
+        if !self.is_frame_time() {
             return frames;
         }
         let r = self.build.radius_mm;
@@ -459,7 +472,7 @@ impl Arena {
     /// frames keep arriving (`tag_gap_ms` of silence beyond one frame
     /// interval is allowed), up to `tag_max_ms`; then the robot is immune for
     /// `tag_immunity_ms`.
-    fn tag_rules(&mut self) {
+    fn tag_rules(&mut self, frames: &[IrFrame]) {
         let now = self.now_ms;
         let rules = self.rules;
         for j in 0..self.robots.len() {
@@ -469,7 +482,7 @@ impl Arena {
             }
             match t.state {
                 FREE => {
-                    if let Some(f) = self.ir_frames.iter().find(|f| f.to == j && f.from != j) {
+                    if let Some(f) = frames.iter().find(|f| f.to == j && f.from != j) {
                         *t = TagTrack {
                             state: TAGGED,
                             by: f.from,
@@ -486,7 +499,7 @@ impl Arena {
                 }
                 TAGGED => {
                     let by = t.by;
-                    if self.ir_frames.iter().any(|f| f.to == j && f.from == by) {
+                    if frames.iter().any(|f| f.to == j && f.from == by) {
                         t.last_frame_ms = now;
                     }
                     let held = now - t.since_ms;
@@ -1050,6 +1063,23 @@ mod tests {
             (100.0, 100.0),
             "the command stands"
         );
+    }
+
+    #[test]
+    fn a_held_beam_stays_drawn_between_frame_times() {
+        let (mut a, shooter, target) = duel();
+        a.run_for(30);
+        let frame = IrFrame {
+            from: shooter,
+            to: target,
+        };
+        assert_eq!(a.ir_frames, vec![frame]);
+        a.run_for(10); // a tick that sends no frame
+        assert_eq!(a.ir_frames, vec![frame], "the beam is still on");
+        assert_eq!(a.tag_state(target).unwrap(), TAGGED);
+        a.robots[shooter].heading = PI / 2.0;
+        a.run_for(20); // the next frame time: nothing reaches
+        assert!(a.ir_frames.is_empty());
     }
 
     #[test]
