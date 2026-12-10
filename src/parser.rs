@@ -1612,6 +1612,9 @@ impl<'a> Parser<'a> {
         let lo = self.byte();
         let mut lhs = self.prefix()?;
         lhs.full_span = (lo, self.prev_end());
+        // Whether `lhs` is a binary node this loop built (so a `+` onto a `+`
+        // may join it into a chain), rather than an operand from `prefix`.
+        let mut built_here = false;
         while let Some((op, l_bp, r_bp)) = self.peek_infix() {
             if l_bp < min_bp {
                 break;
@@ -1640,15 +1643,50 @@ impl<'a> Parser<'a> {
                      to compare values",
                 ));
             }
+            let op_span = (op_byte, op_byte + 1);
             if is_comparison(op) {
                 lhs = self.comparison_chain(lhs, op, rhs, op_line, (op_byte, op_end))?;
+                built_here = false;
+            } else if op == BinOp::Add && built_here {
+                // A third `+` (or later) onto a `+` this loop just built: keep
+                // the operands flat (see `ExprKind::Chain`). A parenthesized
+                // `(a + b)` on the left came from `prefix`, so it isn't ours.
+                lhs = match lhs.kind {
+                    ExprKind::Bin(BinOp::Add, a, b) => Expr {
+                        kind: ExprKind::Chain(
+                            BinOp::Add,
+                            vec![*a, *b, rhs],
+                            vec![(lhs.line, lhs.span), (op_line, op_span)],
+                        ),
+                        line: op_line,
+                        span: op_span,
+                        full_span: (0, 0),
+                    },
+                    ExprKind::Chain(BinOp::Add, mut parts, mut ops) => {
+                        parts.push(rhs);
+                        ops.push((op_line, op_span));
+                        Expr {
+                            kind: ExprKind::Chain(BinOp::Add, parts, ops),
+                            line: op_line,
+                            span: op_span,
+                            full_span: (0, 0),
+                        }
+                    }
+                    kind => Expr {
+                        kind: ExprKind::Bin(op, Box::new(Expr { kind, ..lhs }), Box::new(rhs)),
+                        line: op_line,
+                        span: op_span,
+                        full_span: (0, 0),
+                    },
+                };
             } else {
                 lhs = Expr {
                     kind: ExprKind::Bin(op, Box::new(lhs), Box::new(rhs)),
                     line: op_line,
-                    span: (op_byte, op_byte + 1),
+                    span: op_span,
                     full_span: (0, 0),
                 };
+                built_here = true;
             }
             lhs.full_span = (lo, self.prev_end());
         }
@@ -2574,6 +2612,14 @@ fn set_lines(e: &mut Expr, line: usize) {
             set_lines(a, line);
             set_lines(b, line);
         }
+        ExprKind::Chain(_, parts, ops) => {
+            for p in parts {
+                set_lines(p, line);
+            }
+            for at in ops {
+                at.0 = line;
+            }
+        }
         ExprKind::Call(_, args) => {
             for a in args {
                 set_lines(a, line);
@@ -2607,6 +2653,7 @@ fn contains_call(e: &Expr) -> bool {
         ExprKind::Call(..) | ExprKind::MethodCall(..) => true,
         ExprKind::Unary(_, inner) => contains_call(inner),
         ExprKind::Bin(_, a, b) | ExprKind::Index(a, b) => contains_call(a) || contains_call(b),
+        ExprKind::Chain(_, parts, _) => parts.iter().any(contains_call),
         ExprKind::List(elems) | ExprKind::Tuple(elems) => elems.iter().any(contains_call),
         ExprKind::Dict(entries) => entries
             .iter()
@@ -2811,6 +2858,43 @@ mod tests {
 
     fn pe(src: &str) -> Expr {
         parse_expression(&lex(src).unwrap()).unwrap()
+    }
+
+    /// Three or more `+` operands parse flat (one `Chain`); two stay a
+    /// `Bin`; a parenthesized `(a + b)` keeps its own node; another
+    /// operator ends the chain.
+    #[test]
+    fn plus_chains_parse_flat() {
+        let parts = |e: Expr| match e.kind {
+            ExprKind::Chain(BinOp::Add, parts, ops) => {
+                assert_eq!(ops.len(), parts.len() - 1);
+                parts.len()
+            }
+            other => panic!("not a chain: {other:?}"),
+        };
+        assert_eq!(parts(pe("a + b + c")), 3);
+        assert_eq!(parts(pe("a + b * c + d + e")), 4, "`*` binds tighter");
+        assert!(matches!(pe("a + b").kind, ExprKind::Bin(BinOp::Add, ..)));
+        // `(a + b) + c`: the left operand is the parenthesized node, kept.
+        match pe("(a + b) + c").kind {
+            ExprKind::Bin(BinOp::Add, l, _) => {
+                assert!(matches!(l.kind, ExprKind::Bin(BinOp::Add, ..)))
+            }
+            other => panic!("{other:?}"),
+        }
+        // `a - b + c`: `+` onto a `-` is an ordinary binary node.
+        assert!(matches!(
+            pe("a - b + c").kind,
+            ExprKind::Bin(BinOp::Add, ..)
+        ));
+        // Each operator's own position is kept, in order.
+        match pe("a + b + c").kind {
+            ExprKind::Chain(_, _, ops) => assert_eq!(
+                ops.iter().map(|o| o.1).collect::<Vec<_>>(),
+                vec![(2, 3), (6, 7)]
+            ),
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]

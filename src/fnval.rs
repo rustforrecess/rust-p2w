@@ -441,6 +441,7 @@ pub(crate) fn each_child_expr_mut(e: &mut Expr, f: &mut impl FnMut(&mut Expr)) {
             f(a);
             f(b);
         }
+        ExprKind::Chain(_, parts, _) => parts.iter_mut().for_each(&mut *f),
         ExprKind::Call(_, args) => {
             for a in args {
                 f(a);

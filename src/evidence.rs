@@ -258,6 +258,15 @@ impl Counter {
                 self.walk_expr(a);
                 self.walk_expr(b);
             }
+            // One "arithmetic" per `+`, as the nested form counted.
+            ExprKind::Chain(_, parts, ops) => {
+                for _ in ops {
+                    self.bump("arithmetic");
+                }
+                for p in parts {
+                    self.walk_expr(p);
+                }
+            }
             ExprKind::Call(name, args) => {
                 match name.as_str() {
                     "print" | "input" | "read_temperature" => self.bump("io"),

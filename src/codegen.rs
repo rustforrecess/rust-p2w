@@ -9252,6 +9252,24 @@ impl Gen {
                     "(if (result (ref null any)) (call $truthy (local.tee ${t} {lhs})) (then (local.get ${t})) (else {rhs}))"
                 ))
             }
+            // `a + b + c + ...`: one scratch local takes each step in turn
+            // (`t = a; t = t + b; t = t + c`), so the WAT stays flat however
+            // long the chain, and each step is the same `$py_add` a nested
+            // `+` would call, left to right.
+            ExprKind::Chain(op, parts, _) => {
+                assert_eq!(*op, BinOp::Add, "the parser chains only `+`");
+                let t = cx.scratch_local(VAL);
+                let first = self.value_expr(cx, &parts[0])?;
+                let mut out = format!("(block (result {VAL}) (local.set ${t} {first})");
+                for p in &parts[1..] {
+                    let rhs = self.value_expr(cx, p)?;
+                    out.push_str(&format!(
+                        " (local.set ${t} (call $py_add (local.get ${t}) {rhs}))"
+                    ));
+                }
+                out.push_str(&format!(" (local.get ${t}))"));
+                Ok(out)
+            }
             ExprKind::Bin(op @ (BinOp::Add | BinOp::IAdd), a, b) => {
                 // `+` is concatenation when both sides are strings — runtime
                 // dispatch via $py_add. The `+` of `+=` extends a list in
@@ -11182,6 +11200,29 @@ impl Gen {
                 let x = self.scalar_expr(cx, i, Repr::Float)?;
                 Some(format!("(f64.neg {x})"))
             }
+            // A typed `+` chain: the same checked i32 adds (or f64 adds) a
+            // nested chain compiles to, through one scratch local.
+            (ExprKind::Chain(BinOp::Add, parts, _), Repr::Int | Repr::Float) => {
+                let mut steps = Vec::with_capacity(parts.len());
+                for p in parts {
+                    steps.push(self.scalar_expr(cx, p, want)?);
+                }
+                let wasm_ty = if want == Repr::Int { "i32" } else { "f64" };
+                let t = cx.scratch_local(wasm_ty);
+                let mut out = format!("(block (result {wasm_ty}) (local.set ${t} {})", steps[0]);
+                for y in &steps[1..] {
+                    let step = if want == Repr::Int {
+                        format!(
+                            "(call $ck32 (i64.add (i64.extend_i32_s (local.get ${t})) (i64.extend_i32_s {y})))"
+                        )
+                    } else {
+                        format!("(f64.add (local.get ${t}) {y})")
+                    };
+                    out.push_str(&format!(" (local.set ${t} {step})"));
+                }
+                out.push_str(&format!(" (local.get ${t}))"));
+                Some(out)
+            }
             (ExprKind::Bin(op, a, b), Repr::Int) => {
                 let x = self.scalar_expr(cx, a, Repr::Int)?;
                 let y = self.scalar_expr(cx, b, Repr::Int)?;
@@ -11441,6 +11482,11 @@ fn collect_maybe_unassigned_reads(
                 reads(a, defined, demote);
                 reads(b, defined, demote);
             }
+            ExprKind::Chain(_, parts, _) => {
+                for p in parts {
+                    reads(p, defined, demote);
+                }
+            }
             ExprKind::Call(_, args) | ExprKind::List(args) | ExprKind::Tuple(args) => {
                 for a in args {
                     reads(a, defined, demote);
@@ -11615,6 +11661,11 @@ fn collect_loop_and_comp_vars(body: &[Stmt], out: &mut std::collections::HashSet
             ExprKind::Bin(_, a, b) => {
                 expr(a, out);
                 expr(b, out);
+            }
+            ExprKind::Chain(_, parts, _) => {
+                for p in parts {
+                    expr(p, out);
+                }
             }
             ExprKind::Call(_, args) | ExprKind::List(args) | ExprKind::Tuple(args) => {
                 for a in args {
@@ -11840,6 +11891,96 @@ impl Gen {
         }
     }
 
+    /// The static type of `a op b` from the operands' types: the rule behind
+    /// both a `Bin` and each step of a `Chain`. `e` is where a mistake points.
+    #[allow(unused_variables)] // not every rule needs `cx`
+    fn bin_type(&self, cx: &FuncCx, e: &Expr, op: &BinOp, ta: Ty, tb: Ty) -> Result<Ty> {
+        match op.base() {
+            // Equality, membership, and/or, and set operators accept any
+            // mix (the result isn't a plain number).
+            BinOp::Eq
+            | BinOp::Ne
+            | BinOp::Is
+            | BinOp::IsNot
+            | BinOp::And
+            | BinOp::Or
+            | BinOp::In
+            | BinOp::NotIn
+            | BinOp::BitOr
+            | BinOp::BitAnd
+            | BinOp::BitXor => Ok(Ty::Value),
+            // `+` concatenates strings or adds numbers — never across
+            // (only flagged when both sides are statically known).
+            BinOp::Add | BinOp::IAdd => match (ta, tb) {
+                (Ty::Str, Ty::Str) => Ok(Ty::Str),
+                (Ty::Str, Ty::Num) | (Ty::Num, Ty::Str) => Err(CompileError::at_expr(
+                    e,
+                    "can't add text and a number together",
+                )
+                .with_kind(crate::error::ErrorKind::Type)),
+                (Ty::Num, Ty::Num) => Ok(Ty::Num),
+                _ => Ok(Ty::Value),
+            },
+            // `@` is matrix multiplication: no number or text has it,
+            // so those are refused here, in the student's words.
+            BinOp::MatMul => match (ta, tb) {
+                (Ty::Num, Ty::Num) => Err(CompileError::at_expr(
+                    e,
+                    "`@` multiplies matrices (like numpy arrays), not plain numbers: use `*` to multiply numbers",
+                )
+                .with_kind(crate::error::ErrorKind::Type)),
+                (Ty::Str, _) | (_, Ty::Str) => Err(CompileError::at_expr(
+                    e,
+                    "`@` multiplies matrices (like numpy arrays); it doesn't work on text",
+                )
+                .with_kind(crate::error::ErrorKind::Type)),
+                _ => Ok(Ty::Value),
+            },
+            // `str * int` / `int * str` is repetition (result is text);
+            // two strings can't be multiplied. List/tuple repetition is
+            // dynamic (`Ty::Value`) and validated at runtime.
+            BinOp::Mul => match (ta, tb) {
+                (Ty::Str, Ty::Num) | (Ty::Num, Ty::Str) => Ok(Ty::Str),
+                (Ty::Str, Ty::Str) => Err(CompileError::at_expr(
+                    e,
+                    "can't multiply one string by another",
+                )
+                .with_kind(crate::error::ErrorKind::Type)),
+                (Ty::Num, Ty::Num) => Ok(Ty::Num),
+                _ => Ok(Ty::Value),
+            },
+            // Two strings compare lexicographically, like CPython.
+            BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge
+                if ta == Ty::Str && tb == Ty::Str =>
+            {
+                Ok(Ty::Value)
+            }
+            // Text against a number, on the other hand, is a real
+            // mistake and there is no answer we could give.
+            BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge
+                if ta == Ty::Str || tb == Ty::Str =>
+            {
+                Err(CompileError::at_expr(
+                    e,
+                    "can't compare text with a number — there's no way to say whether \
+                     a word is bigger than 5",
+                )
+                .with_kind(crate::ErrorKind::Type))
+            }
+            _ => {
+                if ta == Ty::Str || tb == Ty::Str {
+                    Err(CompileError::at_expr(
+                        e,
+                        "this operator needs numbers on both sides",
+                    )
+                    .with_kind(crate::error::ErrorKind::Type))
+                } else {
+                    Ok(Ty::Num)
+                }
+            }
+        }
+    }
+
     /// Static type of an expression. This is a friendliness pass — it catches
     /// *definite* misuse (`5 - "a"`) at compile time; expressions involving
     /// variables or calls are `Value` (unknown) and dynamic misuse traps at
@@ -11863,92 +12004,27 @@ impl Gen {
                     },
                 }
             }
+            // Left to right, as the nested form would be typed: each step's
+            // result meets the next operand, and a mistake points at that
+            // step's operator.
+            ExprKind::Chain(op, parts, ops) => {
+                let mut acc = self.type_of(cx, &parts[0])?;
+                for (p, at) in parts[1..].iter().zip(ops) {
+                    let tb = self.type_of(cx, p)?;
+                    let here = Expr {
+                        kind: ExprKind::NoneLit,
+                        line: at.0,
+                        span: (0, 0),
+                        full_span: (0, 0),
+                    };
+                    let step = Expr::chain_step(*op, here, p, *at, e.full_span.0);
+                    acc = self.bin_type(cx, &step, op, acc, tb)?;
+                }
+                Ok(acc)
+            }
             ExprKind::Bin(op, a, b) => {
                 let (ta, tb) = (self.type_of(cx, a)?, self.type_of(cx, b)?);
-                match op.base() {
-                    // Equality, membership, and/or, and set operators accept any
-                    // mix (the result isn't a plain number).
-                    BinOp::Eq
-                    | BinOp::Ne
-                    | BinOp::Is
-                    | BinOp::IsNot
-                    | BinOp::And
-                    | BinOp::Or
-                    | BinOp::In
-                    | BinOp::NotIn
-                    | BinOp::BitOr
-                    | BinOp::BitAnd
-                    | BinOp::BitXor => Ok(Ty::Value),
-                    // `+` concatenates strings or adds numbers — never across
-                    // (only flagged when both sides are statically known).
-                    BinOp::Add | BinOp::IAdd => match (ta, tb) {
-                        (Ty::Str, Ty::Str) => Ok(Ty::Str),
-                        (Ty::Str, Ty::Num) | (Ty::Num, Ty::Str) => Err(CompileError::at_expr(
-                            e,
-                            "can't add text and a number together",
-                        )
-                        .with_kind(crate::error::ErrorKind::Type)),
-                        (Ty::Num, Ty::Num) => Ok(Ty::Num),
-                        _ => Ok(Ty::Value),
-                    },
-                    // `@` is matrix multiplication: no number or text has it,
-                    // so those are refused here, in the student's words.
-                    BinOp::MatMul => match (ta, tb) {
-                        (Ty::Num, Ty::Num) => Err(CompileError::at_expr(
-                            e,
-                            "`@` multiplies matrices (like numpy arrays), not plain numbers: use `*` to multiply numbers",
-                        )
-                        .with_kind(crate::error::ErrorKind::Type)),
-                        (Ty::Str, _) | (_, Ty::Str) => Err(CompileError::at_expr(
-                            e,
-                            "`@` multiplies matrices (like numpy arrays); it doesn't work on text",
-                        )
-                        .with_kind(crate::error::ErrorKind::Type)),
-                        _ => Ok(Ty::Value),
-                    },
-                    // `str * int` / `int * str` is repetition (result is text);
-                    // two strings can't be multiplied. List/tuple repetition is
-                    // dynamic (`Ty::Value`) and validated at runtime.
-                    BinOp::Mul => match (ta, tb) {
-                        (Ty::Str, Ty::Num) | (Ty::Num, Ty::Str) => Ok(Ty::Str),
-                        (Ty::Str, Ty::Str) => Err(CompileError::at_expr(
-                            e,
-                            "can't multiply one string by another",
-                        )
-                        .with_kind(crate::error::ErrorKind::Type)),
-                        (Ty::Num, Ty::Num) => Ok(Ty::Num),
-                        _ => Ok(Ty::Value),
-                    },
-                    // Two strings compare lexicographically, like CPython.
-                    BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge
-                        if ta == Ty::Str && tb == Ty::Str =>
-                    {
-                        Ok(Ty::Value)
-                    }
-                    // Text against a number, on the other hand, is a real
-                    // mistake and there is no answer we could give.
-                    BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge
-                        if ta == Ty::Str || tb == Ty::Str =>
-                    {
-                        Err(CompileError::at_expr(
-                            e,
-                            "can't compare text with a number — there's no way to say whether \
-                             a word is bigger than 5",
-                        )
-                        .with_kind(crate::ErrorKind::Type))
-                    }
-                    _ => {
-                        if ta == Ty::Str || tb == Ty::Str {
-                            Err(CompileError::at_expr(
-                                e,
-                                "this operator needs numbers on both sides",
-                            )
-                            .with_kind(crate::error::ErrorKind::Type))
-                        } else {
-                            Ok(Ty::Num)
-                        }
-                    }
-                }
+                self.bin_type(cx, e, op, ta, tb)
             }
             ExprKind::Name(n) => {
                 if cx.vars.contains_key(n) || self.is_global(n) {

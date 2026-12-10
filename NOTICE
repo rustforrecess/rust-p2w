@@ -179,11 +179,12 @@ nothing here depends on those licenses since no code is used.
 
 12. Roslyn, the .NET compiler platform (.NET Foundation and Contributors) —
     https://github.com/dotnet/roslyn — MIT (License.txt, checked 2026-11-26)
-   - Influences planned work: representing a long left-deep `+` chain as
-     one flat node, so compiling it needs no recursion depth and the
-     string is built once (dotnet/roslyn issue 70865, and the technique a
-     comment in its lowering code describes: an explicit stack for
-     left-deep binary operator trees); pairing each diagnostic code with a
+   - Influenced a long left-deep `+` chain becoming one flat node, so
+     compiling it needs no recursion depth (BUILT: `ExprKind::Chain` in
+     src/ast.rs, 2026-12-10; building the string once is still planned)
+     (dotnet/roslyn issue 70865, and the technique a comment in its
+     lowering code describes: an explicit stack for left-deep binary
+     operator trees). Planned work it influences: pairing each diagnostic code with a
      fix keyed by the same code, plus a "fix all" action (its analyzer /
      code-fix model, for ERROR_CODES.md and the fix ladders); full-fidelity
      syntax trees that keep comments and whitespace as trivia and rebuild
@@ -192,6 +193,15 @@ nothing here depends on those licenses since no code is used.
      plug-ins, here declared as data for teacher-written assignment checks.
      Design documentation, an issue discussion and that one comment only;
      no code was read or used.
+
+13. V8, Google's JavaScript engine (The V8 project authors) —
+    https://chromium.googlesource.com/v8/v8 — BSD-3-Clause (its LICENSE,
+    checked 2026-12-10)
+   - Influenced `ExprKind::Chain`: the parser folding a chain of ONE
+     repeated operator into a single n-ary node (V8's `NaryOperation`),
+     leaving mixed operators as binary nodes. Only web-search summaries of
+     its ast.h and parser.cc were seen, to confirm the design exists; no
+     code was read or used.
 
 ================================================================================
 CORE-MATH — MIT License

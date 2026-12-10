@@ -569,6 +569,24 @@ impl Checker {
                 (Ty::Dict, None)
             }
             ExprKind::Bin(op, a, b) => self.binop(e, *op, a, b, env),
+            // Left to right, as the nested form would be checked: each step's
+            // result meets the next operand, and a finding points at that
+            // step's operator.
+            ExprKind::Chain(op, parts, ops) => {
+                let mut acc = self.expr(&parts[0], env);
+                for (p, at) in parts[1..].iter().zip(ops) {
+                    let right = self.expr(p, env);
+                    let here = Expr {
+                        kind: ExprKind::NoneLit,
+                        line: at.0,
+                        span: (0, 0),
+                        full_span: (0, 0),
+                    };
+                    let step = Expr::chain_step(*op, here, p, *at, e.full_span.0);
+                    acc = self.binop_types(&step, *op, acc, right);
+                }
+                acc
+            }
             ExprKind::Unary(_, x) => {
                 self.expr(x, env);
                 (Ty::Dyn, None)
@@ -716,8 +734,20 @@ impl Checker {
         b: &Expr,
         env: &mut HashMap<String, Fact>,
     ) -> (Ty, Option<Fact>) {
-        let (ta, pa) = self.expr(a, env);
-        let (tb, pb) = self.expr(b, env);
+        let left = self.expr(a, env);
+        let right = self.expr(b, env);
+        self.binop_types(e, op, left, right)
+    }
+
+    /// The rule behind a `Bin` and each step of a `Chain`, from the operands'
+    /// already-checked types and facts. `e` is where a finding points.
+    fn binop_types(
+        &mut self,
+        e: &Expr,
+        op: BinOp,
+        (ta, pa): (Ty, Option<Fact>),
+        (tb, pb): (Ty, Option<Fact>),
+    ) -> (Ty, Option<Fact>) {
         match op.base() {
             BinOp::Add | BinOp::IAdd => match (&ta, &tb) {
                 (Ty::Str, Ty::Str) => (Ty::Str, None),
@@ -1203,6 +1233,26 @@ mod tests {
         let stmts = crate::parser::parse(&toks).expect("parse");
         let stmts = crate::hoist::hoist_nested_functions(stmts).expect("hoist");
         type_findings(&stmts)
+    }
+
+    /// A mistake inside a `+` chain points at the operator where it happens,
+    /// as it did when the chain was nested binary nodes.
+    #[test]
+    fn a_chain_finding_points_at_its_own_plus() {
+        // name = "x"; 0123456789...: the second `+` is at byte 23.
+        let src = "name = \"x\"\nr = name + name + 5 + name\n";
+        let f = findings(src);
+        let hit = f
+            .iter()
+            .find(|f| f.code == "type.str-plus-number")
+            .expect("a str + number finding");
+        assert_eq!(hit.line, 2);
+        let plus = src.match_indices('+').nth(1).unwrap().0;
+        assert_eq!(
+            hit.span,
+            (plus, plus + 1),
+            "the second `+`, not the first or last"
+        );
     }
 
     #[test]

@@ -316,6 +316,11 @@ fn rewrite_call_expr(e: &mut Expr, caps: &BTreeMap<String, Vec<String>>) {
             rewrite_call_expr(a, caps);
             rewrite_call_expr(b, caps);
         }
+        ExprKind::Chain(_, parts, _) => {
+            for p in parts {
+                rewrite_call_expr(p, caps);
+            }
+        }
         ExprKind::List(v) | ExprKind::Tuple(v) => {
             for x in v {
                 rewrite_call_expr(x, caps);

@@ -157,6 +157,29 @@ pub struct Expr {
     pub full_span: Span,
 }
 
+impl Expr {
+    /// One step of a [`ExprKind::Chain`] as an ordinary binary node: `acc`
+    /// (the result so far, usually a temporary) `op` operand `i`, with the
+    /// line and operator span a `Bin` at that position would have had. A pass
+    /// that walks a chain step by step builds each step this way and hands it
+    /// to its existing `Bin` code, so a chain behaves exactly like the nested
+    /// form, one level deep at a time. `start` is the chain's first byte.
+    pub fn chain_step(
+        op: BinOp,
+        acc: Expr,
+        operand: &Expr,
+        at: (usize, Span),
+        start: usize,
+    ) -> Expr {
+        Expr {
+            kind: ExprKind::Bin(op, Box::new(acc), Box::new(operand.clone())),
+            line: at.0,
+            span: at.1,
+            full_span: (start, operand.full_span.1),
+        }
+    }
+}
+
 impl PartialEq for Expr {
     // Structure only — line and span are positional metadata, not meaning.
     fn eq(&self, other: &Self) -> bool {
@@ -177,6 +200,16 @@ pub enum ExprKind {
     Name(String),
     Unary(UnOp, Box<Expr>),
     Bin(BinOp, Box<Expr>, Box<Expr>),
+    /// `a + b + c + ...`: one operator repeated over three or more operands,
+    /// kept flat so that no pass recurses once per term (a long string build
+    /// otherwise overflowed a 1 MB stack near 150 terms). It means exactly
+    /// the left-nested `((a + b) + c) + ...`, evaluated left to right; see
+    /// [`Expr::chain_step`] for the binary form of each step. `ops[i]` is the
+    /// line and span of the operator between operands `i` and `i + 1`.
+    ///
+    /// The parser makes one only for `+`, and never across parentheses:
+    /// `(a + b) + c` keeps its inner node. Two operands stay a `Bin`.
+    Chain(BinOp, Vec<Expr>, Vec<(usize, Span)>),
     /// A call by name, e.g. `print(...)`. Callee is a bare name for now.
     /// Keyword arguments appear in the arg list as `Kwarg` entries.
     Call(String, Vec<Expr>),

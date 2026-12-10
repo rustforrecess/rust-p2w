@@ -84,6 +84,22 @@ pub(crate) fn infer_expr_repr(
             r @ Some(Repr::Int | Repr::Float) => r,
             _ => None,
         },
+        // A `+` chain over numbers: int while every operand is an int, float
+        // once any is, exactly as the nested form infers step by step.
+        ExprKind::Chain(op, parts, _) => {
+            if op.base() != BinOp::Add {
+                return None;
+            }
+            let mut acc = Repr::Int;
+            for p in parts {
+                match infer_expr_repr(p, look, rets)? {
+                    Repr::Int => {}
+                    Repr::Float => acc = Repr::Float,
+                    _ => return None,
+                }
+            }
+            Some(acc)
+        }
         ExprKind::Bin(op, a, b) => {
             let ta = infer_expr_repr(a, look, rets)?;
             let tb = infer_expr_repr(b, look, rets)?;

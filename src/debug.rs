@@ -1069,6 +1069,15 @@ impl Stepper {
                 }
             }
             ExprKind::Bin(op, a, b) => Self::eval_bin(funcs, scope, out, *op, a, b),
+            // Left to right, one step at a time, as the nested form would.
+            ExprKind::Chain(op, parts, _) => {
+                let mut acc = Self::eval_in(funcs, scope, out, &parts[0])?;
+                for p in &parts[1..] {
+                    let r = Self::eval_in(funcs, scope, out, p)?;
+                    acc = apply_bin(*op, &acc, &r)?;
+                }
+                Ok(acc)
+            }
             ExprKind::List(items) => {
                 let mut out_items = Vec::with_capacity(items.len());
                 for it in items {
@@ -3531,6 +3540,16 @@ impl Vm {
                 ));
                 self.push_task(Task::Eval(Rc::new((**cond).clone())));
             }
+            // A chain as the same tasks the nested form makes, flat: the
+            // stack runs last-pushed first, so the steps go on in reverse
+            // (it then runs Eval p0, Eval p1, Bin, Eval p2, Bin, ...).
+            ExprKind::Chain(op, parts, _) => {
+                for p in parts[1..].iter().rev() {
+                    self.push_task(Task::Bin(*op));
+                    self.push_task(Task::Eval(Rc::new(p.clone())));
+                }
+                self.push_task(Task::Eval(Rc::new(parts[0].clone())));
+            }
             ExprKind::Bin(op, a, b) => {
                 self.push_task(Task::Bin(*op));
                 self.push_task(Task::Eval(Rc::new((**b).clone())));
@@ -4458,6 +4477,13 @@ impl Vm {
                 }
             }
             ExprKind::Bin(op, a, b) => apply_bin(*op, &self.watch_eval(a)?, &self.watch_eval(b)?),
+            ExprKind::Chain(op, parts, _) => {
+                let mut acc = self.watch_eval(&parts[0])?;
+                for p in &parts[1..] {
+                    acc = apply_bin(*op, &acc, &self.watch_eval(p)?)?;
+                }
+                Ok(acc)
+            }
             ExprKind::Index(obj, idx) => index_get(&self.watch_eval(obj)?, &self.watch_eval(idx)?),
             ExprKind::List(items) => {
                 let mut out = Vec::with_capacity(items.len());

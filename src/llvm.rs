@@ -3601,6 +3601,21 @@ impl<'a> FuncEmitter<'a> {
                 Ok((r, Repr::Boxed))
             }
             ExprKind::Bin(op, a, b) => self.bin(*op, a, b),
+            // Left to right: each step is the operator on the result so far
+            // (owned, so the step releases it) and the next operand. SSA
+            // registers, so the IR is flat however long the chain.
+            ExprKind::Chain(op, parts, ops) => {
+                let mut acc = self.expr_borrow_typed(&parts[0])?;
+                for (p, at) in parts[1..].iter().zip(ops) {
+                    let right = self.expr_borrow_typed(p)?;
+                    let (v, r) = self.bin_values(*op, at.0, p, acc, right)?;
+                    acc = (v, r, true);
+                }
+                // At least one step ran (a chain has three or more operands),
+                // so the result is a fresh, owned value.
+                let (v, r, _) = acc;
+                Ok((v, r))
+            }
             ExprKind::Call(name, args) => {
                 // len() is the one builtin lowered to the runtime so far.
                 if name == "len" {
@@ -5105,6 +5120,24 @@ impl<'a> FuncEmitter<'a> {
         if matches!(op, BinOp::And | BinOp::Or) {
             return Ok((self.short_circuit(op, a, b)?, Repr::Boxed));
         }
+        let left = self.expr_borrow_typed(a)?;
+        let right = self.expr_borrow_typed(b)?;
+        self.bin_values(op, a.line, b, left, right)
+    }
+
+    /// `l op r` from the operands' already-computed values: the rule behind
+    /// a `Bin` and each step of a `Chain`. Each side is `(register, repr,
+    /// owned)`; an owned side is released here. `b` is the right operand
+    /// (its shape picks shortcuts like `x // 2**k`); `line` is for the
+    /// message about an operator this backend doesn't handle.
+    fn bin_values(
+        &mut self,
+        op: BinOp,
+        line: usize,
+        b: &Expr,
+        (va, ar, ao): (String, Repr, bool),
+        (vb, br, bo): (String, Repr, bool),
+    ) -> Result<(String, Repr), String> {
         // An in-place form (`-=`, `*=`, `|=`, ...) computes its base operator
         // everywhere below; only the boxed path differs, where a list or set
         // on the left takes the result (p2w_inplace). `+=` has its own
@@ -5112,8 +5145,6 @@ impl<'a> FuncEmitter<'a> {
         let iadd = op == BinOp::IAdd;
         let in_place = op.in_place() && !iadd;
         let op = op.base();
-        let (va, ar, ao) = self.expr_borrow_typed(a)?;
-        let (vb, br, bo) = self.expr_borrow_typed(b)?;
         // `is None` / `is not None` — the parser only accepts this against
         // `None`, and unlike `==`, it must never dispatch to a custom
         // `__eq__` (that's the whole reason `is` exists apart from `==`), so
@@ -5266,7 +5297,7 @@ impl<'a> FuncEmitter<'a> {
             _ => {
                 return Err(format!(
                     "line {}: the native (Pico) backend doesn't handle this operator yet",
-                    a.line
+                    line
                 ));
             }
         };
@@ -5420,6 +5451,7 @@ fn expr_escapes(e: &Expr, owning: bool, p: &str) -> bool {
             expr_escapes(a, owning, p) || expr_escapes(b, owning, p)
         }
         ExprKind::Bin(_, a, b) => expr_escapes(a, false, p) || expr_escapes(b, false, p),
+        ExprKind::Chain(_, parts, _) => parts.iter().any(|x| expr_escapes(x, false, p)),
         ExprKind::Index(o, i) => expr_escapes(o, false, p) || expr_escapes(i, false, p),
         ExprKind::List(items) => items.iter().any(|it| expr_escapes(it, true, p)),
         ExprKind::Dict(pairs) => pairs
@@ -5597,6 +5629,7 @@ fn expr_uses_name(e: &Expr, name: &str) -> bool {
         | ExprKind::NoneLit => false,
         ExprKind::Unary(_, x) => expr_uses_name(x, name),
         ExprKind::Bin(_, a, b) => expr_uses_name(a, name) || expr_uses_name(b, name),
+        ExprKind::Chain(_, parts, _) => parts.iter().any(|x| expr_uses_name(x, name)),
         ExprKind::Index(o, i) => expr_uses_name(o, name) || expr_uses_name(i, name),
         ExprKind::Call(_, args) => args.iter().any(|a| expr_uses_name(a, name)),
         ExprKind::MethodCall(o, _, args) => {

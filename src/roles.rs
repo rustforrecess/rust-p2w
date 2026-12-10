@@ -1229,6 +1229,10 @@ fn expr_has_index(e: &Expr) -> bool {
 /// Is `value` a constant advance of a position — `x <+|-> <int>` (`j + 1`,
 /// `mid - 1`)?
 fn is_index_advance(value: &Expr) -> bool {
+    // `x + y + 1`: the nested form's outer step is `(x + y) + 1`.
+    if let ExprKind::Chain(BinOp::Add, parts, _) = &value.kind {
+        return matches!(parts[parts.len() - 1].kind, ExprKind::Int(_));
+    }
     if let ExprKind::Bin(op, a, b) = &value.kind
         && matches!(op.base(), BinOp::Add | BinOp::Sub)
     {
@@ -1285,7 +1289,10 @@ fn find_walkers(stmts: &[Stmt], data_ctx: bool, out: &mut HashMap<String, usize>
 /// data — a transformation, as opposed to a self-ref update, a bare copy, or a
 /// literal (which the caller has already ruled out)?
 fn is_computed_from_data(value: &Expr, drivers: &HashSet<String>, data: &HashSet<String>) -> bool {
-    matches!(value.kind, ExprKind::Bin(..) | ExprKind::Call(..)) && refs_data(value, drivers, data)
+    matches!(
+        value.kind,
+        ExprKind::Bin(..) | ExprKind::Chain(..) | ExprKind::Call(..)
+    ) && refs_data(value, drivers, data)
 }
 
 /// A scalar literal (int / float / bool / string) — the initializer shape of a
@@ -1510,6 +1517,11 @@ fn for_each_subexpr(e: &Expr, f: &mut dyn FnMut(&Expr)) {
         ExprKind::Bin(_, a, b) | ExprKind::Index(a, b) => {
             for_each_subexpr(a, f);
             for_each_subexpr(b, f);
+        }
+        ExprKind::Chain(_, parts, _) => {
+            for p in parts {
+                for_each_subexpr(p, f);
+            }
         }
         ExprKind::Call(_, args) => {
             for a in args {

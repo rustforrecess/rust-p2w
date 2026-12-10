@@ -89,6 +89,19 @@ fn lint_ty(e: &Expr) -> Option<LintTy> {
         // Arithmetic/comparison over knowable operands stays a number; `+` is
         // overloaded (str/list concat too), so it only stays a number when
         // BOTH sides are known-numbers.
+        // A `+` chain: the same rule as `a + b`, step by step.
+        ExprKind::Chain(_, parts, _) => {
+            let mut acc = lint_ty(&parts[0])?;
+            for p in &parts[1..] {
+                acc = match (acc, lint_ty(p)?) {
+                    (LintTy::Number, LintTy::Number) => LintTy::Number,
+                    (LintTy::Text, LintTy::Text) => LintTy::Text,
+                    (LintTy::List, LintTy::List) => LintTy::List,
+                    _ => return None,
+                };
+            }
+            Some(acc)
+        }
         ExprKind::Bin(op, a, b) => match op.base() {
             BinOp::Add | BinOp::IAdd => match (lint_ty(a), lint_ty(b)) {
                 (Some(LintTy::Number), Some(LintTy::Number)) => Some(LintTy::Number),
@@ -292,6 +305,7 @@ fn expr_is_cycle_safe(e: &Expr) -> bool {
         | ExprKind::NoneLit => true,
         ExprKind::Unary(_, x) => expr_is_cycle_safe(x),
         ExprKind::Bin(_, a, b) => expr_is_cycle_safe(a) && expr_is_cycle_safe(b),
+        ExprKind::Chain(_, parts, _) => parts.iter().all(expr_is_cycle_safe),
         _ => false,
     }
 }
@@ -339,6 +353,7 @@ fn expr_may_cycle(e: &Expr) -> bool {
                 || args.iter().any(expr_may_cycle)
         }
         ExprKind::Bin(_, a, b) => expr_may_cycle(a) || expr_may_cycle(b),
+        ExprKind::Chain(_, parts, _) => parts.iter().any(expr_may_cycle),
         ExprKind::Unary(_, x) => expr_may_cycle(x),
         ExprKind::Index(o, i) => expr_may_cycle(o) || expr_may_cycle(i),
         ExprKind::Call(_, args) => args.iter().any(expr_may_cycle),
@@ -425,6 +440,7 @@ pub(crate) fn is_str_expr(e: &Expr, strs: &HashSet<String>) -> bool {
         ExprKind::Bin(BinOp::Add | BinOp::IAdd, a, b) => {
             is_str_expr(a, strs) || is_str_expr(b, strs)
         }
+        ExprKind::Chain(BinOp::Add, parts, _) => parts.iter().any(|p| is_str_expr(p, strs)),
         // Builtins that return strings.
         ExprKind::Call(name, _) => {
             matches!(
@@ -521,6 +537,11 @@ fn spans_in_expr(e: &Expr, sets: &HashSet<String>, out: &mut Vec<crate::ast::Spa
         ExprKind::Bin(_, a, b) | ExprKind::Index(a, b) => {
             spans_in_expr(a, sets, out);
             spans_in_expr(b, sets, out);
+        }
+        ExprKind::Chain(_, parts, _) => {
+            for p in parts {
+                spans_in_expr(p, sets, out);
+            }
         }
         ExprKind::Call(_, args) => {
             for a in args {
@@ -872,6 +893,11 @@ fn read_expr(e: &Expr, allowed: &HashSet<String>, out: &mut Vec<(usize, (usize, 
             read_expr(a, allowed, out);
             read_expr(b, allowed, out);
         }
+        ExprKind::Chain(_, parts, _) => {
+            for p in parts {
+                read_expr(p, allowed, out);
+            }
+        }
         // The callee NAME is owned by the call-name typo lint; only args here.
         ExprKind::Call(_, args) => {
             for a in args {
@@ -1208,6 +1234,11 @@ fn reads_of(e: &Expr, out: &mut HashSet<String>) {
             reads_of(a, out);
             reads_of(b, out);
         }
+        ExprKind::Chain(_, parts, _) => {
+            for p in parts {
+                reads_of(p, out);
+            }
+        }
         ExprKind::Call(_, args) => {
             for a in args {
                 reads_of(a, out);
@@ -1430,6 +1461,7 @@ pub(crate) fn each_child_expr(e: &Expr, f: &mut impl FnMut(&Expr)) {
             f(a);
             f(b);
         }
+        ExprKind::Chain(_, parts, _) => parts.iter().for_each(&mut *f),
         ExprKind::Call(_, args) => {
             for a in args {
                 f(a);
@@ -1948,6 +1980,7 @@ fn is_pure(e: &Expr) -> bool {
         | ExprKind::Name(_) => true,
         ExprKind::Unary(_, x) | ExprKind::Attr(x, _) => is_pure(x),
         ExprKind::Bin(_, a, b) | ExprKind::Index(a, b) => is_pure(a) && is_pure(b),
+        ExprKind::Chain(_, parts, _) => parts.iter().all(is_pure),
         _ => false,
     }
 }
@@ -1960,6 +1993,7 @@ fn expr_has_name(e: &Expr) -> bool {
         ExprKind::Name(_) => true,
         ExprKind::Unary(_, x) | ExprKind::Attr(x, _) => expr_has_name(x),
         ExprKind::Bin(_, a, b) | ExprKind::Index(a, b) => expr_has_name(a) || expr_has_name(b),
+        ExprKind::Chain(_, parts, _) => parts.iter().any(expr_has_name),
         _ => false,
     }
 }
@@ -2238,6 +2272,7 @@ fn literal_head(e: &Expr) -> Option<&str> {
     match &e.kind {
         ExprKind::Str(s) => Some(s),
         ExprKind::Bin(BinOp::Add | BinOp::IAdd, l, _) => literal_head(l),
+        ExprKind::Chain(BinOp::Add, parts, _) => literal_head(&parts[0]),
         _ => None,
     }
 }
@@ -2627,6 +2662,7 @@ fn for_each_subexpr(e: &Expr, f: &mut impl FnMut(&Expr)) {
             f(a);
             f(b);
         }
+        ExprKind::Chain(_, parts, _) => parts.iter().for_each(&mut *f),
         ExprKind::Call(_, xs) | ExprKind::List(xs) | ExprKind::Tuple(xs) => {
             for x in xs {
                 f(x);

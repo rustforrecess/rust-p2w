@@ -38,6 +38,26 @@ fn a_long_plus_chain_compiles_natively_in_a_small_stack() {
     });
 }
 
+/// A `+` chain is one flat node (`ExprKind::Chain`), so its length no
+/// longer costs stack: 10,000 terms through every surface in 1 MB. Before
+/// the flat node, both compilers overflowed between 100 and 200 terms. A
+/// new pass that recurses once per term fails here, not in an IDE.
+#[test]
+fn a_ten_thousand_term_chain_fits_every_surface() {
+    on_one_mb(|| {
+        let src = chain(10_000);
+        crate::compile_to_wat(&src).expect("wasm");
+        crate::compile_to_llvm_ir(&src).expect("native");
+        let mut vm = crate::debug::Vm::new(&src).expect("stepper");
+        while vm.is_paused() {
+            vm.step();
+        }
+        crate::blockly::to_blockly_json(&src).expect("blocks");
+        crate::evidence::concept_evidence(&src);
+        crate::roles::variable_roles(&src);
+    });
+}
+
 #[test]
 fn a_long_plus_chain_steps_in_a_small_stack() {
     on_one_mb(|| {

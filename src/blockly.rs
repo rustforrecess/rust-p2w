@@ -712,6 +712,7 @@ impl Builder {
             }
             ExprKind::Unary(UnOp::Invert, _) => unsupported("`~` (bitwise not)"),
             ExprKind::Bin(op, a, b) => self.bin_block(*op, a, b),
+            ExprKind::Chain(op, parts, _) => self.chain_block(*op, parts),
             // A named call used as a value (`double(x)` in `y = double(x)`)
             // becomes the output-shaped call block.
             ExprKind::Call(name, args) => self.call_block(name, args, false, ""),
@@ -768,12 +769,47 @@ impl Builder {
     /// into its operands, in source order — string concat renders as ONE
     /// variadic text_join, not a nest of two-item joins.
     fn flatten_add<'e>(e: &'e Expr, out: &mut Vec<&'e Expr>) {
-        if let ExprKind::Bin(BinOp::Add | BinOp::IAdd, x, y) = &e.kind {
-            Self::flatten_add(x, out);
-            Self::flatten_add(y, out);
-        } else {
-            out.push(e);
+        match &e.kind {
+            ExprKind::Bin(BinOp::Add | BinOp::IAdd, x, y) => {
+                Self::flatten_add(x, out);
+                Self::flatten_add(y, out);
+            }
+            ExprKind::Chain(BinOp::Add, parts, _) => {
+                for p in parts {
+                    Self::flatten_add(p, out);
+                }
+            }
+            _ => out.push(e),
         }
+    }
+
+    /// A `+` chain: one "join text" block when any operand is text (as the
+    /// nested form gave), else the nested math blocks `((a + b) + c)`, built
+    /// left to right.
+    fn chain_block(&mut self, op: BinOp, parts: &[Expr]) -> Result<String, String> {
+        assert_eq!(op, BinOp::Add, "the parser chains only `+`");
+        if parts
+            .iter()
+            .any(|p| crate::lint::is_str_expr(p, &self.str_names))
+        {
+            let mut items: Vec<&Expr> = Vec::new();
+            for p in parts {
+                Self::flatten_add(p, &mut items);
+            }
+            let mut ins = Vec::with_capacity(items.len());
+            for (i, item) in items.iter().enumerate() {
+                ins.push(input(&format!("ADD{i}"), &self.value_block(item)?));
+            }
+            let extra = format!("{{\"itemCount\":{}}}", items.len());
+            return Ok(block("text_join", "", &ins.join(","), &extra, ""));
+        }
+        let mut acc = self.value_block(&parts[0])?;
+        for p in &parts[1..] {
+            let b = self.value_block(p)?;
+            let ab = format!("{},{}", input("A", &acc), input("B", &b));
+            acc = block("math_arithmetic", &field("OP", &jstr("ADD")), &ab, "", "");
+        }
+        Ok(acc)
     }
 
     fn bin_block(&mut self, op: BinOp, a: &Expr, b: &Expr) -> Result<String, String> {

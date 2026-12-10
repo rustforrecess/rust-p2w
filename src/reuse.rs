@@ -41,6 +41,7 @@ pub fn vars_read(e: &Expr, out: &mut BTreeSet<String>) {
             vars_read(a, out);
             vars_read(b, out);
         }
+        ExprKind::Chain(_, parts, _) => parts.iter().for_each(|p| vars_read(p, out)),
         // The callee is a function name (separate namespace), not a var read.
         ExprKind::Call(_, args) => args.iter().for_each(|a| vars_read(a, out)),
         ExprKind::Kwarg(_, v) => vars_read(v, out),
