@@ -181,7 +181,8 @@ nothing here depends on those licenses since no code is used.
     https://github.com/dotnet/roslyn — MIT (License.txt, checked 2026-11-26)
    - Influenced a long left-deep `+` chain becoming one flat node, so
      compiling it needs no recursion depth (BUILT: `ExprKind::Chain` in
-     src/ast.rs, 2026-12-10; building the string once is still planned)
+     src/ast.rs, 2026-12-10; building a text chain's string once was also
+     built, measured and dropped: no gain on either backend)
      (dotnet/roslyn issue 70865, and the technique a comment in its
      lowering code describes: an explicit stack for left-deep binary
      operator trees). Planned work it influences: pairing each diagnostic code with a
