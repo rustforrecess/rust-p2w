@@ -3617,8 +3617,12 @@ impl<'a> FuncEmitter<'a> {
                 Ok((v, r))
             }
             ExprKind::Call(name, args) => {
+                // A program's own function shadows a builtin of the same name
+                // (`def str(x): ...`), as in the browser: every builtin below
+                // applies only when the program defines no such function.
+                let builtin = !self.funcs.contains(name);
                 // len() is the one builtin lowered to the runtime so far.
-                if name == "len" {
+                if builtin && name == "len" {
                     if args.len() != 1 {
                         return nope("len() with other than one argument");
                     }
@@ -3629,7 +3633,7 @@ impl<'a> FuncEmitter<'a> {
                 }
                 // int(x): number/bool/numeric-string -> int (p2w_int_of
                 // mirrors the WAT backend's $py_int).
-                if name == "int" {
+                if builtin && name == "int" {
                     if args.len() != 1 {
                         return nope("int() with other than one argument");
                     }
@@ -3640,7 +3644,7 @@ impl<'a> FuncEmitter<'a> {
                 }
                 // str(x): the value's display form as a fresh string. This is also
                 // what f-strings desugar to (`f"{x}"` -> str(x) concatenation).
-                if name == "str" {
+                if builtin && name == "str" {
                     if args.len() != 1 {
                         return nope("str() with other than one argument");
                     }
@@ -3650,7 +3654,7 @@ impl<'a> FuncEmitter<'a> {
                     return Ok((r, Repr::Boxed));
                 }
                 // repr(x): strings quoted, as inside containers.
-                if name == "repr" {
+                if builtin && name == "repr" {
                     if args.len() != 1 {
                         return nope("repr() with other than one argument");
                     }
@@ -3660,7 +3664,7 @@ impl<'a> FuncEmitter<'a> {
                     return Ok((r, Repr::Boxed));
                 }
                 // set() / set(iterable). `{1, 2}` desugars to set([1, 2]).
-                if name == "set" {
+                if builtin && name == "set" {
                     let r = match args.len() {
                         0 => self.call_value("call i32 @p2w_set_new()"),
                         1 => {
@@ -3674,7 +3678,7 @@ impl<'a> FuncEmitter<'a> {
                     return Ok((r, Repr::Boxed));
                 }
                 // list()/list(iterable) and tuple()/tuple(iterable).
-                if name == "list" || name == "tuple" {
+                if builtin && name == "list" || name == "tuple" {
                     let (new_fn, of_fn) = if name == "list" {
                         ("p2w_list_new", "p2w_list_of")
                     } else {
@@ -3693,13 +3697,13 @@ impl<'a> FuncEmitter<'a> {
                     return Ok((r, Repr::Boxed));
                 }
                 // dict() — empty mapping. dict(arg) isn't supported yet.
-                if name == "dict" && args.is_empty() {
+                if builtin && name == "dict" && args.is_empty() {
                     return Ok((self.call_value("call i32 @p2w_dict_new()"), Repr::Boxed));
                 }
                 // isinstance(x, kind): kinds resolved here at compile time
                 // (builtins::isinstance_kinds); a class matches its subclasses
                 // by id, a built-in type by the runtime's tag test.
-                if name == "isinstance" {
+                if builtin && name == "isinstance" {
                     use crate::builtins::{ISINSTANCE_BUILTINS, IsKind};
                     let kinds = crate::builtins::isinstance_kinds(args, |c| {
                         self.classes.ids.contains_key(c)
@@ -3744,13 +3748,13 @@ impl<'a> FuncEmitter<'a> {
                     return Ok((r, Repr::Boxed));
                 }
                 // abs(x) / round(x[, n]) / sum(iterable) — one-argument numerics.
-                if name == "abs" && args.len() == 1 {
+                if builtin && name == "abs" && args.len() == 1 {
                     let (v, o) = self.expr_borrow(&args[0])?;
                     let r = self.call_value(&format!("call i32 @p2w_abs(i32 {v})"));
                     self.release_if_owned(&v, o);
                     return Ok((r, Repr::Boxed));
                 }
-                if name == "round" && (1..=2).contains(&args.len()) {
+                if builtin && name == "round" && (1..=2).contains(&args.len()) {
                     let (v, o) = self.expr_borrow(&args[0])?;
                     let r = if args.len() == 2 {
                         let (nd, no) = self.expr_borrow(&args[1])?;
@@ -3766,13 +3770,13 @@ impl<'a> FuncEmitter<'a> {
                 }
                 // iter(x) / next(it[, default]): the runtime's iterator
                 // (p2w_iter is what a for loop walks, too).
-                if name == "iter" && args.len() == 1 {
+                if builtin && name == "iter" && args.len() == 1 {
                     let (v, o) = self.expr_borrow(&args[0])?;
                     let r = self.call_value(&format!("call i32 @p2w_iter(i32 {v})"));
                     self.release_if_owned(&v, o);
                     return Ok((r, Repr::Boxed));
                 }
-                if name == "next" && (1..=2).contains(&args.len()) {
+                if builtin && name == "next" && (1..=2).contains(&args.len()) {
                     let (v, o) = self.expr_borrow(&args[0])?;
                     let (d, downed, has) = if args.len() == 2 {
                         let (d, dow) = self.expr_borrow(&args[1])?;
@@ -3786,13 +3790,13 @@ impl<'a> FuncEmitter<'a> {
                     self.release_if_owned(&v, o);
                     return Ok((r, Repr::Boxed));
                 }
-                if (name == "any" || name == "all") && args.len() == 1 {
+                if builtin && (name == "any" || name == "all") && args.len() == 1 {
                     let (v, o) = self.seq_arg(&args[0])?;
                     let r = self.call_value(&format!("call i32 @p2w_{name}(i32 {v})"));
                     self.release_if_owned(&v, o);
                     return Ok((r, Repr::Boxed));
                 }
-                if name == "sum" && args.len() == 1 {
+                if builtin && name == "sum" && args.len() == 1 {
                     let (v, o) = self.seq_arg(&args[0])?;
                     let r = self.call_value(&format!("call i32 @p2w_sum(i32 {v})"));
                     self.release_if_owned(&v, o);
@@ -3800,7 +3804,7 @@ impl<'a> FuncEmitter<'a> {
                 }
                 // range(...) as a VALUE (list(range(n)), sorted(range(n)), …).
                 // `for x in range(...)` is intercepted earlier as a counted loop.
-                if name == "range" && (1..=3).contains(&args.len()) {
+                if builtin && name == "range" && (1..=3).contains(&args.len()) {
                     let (start, end, step) = match args.len() {
                         1 => ("0".to_string(), self.expr_int(&args[0])?, "1".to_string()),
                         2 => (
@@ -3820,7 +3824,7 @@ impl<'a> FuncEmitter<'a> {
                     return Ok((r, Repr::Boxed));
                 }
                 // enumerate(iterable[, start]) — list of (index, element) tuples.
-                if name == "enumerate" && (1..=2).contains(&args.len()) {
+                if builtin && name == "enumerate" && (1..=2).contains(&args.len()) {
                     let (v, o) = self.seq_arg(&args[0])?;
                     let start = if args.len() == 2 {
                         self.expr_int(&args[1])?
@@ -3833,7 +3837,7 @@ impl<'a> FuncEmitter<'a> {
                     return Ok((r, Repr::Boxed));
                 }
                 // zip(a, b) — list of paired tuples, truncated to the shorter.
-                if name == "zip" && args.len() == 2 {
+                if builtin && name == "zip" && args.len() == 2 {
                     let (a, ao) = self.seq_arg(&args[0])?;
                     let (b, bo) = self.seq_arg(&args[1])?;
                     let r = self.call_value(&format!("call i32 @p2w_zip2(i32 {a}, i32 {b})"));
@@ -3843,7 +3847,7 @@ impl<'a> FuncEmitter<'a> {
                 }
                 // every(ms, handler): hand the host a period and a handler id;
                 // it calls @p2w_dispatch(id) when the timer is due.
-                if name == "every" && args.len() == 2 {
+                if builtin && name == "every" && args.len() == 2 {
                     let ExprKind::Name(h) = &args[1].kind else {
                         return Err(format!(
                             "line {}: every() needs the name of a function, like every(ms(50), drive)",
@@ -3864,7 +3868,7 @@ impl<'a> FuncEmitter<'a> {
                     return Ok((self.call_value("call i32 @p2w_none()"), Repr::Boxed));
                 }
                 // bool(x) — truthiness boxed to True/False.
-                if name == "bool" && args.len() == 1 {
+                if builtin && name == "bool" && args.len() == 1 {
                     let (v, o) = self.expr_borrow(&args[0])?;
                     let t = self.call_value(&format!("call i1 @p2w_truthy(i32 {v})"));
                     let r = self.box_bool(&t);
@@ -3872,7 +3876,7 @@ impl<'a> FuncEmitter<'a> {
                     return Ok((r, Repr::Boxed));
                 }
                 // float(x) — int/bool widen, float copies, numeric string parses.
-                if name == "float" && args.len() == 1 {
+                if builtin && name == "float" && args.len() == 1 {
                     let (v, o) = self.expr_borrow(&args[0])?;
                     let r = self.call_value(&format!("call i32 @p2w_float_of(i32 {v})"));
                     self.release_if_owned(&v, o);
@@ -3891,7 +3895,7 @@ impl<'a> FuncEmitter<'a> {
                 // bookkeeping; only the sort-by-key step itself is a raw
                 // runtime call (it mutates and returns the SAME list, so
                 // nothing needs releasing or re-binding around it).
-                if name == "sorted" && (1..=3).contains(&args.len()) {
+                if builtin && name == "sorted" && (1..=3).contains(&args.len()) {
                     let mut rev_arg: Option<&Expr> = None;
                     let mut key_arg: Option<&Expr> = None;
                     for a in &args[1..] {
@@ -4031,7 +4035,7 @@ impl<'a> FuncEmitter<'a> {
                 }
                 // min/max: one iterable, or several positional args (wrapped in a
                 // temp list). The winner comes back owned; the temp list is freed.
-                if (name == "min" || name == "max") && !args.is_empty() {
+                if builtin && (name == "min" || name == "max") && !args.is_empty() {
                     let f = if name == "min" { "p2w_min" } else { "p2w_max" };
                     let r = if args.len() == 1 {
                         let (v, o) = self.seq_arg(&args[0])?;
@@ -4050,7 +4054,7 @@ impl<'a> FuncEmitter<'a> {
                     };
                     return Ok((r, Repr::Boxed));
                 }
-                if name == "open" {
+                if builtin && name == "open" {
                     // open(name[, mode]) -> a $FILE handle, or a trap
                     // (FileNotFoundError) if the host refuses the name — see
                     // `runtime/src/lib.rs`'s `p2w_open`. No try/except exists
@@ -4082,7 +4086,7 @@ impl<'a> FuncEmitter<'a> {
                     self.release_if_owned(&mode_v, mode_o);
                     return Ok((r, Repr::Boxed));
                 }
-                if name == "input" {
+                if builtin && name == "input" {
                     // input([prompt]): write the prompt raw, read one line.
                     let (p, po) = match args.len() {
                         0 => (self.call_value("call i32 @p2w_none()"), true),
@@ -4093,7 +4097,7 @@ impl<'a> FuncEmitter<'a> {
                     self.release_if_owned(&p, po);
                     return Ok((r, Repr::Boxed));
                 }
-                if name == "format" {
+                if builtin && name == "format" {
                     // The f-string desugaring: `{x:spec}` -> format(x, "spec").
                     // The spec is parsed at compile time (browser parity); the
                     // runtime does fixed-point + padding.
@@ -4117,7 +4121,7 @@ impl<'a> FuncEmitter<'a> {
                 }
                 // Not a component capability: the board's boot code and the
                 // native test hosts define this, and it returns an OWNED float.
-                if name == "read_temperature" && args.is_empty() {
+                if builtin && name == "read_temperature" && args.is_empty() {
                     let r = self.call_value("call i32 @p2w_host_read_temperature()");
                     return Ok((r, Repr::Boxed));
                 }
@@ -4126,7 +4130,9 @@ impl<'a> FuncEmitter<'a> {
                 // boxed and BORROWED (the shim only reads them). Effect caps
                 // evaluate to None like every effect builtin; reader caps
                 // return the OWNED Value the shim built (rc 1, ours).
-                if let Some(&(_, arity, returns)) = HOST_CAPS.iter().find(|(n, _, _)| n == name) {
+                if builtin
+                    && let Some(&(_, arity, returns)) = HOST_CAPS.iter().find(|(n, _, _)| n == name)
+                {
                     if args.len() != arity {
                         return Err(format!(
                             "line {}: {name}() takes {arity} argument(s), got {}",

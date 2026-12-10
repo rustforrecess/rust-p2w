@@ -1889,15 +1889,11 @@ fn num_result(v: f64, ints: bool) -> Value {
 }
 
 /// Whole numbers are 32-bit on the compiled backends, so the interpreter has to
-/// refuse the same values they refuse. Message matches `$raise_overflow` in
-/// codegen — one behaviour, three surfaces.
+/// refuse the same values they refuse, in the same words: the message table's
+/// `arith.int-overflow`, as `$raise_overflow` and `p2w_overflow` use it.
 fn int_result(v: f64, ints: bool) -> Result<Value, String> {
     if ints && (v > i32::MAX as f64 || v < i32::MIN as f64) {
-        return Err(
-            "this calculation went outside the range of whole numbers we can store \
-             (-2147483648 to 2147483647)"
-                .to_string(),
-        );
+        return Err(crate::messages::INT_OVERFLOW.text.to_string());
     }
     Ok(num_result(v, ints))
 }
@@ -7514,6 +7510,19 @@ mod tests {
             vm_err("xs = [1]\nxs.remove(5)\n").as_deref(),
             Some("ValueError: list.remove(x): x not in list")
         );
+    }
+
+    /// Going past 32-bit whole numbers says what kind of error it is, in the
+    /// same words as the browser and the board (the message table's entry).
+    #[test]
+    fn int_overflow_names_its_error() {
+        for src in ["x = 2147483647\nx = x + 1\n", "y = 65536\nz = y * y\n"] {
+            assert_eq!(
+                vm_err(src).as_deref(),
+                Some(crate::messages::INT_OVERFLOW.text),
+                "for {src}"
+            );
+        }
     }
 
     /// `pop` keeps CPython's own wording, apart from subscript errors.

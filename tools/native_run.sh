@@ -414,6 +414,18 @@ run_case text_chain_methods_literal 'print("Hi " + "bob".upper() + "!" + " x".st
 run_case text_chain_methods_variable 'name = "bob"\nprint("Hi " + name.upper() + "!" + str(len(name)))\n' "Hi BOB!3" || fails=$((fails+1))
 run_case text_chain_repr_format 'print(repr("q") + format(3.14159, ".2f") + str(None) + repr(7))\n' "'q'3.14None7" || fails=$((fails+1))
 run_case text_chain_unicode 'n = 3\ns = "é" + str(n) + "ü" + "日本" + ""\nprint(s, len(s))\n' "é3ü日本 5" || fails=$((fails+1))
+# A program's own function shadows a builtin of the same name, on the
+# board as in the browser (the board used to call the builtin anyway).
+run_case builtins_unshadowed 'print(str(5), len([1, 2]), abs(-3), sum([1, 2]), min(3, 4), isinstance(1, int))\n' "5 2 3 3 3 True" || fails=$((fails+1))
+run_case shadow_abs 'def abs(x):\n    return x * 10\nprint(abs(-3))\n' "-30" || fails=$((fails+1))
+run_case shadow_isinstance 'def isinstance(a, b):\n    return "nope"\nprint(isinstance(1, 2))\n' "nope" || fails=$((fails+1))
+run_case shadow_len 'def len(x):\n    return 42\nprint(len([1, 2]))\n' "42" || fails=$((fails+1))
+run_case shadow_min 'def min(a, b):\n    return a * b\nprint(min(3, 4))\n' "12" || fails=$((fails+1))
+run_case shadow_str 'def str(x):\n    return "<" + repr(x) + ">"\nprint(str(5), str("a"))\n' "<5> <'a'>" || fails=$((fails+1))
+run_case shadow_sum 'def sum(xs):\n    return "mine"\nprint(sum([1, 2]))\n' "mine" || fails=$((fails+1))
+# Overflow past 32-bit whole numbers names its error, in the message
+# table's words (the board's inline copy dropped "OverflowError:").
+run_case_trap int_overflow_message 'a: int = 2147483647\nprint(1)\nprint(a + 1)\n' "1\n\nOverflowError: this calculation went outside the range of whole numbers we can store (-2147483648 to 2147483647)" || fails=$((fails+1))
 run_case loop_comp_float 'd: list[float] = [1.5, 2.5]\nr = 0\nwhile r < 2:\n    e = [v * 2.0 for v in d]\n    print(e[1])\n    r = r + 1\n' '5.0\n5.0' || fails=$((fails+1))
 
 # --- FBIP drop-reuse: in-place map over a unique array; copy when aliased ---
