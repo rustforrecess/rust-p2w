@@ -216,6 +216,12 @@ pub const VALUE_NOT_IN_SEQUENCE: Msg = m(
     "ValueError: value is not in the sequence",
 );
 
+/// `xs.remove(x)` with no element equal to `x`: CPython's own words.
+pub const VALUE_LIST_REMOVE: Msg = m(
+    "value.list-remove",
+    "ValueError: list.remove(x): x not in list",
+);
+
 pub const VALUE_EMPTY_SEQUENCE: Msg = m(
     "value.empty-sequence",
     "ValueError: arg is an empty sequence",
@@ -334,6 +340,7 @@ pub const ALL: &[&Msg] = &[
     &VALUE_INT_PARSE,
     &VALUE_FLOAT_PARSE,
     &VALUE_NOT_IN_SEQUENCE,
+    &VALUE_LIST_REMOVE,
     &VALUE_EMPTY_SEQUENCE,
     &VALUE_UNPACK_COUNT,
     &VALUE_SLICE_STEP_ZERO,

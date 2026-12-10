@@ -1197,9 +1197,11 @@ fn raise_helpers() -> Vec<Func> {
         body: b,
     });
 
-    // $raise_pop_empty / $raise_pop_range / $raise_pop_empty_set: `pop`'s
-    // own wording, which CPython keeps apart from subscript errors.
+    // $raise_pop_empty / $raise_pop_range / $raise_pop_empty_set /
+    // $raise_list_remove: the wording CPython uses for `pop` and `remove`,
+    // which it keeps apart from subscript errors.
     for (fname, msg) in [
+        ("$raise_list_remove", &crate::messages::VALUE_LIST_REMOVE),
         ("$raise_pop_empty", &crate::messages::INDEX_POP_EMPTY),
         ("$raise_pop_range", &crate::messages::INDEX_POP_RANGE),
         ("$raise_pop_empty_set", &crate::messages::KEY_POP_EMPTY_SET),
@@ -2565,6 +2567,8 @@ fn runtime_helpers(uses_math: bool) -> Vec<Func> {
     // are integer bitwise (dispatched by type, like CPython/viper and the native
     // runtime's p2w_band/bor/bxor). Non-int, non-set operands trap in $unbox.
     let mut b = Body::new();
+    // `a | b` for two dicts: a merged copy (Python 3.9's dict union).
+    b.push("(if (i32.and (i32.eqz (local.get $mode)) (i32.and (ref.test (ref $DICT) (local.get $a)) (ref.test (ref $DICT) (local.get $b)))) (then (return (call $dict_merge (local.get $a) (local.get $b)))))");
     b.push("(if (i32.eqz (i32.and (ref.test (ref $SET) (local.get $a)) (ref.test (ref $SET) (local.get $b)))) (then");
     b.push_in(1, "(if (i32.eq (local.get $mode) (i32.const 0)) (then (return (call $box (i32.or (call $unbox (local.get $a)) (call $unbox (local.get $b)))))))");
     b.push_in(1, "(if (i32.eq (local.get $mode) (i32.const 1)) (then (return (call $box (i32.and (call $unbox (local.get $a)) (call $unbox (local.get $b)))))))");
@@ -2731,8 +2735,46 @@ fn runtime_helpers(uses_math: bool) -> Vec<Func> {
         body: b,
     });
 
-    // $dict_clear: empty the dict in place.
+    // $dict_merge: `a | b` for dicts. A new dict with a's pairs, then b's;
+    // b wins on a shared key, which keeps its place from a.
     let mut b = Body::new();
+    b.push("(local.set $out (struct.new $DICT (i32.const 0) (array.new_fixed $ITEMS 0) (array.new_fixed $ITEMS 0)))");
+    for (i, src) in ["$a", "$b"].iter().enumerate() {
+        b.push(format!(
+            "(local.set $d (ref.cast (ref $DICT) (local.get {src})))"
+        ));
+        b.push("(local.set $i (i32.const 0))");
+        b.push(format!("(block $done{i} (loop $next{i}"));
+        b.push_in(
+            1,
+            format!(
+                "(br_if $done{i} (i32.ge_s (local.get $i) (struct.get $DICT 0 (local.get $d))))"
+            ),
+        );
+        b.push_in(
+            1,
+            "(call $dict_set (local.get $out) (array.get $ITEMS (struct.get $DICT 1 (local.get $d)) (local.get $i)) (array.get $ITEMS (struct.get $DICT 2 (local.get $d)) (local.get $i)))",
+        );
+        b.push_in(1, "(local.set $i (i32.add (local.get $i) (i32.const 1)))");
+        b.push_in(1, format!("(br $next{i})))"));
+    }
+    b.push("(local.get $out)");
+    fs.push(Func {
+        signature:
+            "(func $dict_merge (param $a (ref null any)) (param $b (ref null any)) (result (ref null any))"
+                .into(),
+        locals: vec![
+            "(local $out (ref null $DICT))".into(),
+            "(local $d (ref null $DICT))".into(),
+            "(local $i i32)".into(),
+        ],
+        body: b,
+    });
+
+    // $dict_clear: `clear()` on a dict, a list or a set: empty it in place.
+    let mut b = Body::new();
+    b.push("(if (ref.test (ref $LIST) (local.get $r)) (then (struct.set $LIST 0 (ref.cast (ref $LIST) (local.get $r)) (i32.const 0)) (return (global.get $NONE))))");
+    b.push("(if (ref.test (ref $SET) (local.get $r)) (then (struct.set $SET 0 (ref.cast (ref $SET) (local.get $r)) (i32.const 0)) (return (global.get $NONE))))");
     b.push("(if (i32.eqz (ref.test (ref $DICT) (local.get $r))) (then (return (call $call_method (local.get $r) (local.get $name) (local.get $args)))))");
     b.push("(struct.set $DICT 0 (ref.cast (ref $DICT) (local.get $r)) (i32.const 0))");
     b.push("(global.get $NONE)");
@@ -2846,6 +2888,29 @@ fn runtime_helpers(uses_math: bool) -> Vec<Func> {
     // absent; discard is a no-op if absent.
     for (fname, mode) in [("$set_add", 0), ("$set_discard", 1), ("$set_remove", 2)] {
         let mut b = Body::new();
+        if mode == 2 {
+            // `xs.remove(x)` on a list: the first element equal to x (by
+            // ==, so 2.0 finds a 2), else CPython's ValueError.
+            b.push("(if (ref.test (ref $LIST) (local.get $r)) (then");
+            b.push_in(1, "(local.set $ll (ref.cast (ref $LIST) (local.get $r)))");
+            b.push_in(1, "(local.set $idx (i32.const 0))");
+            b.push_in(1, "(block $found (loop $scan");
+            b.push_in(
+                2,
+                "(if (i32.ge_s (local.get $idx) (struct.get $LIST 0 (local.get $ll))) (then (call $raise_list_remove) (unreachable)))",
+            );
+            b.push_in(
+                2,
+                "(br_if $found (call $py_eq (array.get $ITEMS (struct.get $LIST 1 (local.get $ll)) (local.get $idx)) (local.get $v)))",
+            );
+            b.push_in(
+                2,
+                "(local.set $idx (i32.add (local.get $idx) (i32.const 1)))",
+            );
+            b.push_in(2, "(br $scan)))");
+            b.push_in(1, "(call $list_remove_at (local.get $ll) (local.get $idx))");
+            b.push_in(1, "(return (global.get $NONE))))");
+        }
         b.push("(if (i32.eqz (ref.test (ref $SET) (local.get $r)))");
         b.push_in(
             1,
@@ -2874,6 +2939,7 @@ fn runtime_helpers(uses_math: bool) -> Vec<Func> {
             ),
             locals: vec![
                 "(local $ss (ref null $SET))".into(),
+                "(local $ll (ref null $LIST))".into(),
                 "(local $idx i32)".into(),
             ],
             body: b,
@@ -4469,9 +4535,9 @@ fn runtime_helpers(uses_math: bool) -> Vec<Func> {
         body: b,
     });
 
-    // $py_inplace: `a OP= b` after the base operator gave `r`. A list or set
-    // on the left takes r's contents and is the result, so every other name
-    // for it sees the change; anything else is r.
+    // $py_inplace: `a OP= b` after the base operator gave `r`. A list, set or
+    // dict on the left takes r's contents and is the result, so every other
+    // name for it sees the change; anything else is r.
     let mut b = Body::new();
     b.push("(if (i32.and (ref.test (ref $LIST) (local.get $a)) (ref.test (ref $LIST) (local.get $r))) (then");
     b.push_in(1, "(struct.set $LIST 0 (ref.cast (ref $LIST) (local.get $a)) (struct.get $LIST 0 (ref.cast (ref $LIST) (local.get $r))))");
@@ -4481,6 +4547,14 @@ fn runtime_helpers(uses_math: bool) -> Vec<Func> {
     b.push_in(1, "(struct.set $SET 0 (ref.cast (ref $SET) (local.get $a)) (struct.get $SET 0 (ref.cast (ref $SET) (local.get $r))))");
     b.push_in(1, "(struct.set $SET 1 (ref.cast (ref $SET) (local.get $a)) (struct.get $SET 1 (ref.cast (ref $SET) (local.get $r))))");
     b.push_in(1, "(struct.set $SET 2 (ref.cast (ref $SET) (local.get $a)) (struct.get_u $SET 2 (ref.cast (ref $SET) (local.get $r))))");
+    b.push_in(1, "(return (local.get $a))))");
+    b.push("(if (i32.and (ref.test (ref $DICT) (local.get $a)) (ref.test (ref $DICT) (local.get $r))) (then");
+    for field in 0..3 {
+        b.push_in(
+            1,
+            format!("(struct.set $DICT {field} (ref.cast (ref $DICT) (local.get $a)) (struct.get $DICT {field} (ref.cast (ref $DICT) (local.get $r))))"),
+        );
+    }
     b.push_in(1, "(return (local.get $a))))");
     b.push("(local.get $r)");
     fs.push(Func {

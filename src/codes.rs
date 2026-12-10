@@ -160,6 +160,7 @@ pub const CODES: &[Code] = &[
     c("key.pop-empty-set", 147, Runtime, Python("KeyError")),
     // CPython never checks a `list[int]` annotation, so this one is ours.
     c("type.packed-element", 148, Runtime, P2w),
+    c("value.list-remove", 149, Runtime, Python("ValueError")),
     // --- type-checker codes (201-299) --------------------------------------
     c("type.str-plus-number", 201, TypeCheck, Python("TypeError")),
     c(

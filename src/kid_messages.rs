@@ -169,6 +169,11 @@ const TABLE: &[Kid] = &[
         "Check what's in the text.",
     ),
     kid(
+        &msg::VALUE_LIST_REMOVE,
+        "You asked to remove something that isn't in the list.",
+        "Check with `in` first, like `if x in items:`.",
+    ),
+    kid(
         &msg::VALUE_NOT_IN_SEQUENCE,
         "That value isn't in there.",
         "Check with `in` first, like `if x in items:`.",

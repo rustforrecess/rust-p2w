@@ -1782,6 +1782,11 @@ fn in_place(op: BinOp, l: &Value, r: &Value) -> Result<Value, String> {
             *x.borrow_mut() = items;
             Ok(l.clone())
         }
+        (Value::Dict(x), Value::Dict(y)) => {
+            let pairs = y.borrow().clone();
+            *x.borrow_mut() = pairs;
+            Ok(l.clone())
+        }
         _ => Ok(out),
     }
 }
@@ -5193,6 +5198,18 @@ fn bitwise_or_set(op: BinOp, l: &Value, r: &Value) -> Result<Value, String> {
     if matches!((l, r), (Value::Set(_), Value::Set(_))) {
         return set_binop(op, l, r);
     }
+    // `a | b` for dicts: a new dict, a's pairs then b's; b wins on a shared
+    // key, which keeps its place from a (Python 3.9's dict union).
+    if let (BinOp::BitOr, Value::Dict(a), Value::Dict(b)) = (op, l, r) {
+        let mut pairs = a.borrow().clone();
+        for (k, v) in b.borrow().iter() {
+            match pairs.iter_mut().find(|(pk, _)| py_eq(pk, k)) {
+                Some(slot) => slot.1 = v.clone(),
+                None => pairs.push((k.clone(), v.clone())),
+            }
+        }
+        return Ok(Value::dict(pairs));
+    }
     match (as_int(l), as_int(r)) {
         (Some(x), Some(y)) => {
             let z = match op {
@@ -5777,6 +5794,18 @@ fn container_method(recv: &mut Value, method: &str, args: Vec<Value>) -> Result<
                     items.push(v.clone());
                     Ok(Value::None)
                 }
+                ("clear", []) => {
+                    items.clear();
+                    Ok(Value::None)
+                }
+                // The first element equal to `v` (by ==, so 2.0 finds a 2).
+                ("remove", [v]) => match items.iter().position(|y| py_eq(y, v)) {
+                    Some(i) => {
+                        items.remove(i);
+                        Ok(Value::None)
+                    }
+                    None => Err(crate::messages::VALUE_LIST_REMOVE.text.into()),
+                },
                 ("pop", []) => items
                     .pop()
                     .ok_or_else(|| crate::messages::INDEX_POP_EMPTY.text.to_string()),
@@ -7426,6 +7455,39 @@ mod tests {
             assert_eq!(vm_run(src), want, "vm: {src}");
             assert_eq!(run_to_end(src), want, "stepper: {src}");
         }
+    }
+
+    /// `list.clear()`, `list.remove(x)` and dict `|`/`|=`, as CPython does
+    /// them: in place where CPython is, so another name sees the change.
+    #[test]
+    fn list_clear_remove_and_dict_union() {
+        let cases = [
+            (
+                "xs = [1, 2, 3]\nys = xs\nxs.clear()\nprint(xs, ys)\n",
+                "[] []\n",
+            ),
+            (
+                "xs = [3, 1, 3, 2]\nxs.remove(3)\nprint(xs)\n",
+                "[1, 3, 2]\n",
+            ),
+            ("xs = [1, 2]\nxs.remove(2.0)\nprint(xs)\n", "[1]\n"),
+            (
+                "d = {'a': 1}\ne = d | {'b': 2, 'a': 9}\nprint(d, e)\n",
+                "{'a': 1} {'a': 9, 'b': 2}\n",
+            ),
+            (
+                "d = {'a': 1}\nf = d\nd |= {'b': 2}\nprint(f)\n",
+                "{'a': 1, 'b': 2}\n",
+            ),
+        ];
+        for (src, want) in cases {
+            assert_eq!(vm_run(src), want, "vm: {src}");
+            assert_eq!(run_to_end(src), want, "stepper: {src}");
+        }
+        assert_eq!(
+            vm_err("xs = [1]\nxs.remove(5)\n").as_deref(),
+            Some("ValueError: list.remove(x): x not in list")
+        );
     }
 
     /// `pop` keeps CPython's own wording, apart from subscript errors.

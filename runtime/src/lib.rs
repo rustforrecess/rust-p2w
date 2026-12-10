@@ -447,7 +447,7 @@ pub extern "C" fn p2w_iadd(a: Value, b: Value) -> Value {
 }
 
 /// `a OP= b` (`*=`, `-=`, `|=`, `&=`, `^=`) after the base operator gave
-/// `r`. A list or set on the left takes r's contents and is the result, so
+/// `r`. A list, set or dict on the left takes r's contents and is the result, so
 /// every other name for it sees the change (CPython's `__imul__`,
 /// `__ior__`, ...); anything else is `r`. BORROWS `a`, CONSUMES `r`,
 /// returns an owned value.
@@ -460,7 +460,7 @@ pub extern "C" fn p2w_inplace(a: Value, r: Value) -> Value {
     if a != r
         && is_heap(a)
         && is_heap(r)
-        && matches!(obj_tag(a), T_LIST | T_SET)
+        && matches!(obj_tag(a), T_LIST | T_SET | T_DICT)
         && obj_tag(a) == obj_tag(r)
     {
         let (ao, ro) = (a as usize, r as usize);
@@ -1422,6 +1422,18 @@ fn dict_update_impl(recv: Value, other: Value) {
         let v = owned(dict_val(oo, i));
         dict_set(recv as usize, k, v);
     }
+}
+
+/// `a | b` for dicts: a new dict with a's pairs, then b's (b wins on a
+/// shared key, which keeps its place from a). Borrows both.
+fn dict_merge(a: usize, b: usize) -> Value {
+    let r = coll_new(T_DICT);
+    for o in [a, b] {
+        for i in 0..coll_len(o) {
+            dict_set(r as usize, owned(dict_key(o, i)), owned(dict_val(o, i)));
+        }
+    }
+    r
 }
 
 /// `dict.clear()` — release every key/value, then empty in place.
@@ -3635,11 +3647,14 @@ pub extern "C" fn p2w_band(a: Value, b: Value) -> Value {
     }
 }
 
-/// `a | b` — set union, or integer bitwise-or.
+/// `a | b` — set union, dict merge, or integer bitwise-or.
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_bor(a: Value, b: Value) -> Value {
     if both_sets(a, b) {
         return set_union(a as usize, b as usize);
+    }
+    if is_heap(a) && is_heap(b) && obj_tag(a) == T_DICT && obj_tag(b) == T_DICT {
+        return dict_merge(a as usize, b as usize);
     }
     match (num(a), num(b)) {
         (Some(x), Some(y)) => make_int(x | y),
@@ -3940,6 +3955,15 @@ pub unsafe extern "C" fn p2w_method0(recv: Value, name: *const u8, name_len: i32
             list_sort_inplace(o);
             return V_NONE;
         }
+        // `xs.clear()` — empty the list in place (every other name for it
+        // sees the change), releasing each element.
+        if unsafe { name_eq(name, name_len, b"clear") } {
+            for i in 0..coll_len(o) {
+                p2w_release(list_get(o, i));
+            }
+            set_len(o, 0);
+            return V_NONE;
+        }
         if unsafe { name_eq(name, name_len, b"reverse") } {
             list_reverse_inplace(o);
             return V_NONE;
@@ -4179,6 +4203,21 @@ pub unsafe extern "C" fn p2w_method1(
             p2w_release(a);
             return V_NONE;
         }
+        // `xs.remove(x)` — drop the first element equal to x (by ==, so
+        // `[1, 2].remove(2.0)` finds the 2), or ValueError.
+        if unsafe { name_eq(name, name_len, b"remove") } {
+            let o = recv as usize;
+            let Some(i) = (0..coll_len(o)).find(|&i| value_eq(list_get(o, i), a)) else {
+                trap(messages::VALUE_LIST_REMOVE.text);
+            };
+            p2w_release(list_get(o, i));
+            for j in i..(coll_len(o) - 1) {
+                list_set_at(o, j, list_get(o, j + 1));
+            }
+            set_len(o, coll_len(o) - 1);
+            p2w_release(a);
+            return V_NONE;
+        }
     }
     // `d.pop(key)` — remove the pair and hand its value out (owned). Backs
     // `del d[key]`, which desugars to a discarded pop. Missing key traps, like
@@ -4414,8 +4453,13 @@ fn write_value(v: Value, out: &mut impl FnMut(u8)) {
             // fall back to insertion order. Selection-print keeps it
             // no_std + zero-allocation (set elements are unique, so a
             // strictly-greater-than-last scan visits each exactly once).
-            out(b'{');
             let n = coll_len(o);
+            if n == 0 {
+                // `{}` is an empty dict; CPython shows an empty set as set().
+                write_bytes(b"set()", out);
+                return;
+            }
+            out(b'{');
             let all_num = (0..n).all(|i| {
                 let e = list_get(o, i);
                 num(e).is_some() || is_float(e)
@@ -5944,6 +5988,56 @@ mod tests {
         assert_eq!(as_int(p2w_inplace(p2w_int(5), p2w_int(9))), 9);
         heap_check();
         for v in [t, s, s, xs] {
+            p2w_release(v);
+        }
+        assert_eq!(p2w_live(), 0);
+    }
+
+    #[test]
+    fn list_clear_and_remove_release_what_they_drop() {
+        let _g = heap_guard();
+        let xs = p2w_list_new();
+        for n in [1, 2, 1] {
+            let inner = p2w_list_new();
+            p2w_list_append(inner, p2w_int(n));
+            p2w_list_append(xs, inner);
+        }
+        // remove([1]): the first element EQUAL to it goes (a different
+        // object), and remove consumes its argument.
+        let probe = p2w_list_new();
+        p2w_list_append(probe, p2w_int(1));
+        unsafe { p2w_method1(xs, "remove".as_ptr(), 6, probe) };
+        assert_eq!(as_int(p2w_len(xs)), 2);
+        unsafe { p2w_method0(xs, "clear".as_ptr(), 5) };
+        assert_eq!(as_int(p2w_len(xs)), 0);
+        heap_check();
+        p2w_release(xs);
+        assert_eq!(p2w_live(), 0);
+    }
+
+    #[test]
+    fn dict_union_copies_and_in_place_union_changes_the_left() {
+        let _g = heap_guard();
+        let d = p2w_dict_new();
+        p2w_setindex(d, p2w_int(1), p2w_int(10));
+        p2w_retain(d); // a second name for d
+        let e = p2w_dict_new();
+        p2w_setindex(e, p2w_int(1), p2w_int(99));
+        p2w_setindex(e, p2w_int(2), p2w_int(20));
+        let merged = p2w_bor(d, e);
+        assert_eq!(as_int(p2w_len(merged)), 2);
+        assert_eq!(
+            as_int(p2w_index(merged, p2w_int(1))),
+            99,
+            "b wins a shared key"
+        );
+        assert_eq!(as_int(p2w_len(d)), 1, "`|` leaves the left dict alone");
+        let r = p2w_inplace(d, merged);
+        assert_eq!(r, d, "`|=` is the same dict");
+        assert_eq!(as_int(p2w_len(d)), 2);
+        p2w_release(r);
+        heap_check();
+        for v in [e, d, d] {
             p2w_release(v);
         }
         assert_eq!(p2w_live(), 0);

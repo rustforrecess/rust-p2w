@@ -371,6 +371,26 @@ run_case_trap pop_float_list 'xs = [1.5]\nprint(xs.pop())\nxs.pop()\n' "1.5\n\nI
 run_case_trap set_pop_empty 's: set[int] = set()\nprint(1)\ns.pop()\n' "1\n\nKeyError: 'pop from an empty set'" || fails=$((fails+1))
 run_case pop_ok 'xs = [4, 5, 6, 7]\nprint(xs.pop(), xs.pop(0), xs.pop(-1), xs)\n' '7 4 6 [5]' || fails=$((fails+1))
 run_case set_pop_ok 's = {3, 1, 2}\nn = len(s)\ns.pop()\nprint(n, len(s))\n' '3 2' || fails=$((fails+1))
+# list.clear() and list.remove(x), and dict | and |= (Python 3.9's dict
+# union), on every backend, in place where CPython is. An empty set
+# prints as set(), never {} (an empty dict).
+run_case clear_alias 'xs = [1, 2, 3]\nys = xs\nxs.clear()\nprint(xs, ys, len(ys))\n' "[] [] 0" || fails=$((fails+1))
+run_case clear_float 'fs: list[float] = [1.5, 2.5]\nfs.clear()\nprint(fs, len(fs))\n' "[] 0" || fails=$((fails+1))
+run_case clear_param 'def empty(xs):\n    xs.clear()\nzs = [4, 5]\nempty(zs)\nprint(zs)\n' "[]" || fails=$((fails+1))
+run_case clear_strs 'ws = ["a", "b"]\nws.clear()\nws.append("c")\nprint(ws)\n' "['c']" || fails=$((fails+1))
+run_case clear_then_append 'xs: list[int] = [1, 2]\nxs.clear()\nxs.append(5)\nprint(xs)\n' "[5]" || fails=$((fails+1))
+run_case dict_ior 'd = {"a": 1}\ne = d\nd |= {"b": 2, "a": 9}\nprint(d, e)\n' "{'a': 9, 'b': 2} {'a': 9, 'b': 2}" || fails=$((fails+1))
+run_case dict_ior_param 'def add(d):\n    d |= {"z": 0}\nm = {"y": 1}\nadd(m)\nprint(m)\n' "{'y': 1, 'z': 0}" || fails=$((fails+1))
+run_case dict_or 'd = {"a": 1}\ne = d | {"b": 2}\nprint(d, e)\n' "{'a': 1} {'a': 1, 'b': 2}" || fails=$((fails+1))
+run_case empty_set_repr 'print(set())\ns = {1}\ns.discard(1)\nprint(s)\nt: set[int] = set()\nprint(t, len(t))\n' "set()\nset()\nset() 0" || fails=$((fails+1))
+run_case remove_eq_int_float 'xs = [1, 2]\nxs.remove(2.0)\nprint(xs)\n' "[1]" || fails=$((fails+1))
+run_case remove_first 'xs = [3, 1, 3, 2]\nxs.remove(3)\nprint(xs)\n' "[1, 3, 2]" || fails=$((fails+1))
+run_case remove_float 'fs: list[float] = [1.5, 2.5]\nfs.remove(1.5)\nprint(fs)\n' "[2.5]" || fails=$((fails+1))
+run_case_trap remove_missing 'xs = [1]\nprint("a")\nxs.remove(5)\n' "a\n\nValueError: list.remove(x): x not in list" || fails=$((fails+1))
+run_case remove_returns_none 'xs = [1, 2]\nprint(xs.remove(1))\n' "None" || fails=$((fails+1))
+run_case remove_strs 'ws = ["a", "b", "c"]\nws.remove("b")\nprint(ws)\n' "['a', 'c']" || fails=$((fails+1))
+run_case remove_typed 'xs: list[int] = [5, 6, 7]\nys = xs\nxs.remove(6)\nprint(xs, ys)\n' "[5, 7] [5, 7]" || fails=$((fails+1))
+run_case set_clear 's = {1, 2}\nt = s\ns.clear()\nprint(s, t, len(t))\n' "set() set() 0" || fails=$((fails+1))
 run_case loop_comp_float 'd: list[float] = [1.5, 2.5]\nr = 0\nwhile r < 2:\n    e = [v * 2.0 for v in d]\n    print(e[1])\n    r = r + 1\n' '5.0\n5.0' || fails=$((fails+1))
 
 # --- FBIP drop-reuse: in-place map over a unique array; copy when aliased ---
