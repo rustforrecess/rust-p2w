@@ -24,7 +24,33 @@ use std::collections::{BTreeMap, BTreeSet};
 pub(crate) const MODULES: &[(&str, &str)] = &[
     ("units", include_str!("../stdlib/units.py")),
     ("numpy", include_str!("../stdlib/ndarray.py")),
+    ("robot", include_str!("../stdlib/robot.py")),
 ];
+
+/// A module that is also a host module (`robot`): its file declares the host
+/// table's names too, as stand-ins for CPython, and p2w takes those from the
+/// host. Only the rest of the file is spliced; `import robot` and
+/// `robot.set_motor(...)` stay host references.
+fn host_of(module: &str) -> Option<&'static crate::hostmod::HostModule> {
+    crate::hostmod::module(module)
+}
+
+fn is_host_name(module: &str, name: &str) -> bool {
+    host_of(module).is_some_and(|h| {
+        h.fns.iter().any(|f| f.name == name) || h.consts.iter().any(|c| c.name == name)
+    })
+}
+
+/// Whether a top-level statement of `module`'s file defines a name its host
+/// table provides (a stand-in p2w doesn't splice).
+fn defines_host_name(module: &str, s: &Stmt) -> bool {
+    match &s.kind {
+        StmtKind::Def { name, .. }
+        | StmtKind::Assign(name, _)
+        | StmtKind::AnnAssign { name, .. } => is_host_name(module, name),
+        _ => false,
+    }
+}
 
 /// How a class is shown to the student: CPython's `__name__`, so a spliced
 /// `units.Angle` displays as `Angle` (in error messages and the default
@@ -154,6 +180,12 @@ fn rewrite_ref_expr(
         }
     };
     match &mut e.kind {
+        // `robot.set_motor(...)`: the host's, untouched. So is a name
+        // neither provides: the host reports it, with its did-you-mean.
+        ExprKind::MethodCall(obj, attr, _) | ExprKind::Attr(obj, attr)
+            if matches!(&obj.kind, ExprKind::Name(n) if n == module)
+                && host_of(module).is_some()
+                && !exported.contains(attr.as_str()) => {}
         ExprKind::MethodCall(obj, attr, args) if matches!(&obj.kind, ExprKind::Name(n) if n == module) =>
         {
             let to = check(attr)?;
@@ -224,6 +256,9 @@ pub fn lower_modules(program: &mut Vec<Stmt>) -> Result<(), CompileError> {
                 if source_of(module).is_none() {
                     continue;
                 }
+                if name.is_some_and(|x| is_host_name(module, x)) {
+                    continue; // `from robot import set_motor`: the host's
+                }
                 match name {
                     Some(x) => from
                         .entry(module.to_string())
@@ -235,8 +270,12 @@ pub fn lower_modules(program: &mut Vec<Stmt>) -> Result<(), CompileError> {
                 }
             }
             names.retain(|n| {
-                let module = n.split_once(':').map_or(n.as_str(), |(m, _)| m);
+                let (module, name) = match n.split_once(':') {
+                    Some((m, x)) => (m, Some(x)),
+                    None => (n.as_str(), None),
+                };
                 source_of(module).is_none()
+                    || (host_of(module).is_some() && name.is_none_or(|x| is_host_name(module, x)))
             });
         }
     }
@@ -246,7 +285,8 @@ pub fn lower_modules(program: &mut Vec<Stmt>) -> Result<(), CompileError> {
             for t in b {
                 if let StmtKind::Import(names) = &t.kind
                     && names.iter().any(|n| {
-                        source_of(n.split_once(':').map_or(n.as_str(), |(m, _)| m)).is_some()
+                        let m = n.split_once(':').map_or(n.as_str(), |(m, _)| m);
+                        source_of(m).is_some() && host_of(m).is_none()
                     })
                 {
                     nested.get_or_insert(t.line);
@@ -276,6 +316,7 @@ pub fn lower_modules(program: &mut Vec<Stmt>) -> Result<(), CompileError> {
         let src = source_of(module).expect("checked above");
         let tokens = crate::lexer::lex(src)?;
         let mut stmts = crate::parser::parse(&tokens)?;
+        stmts.retain(|s| !defines_host_name(module, s));
         let names = top_level_names(&stmts);
         let map: BTreeMap<String, String> = names
             .iter()
@@ -293,7 +334,9 @@ pub fn lower_modules(program: &mut Vec<Stmt>) -> Result<(), CompileError> {
             .cloned()
             .collect();
         if plain.contains(module) {
-            if let Some((_, line)) = bound.iter().find(|(n, _)| n == module) {
+            if (host_of(module).is_none() || !exported.is_empty())
+                && let Some((_, line)) = bound.iter().find(|(n, _)| n == module)
+            {
                 return Err(CompileError::at(
                     *line,
                     format!("`{module}` is the module you imported; pick another name here"),
@@ -868,6 +911,85 @@ mod tests {
         let src = "from units import mm, inches, feet\nprint(feet(inches(12)))\nprint(mm(5))\n";
         crate::compile_to_wat(src).expect("wasm");
         crate::compile_to_llvm_ir(src).expect("native");
+    }
+
+    #[test]
+    fn robot_py_declares_exactly_the_host_table() {
+        // stdlib/robot.py is what CPython runs; the host table is what p2w
+        // runs. Same names, same parameters and types, same stand-ins.
+        use crate::hostmod::{HostTy, ROBOT};
+        let src = super::source_of("robot").expect("robot.py is in MODULES");
+        let lines: Vec<&str> = src.lines().collect();
+        let py = |t: HostTy| match t {
+            HostTy::Int => "int",
+            HostTy::Float => "float",
+            HostTy::Bool => "bool",
+            HostTy::None => "None",
+            HostTy::Handler => unreachable!("a handler parameter has no annotation"),
+        };
+        let literal = |t: HostTy, v: f64| match t {
+            HostTy::Float => format!("{v:?}"),
+            HostTy::Bool => (if v != 0.0 { "True" } else { "False" }).to_string(),
+            _ => format!("{}", v as i64),
+        };
+        for f in ROBOT.fns {
+            let params: Vec<String> = f
+                .params
+                .iter()
+                .map(|&(n, t)| match t {
+                    HostTy::Handler => n.to_string(),
+                    t => format!("{n}: {}", py(t)),
+                })
+                .collect();
+            let def = format!("def {}({}) -> {}:", f.name, params.join(", "), py(f.ret));
+            let at = lines
+                .iter()
+                .position(|l| *l == def)
+                .unwrap_or_else(|| panic!("robot.py lacks `{def}`"));
+            let body = lines[at + 1].trim();
+            let want = match f.ret {
+                HostTy::None => "pass".to_string(),
+                t => format!("return {}", literal(t, f.stand_in)),
+            };
+            assert_eq!(body, want, "body of {}", f.name);
+        }
+        for c in ROBOT.consts {
+            let line = format!("{} = {}", c.name, literal(c.ty, c.value));
+            assert!(lines.contains(&line.as_str()), "robot.py lacks `{line}`");
+        }
+        // And nothing else at the top level, until a Python-only name is
+        // meant (it would be spliced, and this count says so).
+        let defs = lines.iter().filter(|l| l.starts_with("def ")).count();
+        let consts = lines
+            .iter()
+            .filter(|l| {
+                l.split_once(" = ")
+                    .is_some_and(|(n, _)| n.chars().all(|c| c.is_ascii_uppercase() || c == '_'))
+            })
+            .count();
+        assert_eq!((defs, consts), (ROBOT.fns.len(), ROBOT.consts.len()));
+    }
+
+    #[test]
+    fn robot_programs_keep_the_host_path() {
+        for src in [
+            "import robot\nrobot.set_motor(50, 50)\nprint(robot.read_distance(0), robot.TILTED_DEG)\n",
+            "import robot\ndef hit():\n    print(robot.tag_state())\nrobot.on_tag(hit)\n",
+            "import robot as r\nr.stop()\n",
+        ] {
+            crate::compile_to_wat(src).unwrap_or_else(|e| panic!("{src}: {e}"));
+            crate::compile_to_llvm_ir(src).unwrap_or_else(|e| panic!("{src}: {e}"));
+        }
+        let err = crate::compile_to_wat("import robot\nrobot.fly()\n")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("robot has no attribute 'fly'"), "{err}");
+        // Still refused, as before robot.py existed: the names stay with
+        // the module.
+        let err = crate::compile_to_wat("from robot import set_motor\nset_motor(1, 2)\n")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("write `import robot`"), "{err}");
     }
 
     #[test]

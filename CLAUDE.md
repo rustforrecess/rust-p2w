@@ -35,7 +35,10 @@ enough to ship.**
 (`units`) is spliced into programs by `src/modules.rs` *and* is what CPython
 imports with `stdlib/` on its path. So it may only use what p2w compiles,
 and its behaviour is checked against
-CPython (`PYTHONPATH=stdlib python …`) like any probe.
+CPython (`PYTHONPATH=stdlib python …`) like any probe. A module that is also
+a host table (`robot.py`) declares the table's names as CPython stand-ins;
+p2w takes those from the host and splices only the rest, and
+`robot_py_declares_exactly_the_host_table` fails if the two drift.
 
 ## Generated documents — regenerate, never hand-edit
 
