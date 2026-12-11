@@ -1,6 +1,6 @@
 # Proving p2w functions in Lean — proposal
 
-**Status: PROPOSAL, not built (2026-12-11).** Every Lean example and every
+**Status: step 1 BUILT (2026-12-11): the translator, `p2w lean FILE`, checked by `tools/lean_diff.py`; steps 2-5 are a proposal.** Every Lean example and every
 fact about Lean below was checked by running it in Lean 4.36.0; every fact
 about p2w by running p2w; every fact about Python by running CPython.
 
@@ -63,7 +63,8 @@ state; the sequence of goal states is the proof, step by step.
 | Python | Lean | Note |
 |---|---|---|
 | `def f(x: int, y: int) -> int:` | `def f (x y : Int) : Int :=` | parameters and the result must be annotated `int` |
-| `if c: … elif d: … else: …` with `return` in every branch | `if c then … else if d then … else …` | an `if` without `else` falls through to the code after it |
+| `if c: … elif d: … else: …` | `if c then … else if d then … else …` | the code after an `if` continues each branch that doesn't return, so `if d < 0: d = -d` then `return d` translates; every path must end in `return` |
+| `y = e` | `let y := e` | a later `y = …` shadows it, which is the same thing in a function with no loops |
 | `+`, `-`, `*` | `+`, `-`, `*` | |
 | `//`, `%` | `Int.fdiv`, `Int.fmod` | **not** Lean's `/` and `%`; see below |
 | `<`, `<=`, `>`, `>=`, `==`, `!=` | `<`, `≤`, `>`, `≥`, `=`, `≠` | |
@@ -198,9 +199,14 @@ So:
 
 Each step's gate is a run, not a review.
 
-1. **Translator**, in rust-p2w (it reads p2w's syntax tree): the first-slice
-   table above; `p2w lean FILE` prints the Lean. Gate: generated code compiles
-   in the pinned Lean, and the differential agrees on sampled inputs.
+1. **Translator** (BUILT): `src/lean.rs`; `p2w lean FILE` prints the Lean,
+   with each function it did not translate listed and the reason, and each
+   divisor that isn't a nonzero number as an obligation. Gate:
+   `python tools/lean_diff.py` translates `tests/lean/*.py`, compiles it in
+   the pinned Lean (and refuses any other version), and runs every function
+   on the same inputs in CPython, p2w and Lean. First run: 13 functions,
+   2072 cases, 0 disagree. Swapping in Lean's Euclidean division instead
+   makes 56 cases disagree, so the check can fail.
 2. **Oracle harness** in WSL, beside Kani: every example and lesson file runs
    through real Lean.
 3. **Checker** for the reduced tactic set, with goal states, counterexamples

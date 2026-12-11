@@ -121,6 +121,7 @@ mod js_string_host;
 /// three surfaces (codegen, the native runtime, the Stepper) read text from
 /// here so it cannot drift between them.
 mod kid_messages;
+pub mod lean;
 pub mod messages;
 
 /// Minimal RFC 8259 string escaping, for the harness's hand-written JSON.

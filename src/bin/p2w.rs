@@ -77,6 +77,22 @@ fn main() {
             // do not fail a build — they are teaching, not gates.
             std::process::exit(if report.ok { 0 } else { 1 });
         }
+        "lean" => {
+            let source = match read_source(rest) {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("p2w: {e}");
+                    std::process::exit(2);
+                }
+            };
+            match rust_p2w::lean::to_lean(&source) {
+                Ok(t) => print!("{}", t.lean),
+                Err(e) => {
+                    eprintln!("p2w: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
         "concepts" => {
             let source = match read_source(rest) {
                 Ok(s) => s,
@@ -177,6 +193,8 @@ USAGE:
                             exit 0 = compiles, 1 = errors, 2 = bad invocation
                             --profile mojo  adds the Mojo-bridge findings
     p2w concepts [FILE]     concept evidence only, as JSON
+    p2w lean [FILE]         its int functions as Lean 4 definitions
+                            (docs/VERIFY.md); the rest listed with reasons
     p2w run [FILE]          execute it under a fuel budget; JSON to stdout
                             --fuel N, --stdin TEXT  (needs --features run)
                             --file NAME=PATH  stage a real file for open()
