@@ -233,9 +233,9 @@ int p2w_host_seed(void) {
  * program links and behaves like the simulator with nothing attached. */
 void p2w_robot_set_motor(int left, int right) { (void)left; (void)right; }
 void p2w_robot_stop(void) { }
-int p2w_robot_read_distance(int sensor) { (void)sensor; return 2000; }
+int p2w_robot__distance_mm(int sensor) { (void)sensor; return 2000; }
 int p2w_robot_read_line(int sensor) { (void)sensor; return 0; }
-double p2w_robot_tilt(void) { return 0.0; }
+double p2w_robot__tilt_deg(void) { return 0.0; }
 /* robot.tilt_state() / tag_state() and robot.on_tilt / on_tag. The scheduler
  * classifies tilt every 10 ms; a handler runs whenever its state changes, in
  * registration order, and tilt_state() answers the state it was called for.
@@ -247,8 +247,8 @@ double p2w_robot_tilt(void) { return 0.0; }
 #define HYSTERESIS_DEG  10.0
 #define MAX_SUBSCRIPTIONS 16u
 #define POLL_US           10000u
-enum { LEVEL, TILTED, FLIPPED };       /* robot.LEVEL, TILTED, FLIPPED */
-enum { FREE };                         /* robot.FREE; TAGGED, IMMUNE need the IR tag */
+enum { LEVEL, TILTED, FLIPPED };       /* _tilt_code: robot.Tilt's states */
+enum { FREE };                         /* _tag_code: robot.Tag.FREE; TAGGED, IMMUNE need the IR tag */
 enum { TOPIC_TILT, TOPIC_TAG };
 static struct {
     int topic;
@@ -258,9 +258,9 @@ static uint32_t subscription_count;
 static int tilt_now = LEVEL;
 static int tag_now = FREE;
 
-int p2w_robot_tilt_state(void) { return tilt_now; }
+int p2w_robot__tilt_code(void) { return tilt_now; }
 /* FREE until the IR receiver is wired (docs/ROBOT.md, step 5). */
-int p2w_robot_tag_state(void) { return tag_now; }
+int p2w_robot__tag_code(void) { return tag_now; }
 
 static void subscribe(int topic, int id);
 void p2w_robot_on_tilt(int handler) { subscribe(TOPIC_TILT, handler); }
@@ -378,7 +378,7 @@ static int next_tilt_state(int s, double deg) {
 /* Classify this moment's readings; run the handlers of each state that
  * changed. */
 static void poll_subscriptions(void) {
-    int tilt = next_tilt_state(tilt_now, p2w_robot_tilt());
+    int tilt = next_tilt_state(tilt_now, p2w_robot__tilt_deg());
     int tag = FREE;
     int changed[2] = {tilt != tilt_now, tag != tag_now};
     tilt_now = tilt;

@@ -812,7 +812,7 @@ fn bind_math_constants(stmts: &mut Vec<Stmt>) {
 /// Drop docstrings: a block's first statement when it is just a string (the
 /// module, every def and method). Nothing reads them at runtime (no
 /// `__doc__` yet), so no backend needs to see them.
-fn drop_docstrings(block: &mut Vec<Stmt>) {
+pub(crate) fn drop_docstrings(block: &mut Vec<Stmt>) {
     if let Some(first) = block.first()
         && let StmtKind::Expr(e) = &first.kind
         && matches!(e.kind, ExprKind::Str(_))

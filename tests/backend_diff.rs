@@ -263,11 +263,11 @@ fn backends_agree_or_the_differences_are_written_down() {
          void p2w_host_every(int ms, int id) { (void)ms; (void)id; }\n\
          void p2w_robot_set_motor(int left, int right) { (void)left; (void)right; }\n\
          void p2w_robot_stop(void) { }\n\
-         int p2w_robot_read_distance(int sensor) { (void)sensor; return 2000; }\n\
+         int p2w_robot__distance_mm(int sensor) { (void)sensor; return 2000; }\n\
          int p2w_robot_read_line(int sensor) { (void)sensor; return 0; }\n\
-         double p2w_robot_tilt(void) { return 0.0; }\n\
-         int p2w_robot_tilt_state(void) { return 0; }\n\
-         int p2w_robot_tag_state(void) { return 0; }\n\
+         double p2w_robot__tilt_deg(void) { return 0.0; }\n\
+         int p2w_robot__tilt_code(void) { return 0; }\n\
+         int p2w_robot__tag_code(void) { return 0; }\n\
          void p2w_robot_on_tilt(int handler) { (void)handler; }\n\
          void p2w_robot_on_tag(int handler) { (void)handler; }\n\
          int p2w_host_file_open(const char *np, int nl, const char *mp, int ml) {\n\

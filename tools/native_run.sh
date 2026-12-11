@@ -61,11 +61,11 @@ void p2w_host_every(int ms, int id) { (void)ms; (void)id; }
 /* robot: the stand-ins from src/hostmod.rs (a lockstep test checks these). */
 void p2w_robot_set_motor(int left, int right) { (void)left; (void)right; }
 void p2w_robot_stop(void) { }
-int p2w_robot_read_distance(int sensor) { (void)sensor; return 2000; }
+int p2w_robot__distance_mm(int sensor) { (void)sensor; return 2000; }
 int p2w_robot_read_line(int sensor) { (void)sensor; return 0; }
-double p2w_robot_tilt(void) { return 0.0; }
-int p2w_robot_tilt_state(void) { return 0; }
-int p2w_robot_tag_state(void) { return 0; }
+double p2w_robot__tilt_deg(void) { return 0.0; }
+int p2w_robot__tilt_code(void) { return 0; }
+int p2w_robot__tag_code(void) { return 0; }
 void p2w_robot_on_tilt(int handler) { (void)handler; }
 void p2w_robot_on_tag(int handler) { (void)handler; }
 int p2w_getc(void) { return getchar(); }
@@ -252,7 +252,10 @@ run_case global_method    'best = 0\nclass Bot:\n    def score(self, n):\n      
 run_case global_nested    'x = 5\ndef outer():\n    x = 1\n    def inner():\n        global x\n        x = x + 10\n    inner()\n    return x\nprint(outer(), x)\n' '1 15' || fails=$((fails+1))
 run_case global_unpack    'a = 0\nb = 0\ndef swap():\n    global a, b\n    a, b = 1, 2\nswap()\nprint(a, b)\n' '1 2' || fails=$((fails+1))
 run_case global_toplevel  'global q\nq = 3\nprint(q)\n' '3' || fails=$((fails+1))
-run_case robot_subscriptions 'import robot\ndef tilt_changed():\n    if robot.tilt_state() == robot.FLIPPED:\n        print("help!")\ndef tag_changed():\n    if robot.tag_state() == robot.TAGGED:\n        print("frozen")\ndef setup():\n    robot.on_tag(tag_changed)\nrobot.on_tilt(tilt_changed)\nsetup()\nprint("waiting")\n' 'waiting' || fails=$((fails+1))
+# robot.py over the host's stand-ins: units, Tilt (an AngleEnum) and Tag;
+# the expected text is CPython's, with stdlib/ on its path.
+run_case robot_stand_ins 'import robot\nrobot.set_motor(50, -50)\nprint(robot.distance(0))\nprint(robot.read_line(1))\nprint(robot.tilt())\nprint(robot.tilt() >= robot.Tilt.FLIPPED)\nprint(robot.Tilt.FLIPPED)\nprint(robot.tilt_state() == robot.Tilt.LEVEL)\nprint(robot.tag_state())\nprint(robot.tag_state() == robot.Tag.FREE)\nrobot.stop()\n' '2000.0 mm\nFalse\n0.0 degrees\nFalse\nTilt.FLIPPED\nTrue\nTag.FREE\nTrue' || fails=$((fails+1))
+run_case robot_subscriptions 'import robot\ndef tilt_changed():\n    if robot.tilt_state() == robot.Tilt.FLIPPED:\n        print("help!")\ndef tag_changed():\n    if robot.tag_state() == robot.Tag.TAGGED:\n        print("frozen")\ndef setup():\n    robot.on_tag(tag_changed)\nrobot.on_tilt(tilt_changed)\nsetup()\nprint("waiting")\n' 'waiting' || fails=$((fails+1))
 run_case pass_stmt       'x = 1\nif x > 0:\n    pass\ndef later():\n    pass\nlater()\nfor i in range(2):\n    pass\nprint(x)\n' '1' || fails=$((fails+1))
 # `is None` / `is not None`: once printed the UN-negated value for `is not`.
 # The cause was p2w_bool being passed an i1 that the runtime reads as a full

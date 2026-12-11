@@ -174,7 +174,7 @@ pub extern "C" fn p2w_robot_set_motor(_left: i32, _right: i32) {}
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_robot_stop() {}
 #[unsafe(no_mangle)]
-pub extern "C" fn p2w_robot_read_distance(_sensor: i32) -> i32 {
+pub extern "C" fn p2w_robot__distance_mm(_sensor: i32) -> i32 {
     2000
 }
 #[unsafe(no_mangle)]
@@ -182,15 +182,15 @@ pub extern "C" fn p2w_robot_read_line(_sensor: i32) -> i32 {
     0
 }
 #[unsafe(no_mangle)]
-pub extern "C" fn p2w_robot_tilt() -> f64 {
+pub extern "C" fn p2w_robot__tilt_deg() -> f64 {
     0.0
 }
 #[unsafe(no_mangle)]
-pub extern "C" fn p2w_robot_tilt_state() -> i32 {
+pub extern "C" fn p2w_robot__tilt_code() -> i32 {
     critical_section::with(|cs| ROBOT.borrow_ref(cs).tilt_now)
 }
 #[unsafe(no_mangle)]
-pub extern "C" fn p2w_robot_tag_state() -> i32 {
+pub extern "C" fn p2w_robot__tag_code() -> i32 {
     critical_section::with(|cs| ROBOT.borrow_ref(cs).tag_now)
 }
 #[unsafe(no_mangle)]
@@ -241,7 +241,7 @@ fn next_tilt_state(mut s: i32, deg: f64) -> i32 {
 fn poll_subscriptions() {
     let (subs, n, changed) = critical_section::with(|cs| {
         let mut r = ROBOT.borrow_ref_mut(cs);
-        let tilt = next_tilt_state(r.tilt_now, p2w_robot_tilt());
+        let tilt = next_tilt_state(r.tilt_now, p2w_robot__tilt_deg());
         let tag = FREE;
         let changed = [tilt != r.tilt_now, tag != r.tag_now];
         r.tilt_now = tilt;

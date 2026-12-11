@@ -403,7 +403,8 @@ pub fn lower_enums(program: &mut Vec<Stmt>) -> Result<(), CompileError> {
         program.append(&mut after);
     }
 
-    // 5. Uses: `for m in C`, `[... for m in C]`, `len(C)`.
+    // 5. Uses: `for m in C`, `[... for m in C]`, `len(C)`, `list(C)` (and
+    //    `tuple`, `set`, `sorted`).
     rewrite_for(program, &enums);
     each_expr(program, &mut |e| {
         if let ExprKind::ListComp { clauses, .. }
@@ -421,7 +422,7 @@ pub fn lower_enums(program: &mut Vec<Stmt>) -> Result<(), CompileError> {
             }
         }
         if let ExprKind::Call(f, args) = &mut e.kind
-            && f == "len"
+            && matches!(f.as_str(), "len" | "list" | "tuple" | "set" | "sorted")
             && args.len() == 1
             && let ExprKind::Name(n) = &args[0].kind
             && enums.contains(n)

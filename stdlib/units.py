@@ -10,6 +10,8 @@ mm, cm, m, inches and feet are exact (12 inches is exactly 1.0 feet). A cast
 scales: inches(feet(1)) is 12.0 inches, the same length shown in inches.
 """
 
+from enum import Enum
+
 
 class Distance:
     def __init__(self, tenths, unit, per):
@@ -86,7 +88,7 @@ _PI = 3.141592653589793
 
 
 class Angle:
-    def __init__(self, deg, unit, per):
+    def __init__(self, deg, unit="degrees", per=1):
         self.deg = deg    # the angle, in degrees
         self.unit = unit  # the unit it is shown in, e.g. "degrees"
         self.per = per    # degrees in one of that unit
@@ -123,6 +125,16 @@ class Angle:
 
     def __ge__(self, other):
         return self.deg >= other.deg
+
+
+class AngleEnum(Angle, Enum):
+    """An Enum whose members are angles: IntEnum's pattern, for Angle.
+    `class Tilt(AngleEnum): FLIPPED = 150` makes Tilt.FLIPPED both a member
+    (it prints as Tilt.FLIPPED) and 150 degrees (it compares, adds and
+    converts as any angle)."""
+
+    __str__ = Enum.__str__
+    __hash__ = Enum.__hash__
 
 
 def _angle(n, unit, per):

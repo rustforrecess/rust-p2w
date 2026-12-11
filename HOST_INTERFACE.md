@@ -145,8 +145,11 @@ function once, and every surface derives from it: the WASM import, the native
 symbol (`p2w_robot_<name>`), the debugger's answer, and the stand-in value every
 host without hardware returns, so all hosts print the same thing for the same
 program. Values cross as scalars (`i32` for ints and bools, `f64` for floats),
-per Rule 1 below. Constants are compiled in: a state such as `robot.FLIPPED`
-is an int, a threshold such as `robot.FLIPPED_DEG` a float.
+per Rule 1 below. The scalar functions are `robot`'s own (`_distance_mm`,
+`_tilt_deg`, `_tilt_code`, `_tag_code`); `stdlib/robot.py` wraps them in what a
+program reads: a distance, an angle, a `Tilt` or a `Tag` (2026-12-10; before,
+the table also carried int states such as `robot.FLIPPED` and float
+thresholds such as `robot.FLIPPED_DEG`).
 
 A subscription (`robot.on_tilt(handler)`) takes a `Handler` parameter: the
 name of a no-argument function, crossing as its dispatch id, the same id

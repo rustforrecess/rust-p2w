@@ -23,20 +23,21 @@ loop and no blocking delay.
 
 ```python
 import robot
+from units import mm, ms
 
 def drive():                      # a timer callback
     if robot.read_line(0):        # ring edge: most important rule first
         robot.set_motor(-60, -60)
-    elif robot.read_distance(0) < 300:
+    elif robot.distance(0) < mm(300):
         robot.set_motor(100, 100)
     else:
         robot.set_motor(40, -40)
 
 def tilt_changed():               # an event callback
-    if robot.tilt_state() == robot.FLIPPED:
+    if robot.tilt_state() == robot.Tilt.FLIPPED:
         print("help!")
 
-every(50, drive)
+every(ms(50), drive)
 robot.on_tilt(tilt_changed)
 ```
 
@@ -60,7 +61,7 @@ Why:
 | Observer (publish/subscribe) | `robot.on_tilt`, `robot.on_tag` | "Tell me when this changes" |
 | Reactor / event loop | the host calling callbacks | "Don't call us, we'll call you" |
 | Timer | `every(50, drive)` | "Do this every 50 ms" |
-| State machine | `tilt_state()`, `tag_state()`; a game's hunting, fleeing, frozen, immune | "What mode am I in?" |
+| State machine | `tilt_state()`, `tag_state()` (enum members); a game's hunting, fleeing, frozen, immune | "What mode am I in?" |
 | Strategy | human/code handover | "Who is driving right now?" |
 | Subsumption (layered behaviours) | edge check before attack before search | "Most important rule wins" |
 | Arbiter / guard | firmware rules over student commands | "Rules your code can't break" |
@@ -69,56 +70,56 @@ Subsumption order is checkable. A lint can notice that an edge check comes
 after an attack rule, so the attack always wins and the robot drives off the
 ring, and say so about the student's own code.
 
-## API (first slice)
+## API
 
-Units are for people, not physics: speed −100..100, distances in mm,
-angles in degrees. (This is the built first slice; the decided direction is
-SI with units written by the student, see the planned change below.)
+Measurements carry their units (`docs/UNITS.md`, built 2026-12-10): a
+distance or an angle, which the student compares with a distance or an angle
+in a unit they name. Speed is a percentage, −100..100, not a unit.
 
 | Call | Returns | Notes |
 |---|---|---|
 | `robot.set_motor(left, right)` | — | −100..100 each; the arbiter may limit or zero it |
 | `robot.stop()` | — | both motors to 0 |
-| `robot.read_distance(n)` | `int` mm | distance sensor `n` (time-of-flight) |
+| `robot.distance(n)` | a distance | distance sensor `n` (time-of-flight): `robot.distance(0) < mm(300)` |
 | `robot.read_line(n)` | `bool` | line sensor `n` sees the ring edge |
-| `robot.tilt()` | `float` degrees | angle between the robot's up and real up: 0 level, 180 upside down |
-| `robot.TILTED_DEG`, `robot.FLIPPED_DEG` | `float` | threshold angles, starting at 30 and 150 |
-| `robot.tilt_state()` | `int` | `robot.LEVEL`, `robot.TILTED` or `robot.FLIPPED` |
-| `robot.tag_state()` | `int` | `robot.FREE`, `robot.TAGGED` (frozen by an IR tag) or `robot.IMMUNE` |
+| `robot.tilt()` | an angle | between the robot's up and real up: 0 level, 180 upside down |
+| `robot.tilt_state()` | a `robot.Tilt` | `Tilt.LEVEL`, `Tilt.TILTED` or `Tilt.FLIPPED`, each the angle where it begins |
+| `robot.tag_state()` | a `robot.Tag` | `Tag.FREE`, `Tag.TAGGED` (pinned by an IR beam) or `Tag.IMMUNE` |
 | `robot.on_tilt(fn)` | — | `fn` runs whenever `tilt_state()` changes |
 | `robot.on_tag(fn)` | — | `fn` runs whenever `tag_state()` changes |
-| `every(duration, fn)` | — | e.g. `every(ms(50), drive)`; a bare number is a compile error asking for the unit (since 2026-11-21); minimum interval 10 ms |
+| `every(duration, fn)` | — | e.g. `every(ms(50), drive)`; a bare number is a compile error asking for the unit; minimum interval 10 ms |
 
 `read_ir` from the June draft is renamed `read_line`: "IR" now also means IR
 tag.
 
-**Planned change: units required (decided 2026-11-21, `docs/UNITS.md`).**
-The table above is what is built. The decided direction is SI underneath
-with the unit written by the student, so these calls change when the units
-work lands:
-
-| Built today | Planned |
-|---|---|
-| `robot.read_distance(n)` → `int` mm | `robot.distance(n)` → a distance (`if robot.distance(0) < mm(300):`) |
-| `robot.tilt()` → `float` degrees | an angle (`robot.tilt() >= degrees(150)`) |
-| `robot.TILTED_DEG`, `robot.FLIPPED_DEG` | gone: `robot.Tilt.FLIPPED` *is* `degrees(150)` |
-| ~~`every(ms, fn)`, e.g. `every(50, drive)`~~ | **Done 2026-11-21:** `every(duration, fn)`: `every(ms(50), drive)` or `every(seconds(0.05), drive)`; a bare number is a compile error |
-| speed −100..100 | unchanged: a percentage, not a unit |
+**How it is built.** `stdlib/robot.py` is one file for two worlds, like
+`units.py`. The host crosses only scalars: `robot._distance_mm(n)`,
+`_tilt_deg()`, and the state codes `_tilt_code()` and `_tag_code()` (0, 1,
+2). The file wraps them in `distance()`, `tilt()`, `tilt_state()` and
+`tag_state()`, and defines `Tilt` (an `AngleEnum`, `units.py`) and `Tag` (an
+`Enum`). Under CPython the `_` functions are stand-ins for a robot alone on a
+flat floor; under p2w they are the host table's (`src/hostmod.rs`), and a
+program can't call them itself (`robot._tilt_deg` is refused, naming what it
+can use). Only what a program reaches is spliced in, so `capabilities()`
+still lists exactly the sensors it reads. Replaced on 2026-12-10:
+`read_distance` (an int of mm), the float `tilt()`, the int states
+`robot.LEVEL`, `robot.FLIPPED`, `robot.TAGGED` and their kin, and the
+thresholds `TILTED_DEG` and `FLIPPED_DEG`.
 
 ### Measurements and states
 
 A sensor a game cares about has two faces. `tilt()` is the **measurement**,
-a float in degrees; `tilt_state()` is the **state** the host classified it
-as, one of a few named ints. Measurements are compared with `>=` against
-the `_DEG` thresholds; states are compared with `==`:
+an angle; `tilt_state()` is the **state** the host classified it as, a
+`Tilt`. A `Tilt` is itself an angle, the one where that state begins, so the
+two read alike:
 
 ```python
-if robot.tilt_state() == robot.FLIPPED:
+if robot.tilt_state() == robot.Tilt.FLIPPED:
     print("help!")
-elif robot.tilt_state() == robot.TILTED:
+elif robot.tilt_state() == robot.Tilt.TILTED:
     robot.set_motor(100, 100)        # push back while lifted
 
-if robot.tilt() >= robot.FLIPPED_DEG:   # the same question, asked of the angle
+if robot.tilt() >= robot.Tilt.FLIPPED:   # the same question, asked of the angle
     print("help!")
 ```
 
@@ -128,21 +129,24 @@ student's code and the referee agree on what "flipped" means.
 
 A state is entered at its threshold and left only 10 degrees below it
 (hysteresis), so a reading wobbling around 150 is one flip, not a state
-change every 10 ms. States are what the host last classified, not a fresh
-reading: inside a handler, `tilt_state()` is the state the handler was
-called for.
+change every 10 ms. Between 140 and 150 on the way down,
+`robot.tilt() >= robot.Tilt.FLIPPED` is already `False` while
+`robot.tilt_state() == robot.Tilt.FLIPPED` is still `True`: one asks about
+the angle now, the other about the state. States are what the host last
+classified, not a fresh reading: inside a handler, `tilt_state()` is the
+state the handler was called for.
 
-**The floating-point lint.** `robot.tilt() == robot.FLIPPED_DEG`, or
-`== 180`, is almost never true, the same trap as comparing any float with
-`== 0.0`. A lint flags `==` and `!=` on a float measurement and says so about
-the student's own line: a robot's angle is almost never exactly 180; `>=`
-means "at least this far over", and `tilt_state() == robot.FLIPPED` is the
-exact question. The same lint covers floats generally, so the lesson is
-"measurements are never exact, states are", not a robot special case.
+**The floating-point lint.** `robot.tilt() == degrees(180)` is almost never
+true, the same trap as comparing any float with `== 0.0`. A lint flags `==`
+and `!=` on a measurement and says so about the student's own line: a
+robot's angle is almost never exactly 180; `>=` means "at least this far
+over", and `tilt_state() == robot.Tilt.FLIPPED` is the exact question. The
+same lint covers floats generally, so the lesson is "measurements are never
+exact, states are", not a robot special case.
 
-States are plain ints, as in a C enum: `robot.FLIPPED` is 2 and so is
-`robot.IMMUNE`, so comparing a tilt state with a tag state is a mistake
-Python won't catch. A lint for it waits until a lesson shows the need.
+`Tag` is a plain `Enum`, not an angle, so `robot.Tag.IMMUNE ==
+robot.Tilt.FLIPPED` is `False`; before 2026-12-10 both were the int 2 and
+compared equal.
 
 Later slices (designed in `docs/LOCALIZATION.md`): `robot.position(id)` and `robot.heading()` from the overhead
 camera, `robot.mode()` for handover, a servo for flippers.
@@ -158,9 +162,9 @@ run, in the order they were registered.
 
 ```python
 def tag_changed():
-    if robot.tag_state() == robot.TAGGED:
+    if robot.tag_state() == robot.Tag.TAGGED:
         print("frozen")
-    elif robot.tag_state() == robot.IMMUNE:
+    elif robot.tag_state() == robot.Tag.IMMUNE:
         print("safe for 3 s")
 
 robot.on_tag(tag_changed)
@@ -258,7 +262,7 @@ callbacks it runs a scheduler forever, calling due timers and the `on_`
 handlers whose state changed (built 2026-11-08; `every` measured on the
 board at 99.1 ms for a 100 ms timer). The arbiter, the IR link and the tag
 rules are still to come there: today `set_motor` does nothing and
-`tag_state()` stays FREE.
+`tag_state()` stays `Tag.FREE`.
 
 Pin plan (provisional, checked against the RP2350 datasheet before any
 wiring):

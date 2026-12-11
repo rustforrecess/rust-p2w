@@ -71,22 +71,6 @@ pub struct HostConst {
     pub ty: HostTy,
 }
 
-const fn int_const(name: &'static str, value: i32) -> HostConst {
-    HostConst {
-        name,
-        value: value as f64,
-        ty: HostTy::Int,
-    }
-}
-
-const fn float_const(name: &'static str, value: f64) -> HostConst {
-    HostConst {
-        name,
-        value,
-        ty: HostTy::Float,
-    }
-}
-
 #[derive(Debug)]
 pub struct HostModule {
     pub name: &'static str,
@@ -108,14 +92,15 @@ const fn f(
     }
 }
 
-/// The robot module: plain calls, constants, and two subscriptions.
+/// The robot module's host half: what crosses to the hardware, as scalars.
 ///
-/// A sensor a game cares about has a measurement and a state. `tilt()` is the
-/// measurement, in degrees; `tilt_state()` is the state the host last
-/// classified it as: `LEVEL`, `TILTED` or `FLIPPED`. An `on_` handler runs
-/// whenever its state changes and reads the new state itself, so one rule
-/// covers every event. States are ints compared with `==`; measurements are
-/// floats compared with `>=` against the `_DEG` thresholds.
+/// A program doesn't call the `_` functions: `stdlib/robot.py` wraps them in
+/// what it reads (docs/UNITS.md, step 3): `distance()` a distance from
+/// `_distance_mm`, `tilt()` an angle from `_tilt_deg`, `tilt_state()` a
+/// `Tilt` from `_tilt_code` (0 level, 1 tilted, 2 flipped) and `tag_state()`
+/// a `Tag` from `_tag_code` (0 free, 1 tagged, 2 immune). An `on_` handler
+/// runs whenever its state changes and reads the new state itself, so one
+/// rule covers every event.
 ///
 /// Stand-ins describe a robot alone on a flat floor: nothing in range, no
 /// ring edge, level, free, so a host without hardware never fires a handler.
@@ -129,16 +114,7 @@ pub const ROBOT: HostModule = HostModule {
             0.0,
         ),
         f("stop", &[], HostTy::None, 0.0),
-        f(
-            "read_distance",
-            &[("sensor", HostTy::Int)],
-            HostTy::Int,
-            2000.0,
-        ),
         f("read_line", &[("sensor", HostTy::Int)], HostTy::Bool, 0.0),
-        f("tilt", &[], HostTy::Float, 0.0),
-        f("tilt_state", &[], HostTy::Int, 0.0),
-        f("tag_state", &[], HostTy::Int, 0.0),
         f(
             "on_tilt",
             &[("handler", HostTy::Handler)],
@@ -146,18 +122,23 @@ pub const ROBOT: HostModule = HostModule {
             0.0,
         ),
         f("on_tag", &[("handler", HostTy::Handler)], HostTy::None, 0.0),
+        f(
+            "_distance_mm",
+            &[("sensor", HostTy::Int)],
+            HostTy::Int,
+            2000.0,
+        ),
+        f("_tilt_deg", &[], HostTy::Float, 0.0),
+        f("_tilt_code", &[], HostTy::Int, 0.0),
+        f("_tag_code", &[], HostTy::Int, 0.0),
     ],
-    consts: &[
-        float_const("TILTED_DEG", 30.0),
-        float_const("FLIPPED_DEG", 150.0),
-        int_const("LEVEL", 0),
-        int_const("TILTED", 1),
-        int_const("FLIPPED", 2),
-        int_const("FREE", 0),
-        int_const("TAGGED", 1),
-        int_const("IMMUNE", 2),
-    ],
+    consts: &[],
 };
+
+/// Where the TILTED and FLIPPED states begin, in degrees: `robot.Tilt`'s
+/// angles (stdlib/robot.py; a test keeps the two equal).
+pub const TILTED_DEG: f64 = 30.0;
+pub const FLIPPED_DEG: f64 = 150.0;
 
 /// How far back past a threshold a robot must come before its tilt state
 /// steps back: a reading wobbling around 150 degrees is one flip, not a
@@ -321,26 +302,29 @@ mod tests {
             r#"(import "env" "robot_set_motor" (func $robot_set_motor (param i32) (param i32)))"#
         );
         assert_eq!(
-            ROBOT.func("tilt").unwrap().llvm_declare("robot"),
-            "declare double @p2w_robot_tilt()"
+            ROBOT.func("_tilt_deg").unwrap().llvm_declare("robot"),
+            "declare double @p2w_robot__tilt_deg()"
         );
         assert_eq!(
-            ROBOT.func("read_distance").unwrap().c_stand_in("robot"),
-            "int p2w_robot_read_distance(int sensor) { (void)sensor; return 2000; }"
+            ROBOT.func("_distance_mm").unwrap().c_stand_in("robot"),
+            "int p2w_robot__distance_mm(int sensor) { (void)sensor; return 2000; }"
         );
         assert_eq!(
-            ROBOT.func("tilt").unwrap().c_stand_in("robot"),
-            "double p2w_robot_tilt(void) { return 0.0; }"
+            ROBOT.func("_tilt_deg").unwrap().c_stand_in("robot"),
+            "double p2w_robot__tilt_deg(void) { return 0.0; }"
         );
     }
 
     #[test]
     fn names_cover_functions_and_constants() {
         let names = ROBOT.names();
-        assert!(names.contains(&"tilt") && names.contains(&"FLIPPED"));
-        assert_eq!(ROBOT.constant("FLIPPED_DEG"), Some(150.0));
-        assert_eq!(ROBOT.constant_def("FLIPPED").unwrap().ty, HostTy::Int);
-        assert!(ROBOT.func("FLIPPED").is_none());
+        assert!(names.contains(&"_tilt_deg") && names.contains(&"set_motor"));
+        // The states and thresholds are robot.py's Tilt and Tag now.
+        assert!(ROBOT.consts.is_empty() && ROBOT.constant("FLIPPED_DEG").is_none());
+        assert!(
+            ROBOT.func("tilt").is_none(),
+            "tilt() is robot.py's, an angle"
+        );
     }
 
     #[test]
@@ -370,8 +354,8 @@ mod tests {
             if file == "device/boot.c" {
                 // The board classifies tilt with the table's numbers.
                 for (name, value) in [
-                    ("TILTED_DEG", ROBOT.constant("TILTED_DEG").unwrap()),
-                    ("FLIPPED_DEG", ROBOT.constant("FLIPPED_DEG").unwrap()),
+                    ("TILTED_DEG", TILTED_DEG),
+                    ("FLIPPED_DEG", FLIPPED_DEG),
                     ("HYSTERESIS_DEG", TILT_HYSTERESIS_DEG),
                 ] {
                     assert!(
@@ -379,9 +363,14 @@ mod tests {
                         "boot.c's {name} is not {value:?}"
                     );
                 }
-                for (name, value) in [("LEVEL", 0), ("TILTED", 1), ("FLIPPED", 2)] {
-                    assert_eq!(ROBOT.constant(name), Some(value as f64), "{name}");
-                }
+                // The codes _tilt_code answers: 0, 1, 2, as the simulator's
+                // and as robot.py reads them (modules.rs checks that side).
+                assert!(
+                    text.contains("enum { LEVEL, TILTED, FLIPPED };"),
+                    "boot.c's tilt codes"
+                );
+                use crate::sim::{FLIPPED, LEVEL, TILTED};
+                assert_eq!((LEVEL, TILTED, FLIPPED), (0, 1, 2));
             }
             assert!(
                 text.contains("p2w_host_every"),

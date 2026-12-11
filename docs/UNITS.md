@@ -1,6 +1,6 @@
 # Units as casts — proposal
 
-**Status: partly built (2026-11-21).** `stdlib/units.py` ships distances (mm, cm, m, inches, feet), angles (degrees, radians) and durations (ms, seconds, minutes, hours) on every surface. `stdlib/robot.py` exists (2026-12-10), so `robot` can gain Python-written names. Not yet: the robot module's unit-typed readings, `every(duration)`, division, and the checker's kid messages (step 4). Was: PROPOSAL, not built (2026-11-08).
+**Status: partly built (2026-11-21).** `stdlib/units.py` ships distances (mm, cm, m, inches, feet), angles (degrees, radians) and durations (ms, seconds, minutes, hours) on every surface. Step 3 built 2026-12-10: `robot.distance()` is a distance, `robot.tilt()` an angle, `robot.Tilt` an `AngleEnum` and `robot.Tag` an `Enum`, from `stdlib/robot.py` over the host's scalars; the old int and float names are gone. Not yet: division, and the checker's kid messages (step 4). Was: PROPOSAL, not built (2026-11-08).
 Every "p2w today" claim below was checked by running the program on p2w and
 on CPython 3 the same day.
 
@@ -140,7 +140,7 @@ flag it (below): the runtime alone would hide the mistake.
 
 ### The robot module
 
-- `robot.distance(n)` returns a distance; it replaces `read_distance(n)`.
+- `robot.distance(n)` returns a distance; it replaced `read_distance(n)`.
 - `robot.tilt()` returns an angle.
 - **Tilt states are angles.** `robot.Tilt.FLIPPED` *is* 150 degrees, not a
   label that holds it: anywhere code says `robot.Tilt.FLIPPED` it could say
@@ -166,10 +166,16 @@ flag it (below): the runtime alone would hide the mistake.
   print(robot.tilt_state())        # Tilt.FLIPPED
   ```
 
-  Checked in CPython: `Tilt.FLIPPED == degrees(150)` is `True`, it passes
-  `isinstance(..., Angle)`, it compares with any angle, it prints its name,
-  and `Tilt(150)` looks the member up by angle. The thresholds and the states
-  are one set of names; there is no separate `FLIPPED_DEG`.
+  Built 2026-12-10 and checked on p2w and CPython alike:
+  `Tilt.FLIPPED == degrees(150)` is `True`, it passes
+  `isinstance(..., Angle)`, it compares with any angle and it prints its
+  name. The thresholds and the states are one set of names; there is no
+  separate `FLIPPED_DEG`. For CPython, `AngleEnum` needs `Angle` to take a
+  single value (`unit` and `per` have defaults) and says
+  `__str__ = Enum.__str__` and `__hash__ = Enum.__hash__`, or a member would
+  print as `150.0 degrees` and be unhashable; its repr stays `Angle`'s,
+  `degrees(150.0)`. `Tilt(150)`, a lookup by value, works in CPython but is
+  refused by p2w for every enum so far.
 
   `robot.Tag` (FREE, TAGGED, IMMUNE) is a plain enum: a tag state isn't a
   measurement. So `Tag.IMMUNE == Tilt.FLIPPED` is `False`, and the checker
@@ -234,9 +240,10 @@ inheritance.
 
 The first three, and `Enum`, are general Python features; every program gains from them,
 not just units. The fourth is new: a `robot` module whose Python file ships
-with the compiler. That same file becomes the CPython stub
-(`acornstem/stdlib/robot`), which is currently the obsolete June draft, so
-one file serves both and cannot drift.
+with the compiler. That same file is what CPython imports, so one file
+serves both and cannot drift (`stdlib/robot.py`; the June draft in
+`acornstem/stdlib/robot` was retired on 2026-12-10, so there is one robot
+API).
 
 ## Plan
 
@@ -252,7 +259,9 @@ rest of the language is.
 3. **`Distance` and `Angle` with casts, `robot.Tilt` and `robot.Tag`
    enums**; `robot.distance()` and `robot.tilt()` return the unit types and
    `tilt_state()` / `tag_state()` the enum members. Gate: the examples in this document print
-   the same on p2w and CPython.
+   the same on p2w and CPython. **Built 2026-12-10**: the compiler learned
+   `class E(T, Enum)` and modules that import modules, and splices only
+   what a program reaches, so `capabilities()` stays exact.
 4. **The checker learns the types.** `d < 12`, `inches(12) == 12` and
    `distance + angle` are flagged before running, with the provenance
    ledger's wording ("`d` is a distance because line 3 read the sensor").

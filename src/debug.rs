@@ -6622,20 +6622,20 @@ mod tests {
 
     #[test]
     fn robot_module_steps_with_the_same_stand_ins() {
-        let src = "import robot\nrobot.set_motor(50, -50)\nprint(robot.read_distance(0))\nprint(robot.read_line(1))\nprint(robot.tilt())\nprint(robot.tilt() >= robot.FLIPPED_DEG)\nprint(robot.FLIPPED_DEG)\nprint(robot.tilt_state() == robot.LEVEL)\nprint(robot.FLIPPED)\nprint(robot.tag_state() == robot.FREE)\nrobot.stop()\n";
+        // CPython's output for the same program, with stdlib/ on its path.
+        let src = "import robot\nrobot.set_motor(50, -50)\nprint(robot.distance(0))\nprint(robot.read_line(1))\nprint(robot.tilt())\nprint(robot.tilt() >= robot.Tilt.FLIPPED)\nprint(robot.Tilt.FLIPPED)\nprint(robot.tilt_state() == robot.Tilt.LEVEL)\nprint(robot.tag_state())\nprint(robot.tag_state() == robot.Tag.FREE)\nrobot.stop()\n";
         assert_eq!(
             vm_run(src),
-            "2000\nFalse\n0.0\nFalse\n150.0\nTrue\n2\nTrue\n"
+            "2000.0 mm\nFalse\n0.0 degrees\nFalse\nTilt.FLIPPED\nTrue\nTag.FREE\nTrue\n"
         );
         // Inside a function the atomic evaluator answers too.
-        let src =
-            "import robot\ndef far():\n    return robot.read_distance(0) > 1000\nprint(far())\n";
+        let src = "import robot\nfrom units import mm\ndef far():\n    return robot.distance(0) > mm(1000)\nprint(far())\n";
         assert_eq!(vm_run(src), "True\n");
         // Subscriptions register, at module level and inside a function, and
         // never fire: the debugger has no events.
         assert_eq!(
             vm_run(
-                "import robot\ndef tilt_changed():\n    if robot.tilt_state() == robot.FLIPPED:\n        print(\"help!\")\ndef tag_changed():\n    if robot.tag_state() == robot.TAGGED:\n        print(\"frozen\")\ndef setup():\n    robot.on_tag(tag_changed)\nrobot.on_tilt(tilt_changed)\nsetup()\nprint(\"waiting\")\n"
+                "import robot\ndef tilt_changed():\n    if robot.tilt_state() == robot.Tilt.FLIPPED:\n        print(\"help!\")\ndef tag_changed():\n    if robot.tag_state() == robot.Tag.TAGGED:\n        print(\"frozen\")\ndef setup():\n    robot.on_tag(tag_changed)\nrobot.on_tilt(tilt_changed)\nsetup()\nprint(\"waiting\")\n"
             ),
             "waiting\n"
         );

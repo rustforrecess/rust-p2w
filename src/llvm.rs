@@ -6040,14 +6040,11 @@ mod tests {
         // unboxed and p2w_float boxing happens at the dynamic sink (print).
         let out = ir("x = 3.5\nprint(x)\n");
         assert!(out.contains("declare i32 @p2w_float(double)"), "{out}");
-        let ir = crate::compile_to_llvm_ir("import robot\nrobot.set_motor(50, -50)\nprint(robot.read_distance(0))\nprint(robot.read_line(1))\nprint(robot.tilt())\nprint(robot.tilt() >= robot.FLIPPED_DEG)\nprint(robot.FLIPPED_DEG)\nprint(robot.tilt_state() == robot.LEVEL)\nprint(robot.FLIPPED)\nprint(robot.tag_state() == robot.FREE)\nrobot.stop()\n").unwrap();
+        let ir = crate::compile_to_llvm_ir("import robot\nrobot.set_motor(50, -50)\nprint(robot.distance(0))\nprint(robot.read_line(1))\nprint(robot.tilt())\nprint(robot.tilt() >= robot.Tilt.FLIPPED)\nprint(robot.Tilt.FLIPPED)\nprint(robot.tilt_state() == robot.Tilt.LEVEL)\nprint(robot.tag_state())\nprint(robot.tag_state() == robot.Tag.FREE)\nrobot.stop()\n").unwrap();
         assert!(ir.contains("call void @p2w_robot_set_motor(i32 "), "{ir}");
-        assert!(ir.contains("call double @p2w_robot_tilt()"), "{ir}");
-        assert!(ir.contains("declare i32 @p2w_robot_tag_state()"), "{ir}");
-        assert!(
-            ir.contains("call i32 @p2w_int(i32 2)"),
-            "robot.FLIPPED is the int 2: {ir}"
-        );
+        // robot.py's tilt() reaches the host's _tilt_deg.
+        assert!(ir.contains("call double @p2w_robot__tilt_deg()"), "{ir}");
+        assert!(ir.contains("declare i32 @p2w_robot__tag_code()"), "{ir}");
         // Every bool is widened before p2w_bool, which reads a full i32:
         // an i1 there left stray register bits deciding True or False.
         assert!(!ir.contains("p2w_bool(i1"), "{ir}");

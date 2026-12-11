@@ -93,14 +93,16 @@ fn rename(stmts: &mut [Stmt], map: &BTreeMap<String, String>) {
                     *name = to.clone();
                 }
             }
-            StmtKind::ClassDef { name, base, .. } => {
+            StmtKind::ClassDef {
+                name, base, mixin, ..
+            } => {
                 if let Some(to) = map.get(name.as_str()) {
                     *name = to.clone();
                 }
-                if let Some(b) = base
-                    && let Some(to) = map.get(b.as_str())
-                {
-                    *b = to.clone();
+                for b in [base, mixin].into_iter().flatten() {
+                    if let Some(to) = map.get(b.as_str()) {
+                        *b = to.clone();
+                    }
                 }
             }
             StmtKind::Global(names) => {
@@ -186,12 +188,26 @@ fn rewrite_ref_expr(
         {
             return Err(private(line, module, attr, exported));
         }
-        // `robot.set_motor(...)`: the host's, untouched. So is a name
-        // neither provides: the host reports it, with its did-you-mean.
+        // `robot.set_motor(...)`: the host's, untouched.
+        ExprKind::MethodCall(obj, attr, _) | ExprKind::Attr(obj, attr)
+            if matches!(&obj.kind, ExprKind::Name(n) if n == module)
+                && is_host_name(module, attr) => {}
+        // A name neither the file nor the host has: the host's wording, with
+        // a did-you-mean over everything the module shares (`robot.tlt()`
+        // -> tilt, which is the file's, not the host's).
         ExprKind::MethodCall(obj, attr, _) | ExprKind::Attr(obj, attr)
             if matches!(&obj.kind, ExprKind::Name(n) if n == module)
                 && host_of(module).is_some()
-                && !exported.contains(attr.as_str()) => {}
+                && !exported.contains(attr.as_str()) =>
+        {
+            let shared = shared_names(module, exported);
+            let known: Vec<&str> = shared.iter().map(String::as_str).collect();
+            return Err(
+                CompileError::at(line, format!("{module} has no attribute '{attr}'"))
+                    .with_kind(ErrorKind::Attribute)
+                    .with_fact(crate::error::Fact::missing_part(module, attr, &known)),
+            );
+        }
         ExprKind::MethodCall(obj, attr, args) if matches!(&obj.kind, ExprKind::Name(n) if n == module) =>
         {
             let to = check(attr)?;
@@ -428,11 +444,49 @@ pub fn lower_modules(program: &mut Vec<Stmt>) -> Result<(), CompileError> {
         }
     }
 
-    // 4. The student's own uses of imported names, then splice.
+    // 4. The student's own uses of imported names, then splice what they
+    //    reach.
     rename_uses_only(program, &student_map);
+    prune_unreached(&mut spliced, program);
     spliced.append(program);
     *program = spliced;
     Ok(())
+}
+
+/// Drop the spliced functions and classes nothing reaches: not the program,
+/// not a statement of a module that always runs, not another kept
+/// definition. Repeated until nothing more goes. Besides the size, this is
+/// what keeps `capabilities()` exact: robot.py's `tilt()` calls the host's
+/// `_tilt_deg`, and a program that never asks for the tilt must not import
+/// it.
+fn prune_unreached(spliced: &mut Vec<Stmt>, program: &[Stmt]) {
+    fn defined(s: &Stmt) -> Option<&str> {
+        match &s.kind {
+            StmtKind::Def { name, .. } | StmtKind::ClassDef { name, .. } => Some(name),
+            _ => None,
+        }
+    }
+    loop {
+        let dead: Vec<usize> = (0..spliced.len())
+            .filter(|&i| {
+                defined(&spliced[i]).is_some_and(|name| {
+                    !uses(program, name)
+                        && !spliced
+                            .iter()
+                            .enumerate()
+                            .any(|(j, s)| j != i && uses(std::slice::from_ref(s), name))
+                })
+            })
+            .collect();
+        if dead.is_empty() {
+            return;
+        }
+        let mut i = 0;
+        spliced.retain(|_| {
+            i += 1;
+            !dead.contains(&(i - 1))
+        });
+    }
 }
 
 /// Parse `module`'s file (host stand-ins and docstring dropped), first
@@ -461,8 +515,9 @@ fn load_module(
     let tokens = crate::lexer::lex(src)?;
     let mut stmts = crate::parser::parse(&tokens)?;
     stmts.retain(|s| !defines_host_name(module, s));
-    // A module's docstring is an expression statement; drop it.
-    stmts.retain(|s| !matches!(&s.kind, StmtKind::Expr(e) if matches!(e.kind, ExprKind::Str(_))));
+    // Its docstrings (the module's, its functions' and classes') are
+    // expression statements; drop them, as the program's own already are.
+    crate::hoist::drop_docstrings(&mut stmts);
     stack.push(module.to_string());
     for s in &stmts {
         if let StmtKind::Import(names) = &s.kind {
@@ -545,10 +600,12 @@ fn rename_uses_only(stmts: &mut [Stmt], map: &BTreeMap<String, String>) {
         return;
     }
     for s in stmts.iter_mut() {
-        if let StmtKind::ClassDef { base: Some(b), .. } = &mut s.kind
-            && let Some(to) = map.get(b.as_str())
-        {
-            *b = to.clone();
+        if let StmtKind::ClassDef { base, mixin, .. } = &mut s.kind {
+            for b in [base, mixin].into_iter().flatten() {
+                if let Some(to) = map.get(b.as_str()) {
+                    *b = to.clone();
+                }
+            }
         }
         crate::hoist::stmt_exprs_mut(s, &mut |e| rename_expr(e, map));
         crate::hoist::child_blocks_mut(s, &mut |b| rename_uses_only(b, map));
@@ -876,8 +933,8 @@ fn first_use(stmts: &[Stmt], name: &str) -> Option<usize> {
         if found.is_some() {
             break;
         }
-        if let StmtKind::ClassDef { base: Some(b), .. } = &s.kind
-            && b == name
+        if let StmtKind::ClassDef { base, mixin, .. } = &s.kind
+            && [base, mixin].into_iter().flatten().any(|b| b == name)
         {
             return Some(s.line);
         }
@@ -1117,27 +1174,49 @@ mod tests {
             };
             assert_eq!(body, want, "body of {}", f.name);
         }
-        for c in ROBOT.consts {
-            let line = format!("{} = {}", c.name, literal(c.ty, c.value));
+        assert!(
+            ROBOT.consts.is_empty(),
+            "robot's named values are Tilt and Tag"
+        );
+        // A `_` function in the file is the host's: a Python helper there
+        // would be dropped by the splicer for having a host name, or
+        // shadow one.
+        for l in lines.iter().filter(|l| l.starts_with("def _")) {
+            let name = &l[4..l.find('(').unwrap()];
+            assert!(
+                ROBOT.func(name).is_some(),
+                "robot.py's {name} isn't the host's"
+            );
+        }
+        // The codes the host answers (0, 1, 2: src/sim.rs, device/boot.c)
+        // become members in this order.
+        let text = src.replace("\r\n", "\n");
+        for want in [
+            "    if code == 2:\n        return Tilt.FLIPPED\n    if code == 1:\n        return Tilt.TILTED\n    return Tilt.LEVEL",
+            "    if code == 2:\n        return Tag.IMMUNE\n    if code == 1:\n        return Tag.TAGGED\n    return Tag.FREE",
+        ] {
+            assert!(text.contains(want), "robot.py lacks:\n{want}");
+        }
+        assert_eq!(
+            (crate::sim::FREE, crate::sim::TAGGED, crate::sim::IMMUNE),
+            (0, 1, 2)
+        );
+        // Tilt's states begin where the host classifies them.
+        for (member, deg) in [
+            ("LEVEL", 0.0),
+            ("TILTED", crate::hostmod::TILTED_DEG),
+            ("FLIPPED", crate::hostmod::FLIPPED_DEG),
+        ] {
+            let line = format!("    {member} = {}", deg as i64);
             assert!(lines.contains(&line.as_str()), "robot.py lacks `{line}`");
         }
-        // And nothing else at the top level, until a Python-only name is
-        // meant (it would be spliced, and this count says so).
-        let defs = lines.iter().filter(|l| l.starts_with("def ")).count();
-        let consts = lines
-            .iter()
-            .filter(|l| {
-                l.split_once(" = ")
-                    .is_some_and(|(n, _)| n.chars().all(|c| c.is_ascii_uppercase() || c == '_'))
-            })
-            .count();
-        assert_eq!((defs, consts), (ROBOT.fns.len(), ROBOT.consts.len()));
     }
 
     #[test]
     fn robot_programs_keep_the_host_path() {
         for src in [
-            "import robot\nrobot.set_motor(50, 50)\nprint(robot.read_distance(0), robot.TILTED_DEG)\n",
+            "import robot\nrobot.set_motor(50, 50)\nprint(robot.distance(0), robot.Tilt.TILTED)\n",
+            "from robot import distance, Tilt\nprint(distance(0), Tilt.FLIPPED)\n",
             "import robot\ndef hit():\n    print(robot.tag_state())\nrobot.on_tag(hit)\n",
             "import robot as r\nr.stop()\n",
         ] {
@@ -1148,6 +1227,17 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("robot has no attribute 'fly'"), "{err}");
+        let err = crate::compile_to_wat("import robot\nprint(robot._tilt_deg())\n")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("`robot._tilt_deg` belongs to robot itself"),
+            "{err}"
+        );
+        assert!(
+            err.contains("distance") && !err.contains("_tag_code"),
+            "{err}"
+        );
         // Still refused, as before robot.py existed: the names stay with
         // the module.
         let err = crate::compile_to_wat("from robot import set_motor\nset_motor(1, 2)\n")

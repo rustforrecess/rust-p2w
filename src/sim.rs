@@ -119,7 +119,7 @@ pub struct IrFrame {
 /// Where a robot stands under the tag rules.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct TagTrack {
-    /// `FREE`, `TAGGED` or `IMMUNE`: what `robot.tag_state()` answers.
+    /// `FREE`, `TAGGED` or `IMMUNE`: the code `robot.tag_state()` reads.
     pub state: i32,
     /// Who pinned it, while `TAGGED`.
     pub by: usize,
@@ -294,7 +294,7 @@ impl Arena {
         Ok(())
     }
 
-    /// `robot.read_distance(n)`: millimetres from the robot's front to the
+    /// `robot.distance(n)`, in millimetres: from the robot's front to the
     /// nearest other robot straight ahead, or the sensor's range if none.
     pub fn read_distance(&self, id: usize, sensor: i64) -> Result<f64, SimError> {
         let me = self.robot(id)?;
@@ -344,12 +344,13 @@ impl Arena {
         Ok(())
     }
 
-    /// `robot.tag_state()`: `FREE`, `TAGGED` or `IMMUNE`, from the tag rules.
+    /// The code behind `robot.tag_state()`: `FREE`, `TAGGED` or `IMMUNE`,
+    /// from the tag rules.
     pub fn tag_state(&self, id: usize) -> Result<i32, SimError> {
         self.robot(id).map(|r| r.tag.state)
     }
 
-    /// `robot.tilt()`: a flat world never tips, so robots read level until a
+    /// `robot.tilt()`, in degrees: a flat world never tips, so robots read level until a
     /// game sets otherwise.
     pub fn tilt(&self, id: usize) -> Result<f64, SimError> {
         self.robot(id).map(|_| 0.0)
@@ -653,24 +654,24 @@ pub enum Topic {
     Tag,
 }
 
-/// `robot.LEVEL`, `robot.TILTED`, `robot.FLIPPED`.
+/// The codes the host answers for `robot.Tilt.LEVEL`, `.TILTED`, `.FLIPPED`
+/// (stdlib/robot.py turns each into its member).
 pub const LEVEL: i32 = 0;
 pub const TILTED: i32 = 1;
 pub const FLIPPED: i32 = 2;
-/// `robot.FREE`, `robot.TAGGED`, `robot.IMMUNE`: the tag rules' states.
+/// The codes for `robot.Tag.FREE`, `.TAGGED`, `.IMMUNE`: the tag rules' states.
 pub const FREE: i32 = 0;
 pub const TAGGED: i32 = 1;
 pub const IMMUNE: i32 = 2;
 
 /// The tilt state after `previous`, given a reading in degrees. A state is
-/// entered at its threshold (`robot.TILTED_DEG`, `robot.FLIPPED_DEG`) and
+/// entered at its threshold (`robot.Tilt.TILTED`, `robot.Tilt.FLIPPED`) and
 /// left only once the reading is `TILT_HYSTERESIS_DEG` back below it, so a
 /// noisy reading near a threshold doesn't flicker between states.
 pub fn next_tilt_state(previous: i32, deg: f64) -> i32 {
-    let robot = &crate::hostmod::ROBOT;
     let threshold = |state: i32| match state {
-        TILTED => robot.constant("TILTED_DEG").unwrap_or(30.0),
-        _ => robot.constant("FLIPPED_DEG").unwrap_or(150.0),
+        TILTED => crate::hostmod::TILTED_DEG,
+        _ => crate::hostmod::FLIPPED_DEG,
     };
     let mut s = previous.clamp(LEVEL, FLIPPED);
     while s < FLIPPED && deg >= threshold(s + 1) {
@@ -700,12 +701,12 @@ impl Subscriptions {
         self.entries.push((topic, id));
     }
 
-    /// `robot.tilt_state()`.
+    /// The code behind `robot.tilt_state()`.
     pub fn tilt_state(&self) -> i32 {
         self.tilt
     }
 
-    /// `robot.tag_state()`.
+    /// The code behind `robot.tag_state()`.
     pub fn tag_state(&self) -> i32 {
         self.tag
     }

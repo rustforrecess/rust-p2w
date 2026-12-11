@@ -347,23 +347,38 @@ fn read_temperature_is_a_float_from_the_host() {
 }
 
 /// The robot module with nothing attached: every call reaches the host and
-/// the stand-ins come back, boxed to the right Python types.
+/// the stand-ins come back, wrapped by stdlib/robot.py in their units and
+/// states. The expected text is CPython's, with stdlib/ on its path.
 #[test]
 fn robot_module_reaches_the_host() {
-    let src = "import robot\nrobot.set_motor(50, -50)\nprint(robot.read_distance(0))\nprint(robot.read_line(1))\nprint(robot.tilt())\nprint(robot.tilt() >= robot.FLIPPED_DEG)\nprint(robot.FLIPPED_DEG)\nprint(robot.tilt_state() == robot.LEVEL)\nprint(robot.FLIPPED)\nprint(robot.tag_state() == robot.FREE)\nrobot.stop()\n";
-    assert_eq!(run(src), "2000\nFalse\n0.0\nFalse\n150.0\nTrue\n2\nTrue\n");
+    let src = "import robot\nrobot.set_motor(50, -50)\nprint(robot.distance(0))\nprint(robot.read_line(1))\nprint(robot.tilt())\nprint(robot.tilt() >= robot.Tilt.FLIPPED)\nprint(robot.Tilt.FLIPPED)\nprint(robot.tilt_state() == robot.Tilt.LEVEL)\nprint(robot.tag_state())\nprint(robot.tag_state() == robot.Tag.FREE)\nrobot.stop()\n";
+    assert_eq!(
+        run(src),
+        "2000.0 mm\nFalse\n0.0 degrees\nFalse\nTilt.FLIPPED\nTrue\nTag.FREE\nTrue\n"
+    );
     let wat = rust_p2w::compile_to_wat(src).unwrap();
     let caps = rust_p2w::capabilities(&wat);
     for name in [
         "robot_set_motor",
-        "robot_read_distance",
-        "robot_tilt",
+        "robot__distance_mm",
+        "robot__tilt_deg",
         "robot_stop",
     ] {
         assert!(caps.contains(&name.to_string()), "{caps:?}");
     }
     // Only what the program calls is imported.
     assert!(!caps.contains(&"robot_on_tilt".to_string()), "{caps:?}");
+    // Including through robot.py: a program that only stops reaches no
+    // sensor, though the file's wrappers call them.
+    let caps =
+        rust_p2w::capabilities(&rust_p2w::compile_to_wat("import robot\nrobot.stop()\n").unwrap());
+    assert_eq!(
+        caps.iter()
+            .filter(|c| c.starts_with("robot"))
+            .collect::<Vec<_>>(),
+        ["robot_stop"],
+        "{caps:?}"
+    );
 }
 
 #[test]
@@ -372,9 +387,13 @@ fn robot_module_errors_name_the_students_own_words() {
     assert!(err.contains("robot has no attribute 'speed'"), "{err}");
     let err = rust_p2w::compile_to_wat("import robot\nrobot.set_motor(5)\n").unwrap_err();
     assert!(err.contains("takes 2 argument(s), got 1"), "{err}");
-    let err = rust_p2w::try_compile("import robot\nprint(robot.FLIPED)\n").unwrap_err();
-    assert!(err.kid_report().contains("FLIPPED"), "{}", err.kid_report());
-    let err = rust_p2w::compile_to_wat("from robot import tilt\n").unwrap_err();
+    // A misspelling is matched against everything robot shares, the
+    // Python-written names included.
+    let err = rust_p2w::try_compile("import robot\nprint(robot.tlt())\n").unwrap_err();
+    assert!(err.kid_report().contains("tilt"), "{}", err.kid_report());
+    let err = rust_p2w::try_compile("import robot\nprint(robot.Tlit.FLIPPED)\n").unwrap_err();
+    assert!(err.kid_report().contains("Tilt"), "{}", err.kid_report());
+    let err = rust_p2w::compile_to_wat("from robot import set_motor\n").unwrap_err();
     assert!(err.contains("write `import robot`"), "{err}");
     let err = rust_p2w::compile_to_wat("import robut\n").unwrap_err();
     assert!(err.contains("math, random and robot"), "{err}");

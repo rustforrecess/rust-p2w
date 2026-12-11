@@ -60,7 +60,7 @@ Full fractional `**` and math.exp/log/log2/log10/pow, correctly rounded: src/crm
 | `2 ** -1.5` | value | `0.3535533905932738` |
 | `math.exp(1.0)` | value | `2.718281828459045` |
 | `read_temperature() [simulated]` | value | `21.0` |
-| `robot module [stand-ins]` | value | `2000 ⏎ False ⏎ 0.0 ⏎ False ⏎ 150.0 ⏎ True ⏎ 2 ⏎ True` |
+| `robot module [stand-ins]` | value | `2000.0 mm ⏎ False ⏎ 0.0 degrees ⏎ False ⏎ Tilt.FLIPPED ⏎ True ⏎ Tag.FREE ⏎ True` |
 | `robot.on_tilt / on_tag [no events without hardware]` | value | `waiting` |
 | `random.randint(1, 6) [seed 42]` | value | `2` |
 | `math.log(10.0)` | value | `2.302585092994046` |
@@ -163,7 +163,7 @@ The kinds are resolved at compile time (a built-in type, a class the program def
 | `ms(minutes(10))` | value | `600000.0 ms` |
 | `seconds(0.05) == ms(50)` | value | `True` |
 | `minutes(hours(1.5))` | value | `90.0 minutes` |
-| `from units import yards` | compile error | `line 1: units has no `yards` you can import. It has: Angle, Distance, Duration, cm, degrees, feet, hours, inches, m, minutes, mm, ms, radians, seconds` |
+| `from units import yards` | compile error | `line 1: units has no `yards` you can import. It has: Angle, AngleEnum, Distance, Duration, cm, degrees, feet, hours, inches, m, minutes, mm, ms, radians, second…` |
 
 ## Docstrings and multi-line text
 

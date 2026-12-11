@@ -1363,16 +1363,11 @@ mod tests {
     /// reach them like any builtin.
     #[test]
     fn robot_calls_are_typed_from_the_host_table() {
-        let f = findings("import robot\nx: str = robot.tilt()\n");
+        // (robot.tilt() and robot.distance() are robot.py's Python, an angle
+        // and a distance; typing them is docs/UNITS.md step 4.)
+        let f = findings("import robot\nx: str = robot.read_line(0)\n");
         assert_eq!(f.len(), 1, "{f:?}");
         assert_eq!(f[0].code, "type.annotation-contradicted");
-        assert!(
-            f[0].message.contains("a decimal number"),
-            "{}",
-            f[0].message
-        );
-        let f = findings("import robot\ns: str = robot.FLIPPED\n");
-        assert!(f[0].message.contains("a whole number"), "{f:?}");
         let f = findings("import robot\nspeed = input()\nrobot.set_motor(speed, 50)\n");
         assert_eq!(f.len(), 1, "{f:?}");
         assert!(
@@ -1384,13 +1379,11 @@ mod tests {
         assert!(f[0].message.contains("line 2"), "{}", f[0].message);
         // Numbers of any kind are fine, and so is everything the table types.
         assert!(
-            findings(
-                "import robot\nrobot.set_motor(50.5, True)\nt: float = robot.tilt()\nd: int = robot.read_distance(0)\nok: bool = robot.read_line(1)\ns: int = robot.tilt_state()\n"
-            )
-            .is_empty()
+            findings("import robot\nrobot.set_motor(50.5, True)\nok: bool = robot.read_line(1)\n")
+                .is_empty()
         );
         // A variable named like the module is the variable.
-        assert!(findings("robot = 3\nx: str = robot.tilt()\n").is_empty());
+        assert!(findings("robot = 3\nx: str = robot.read_line(0)\n").is_empty());
     }
 
     #[test]
