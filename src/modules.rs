@@ -180,6 +180,12 @@ fn rewrite_ref_expr(
         }
     };
     match &mut e.kind {
+        // `robot._tilt_deg()`: the module's own, under the names it shares.
+        ExprKind::MethodCall(obj, attr, _) | ExprKind::Attr(obj, attr)
+            if matches!(&obj.kind, ExprKind::Name(n) if n == module) && attr.starts_with('_') =>
+        {
+            return Err(private(line, module, attr, exported));
+        }
         // `robot.set_motor(...)`: the host's, untouched. So is a name
         // neither provides: the host reports it, with its did-you-mean.
         ExprKind::MethodCall(obj, attr, _) | ExprKind::Attr(obj, attr)
@@ -199,6 +205,32 @@ fn rewrite_ref_expr(
         _ => {}
     }
     Ok(())
+}
+
+/// The names a program can use from `module`: the file's and, for a host
+/// module, the host table's public ones.
+fn shared_names(module: &str, exported: &BTreeSet<String>) -> Vec<String> {
+    let mut list: Vec<String> = exported.iter().cloned().collect();
+    if let Some(h) = host_of(module) {
+        list.extend(h.fns.iter().map(|f| f.name.to_string()));
+        list.extend(h.consts.iter().map(|c| c.name.to_string()));
+    }
+    list.retain(|n| !n.starts_with('_'));
+    list.sort_unstable();
+    list.dedup();
+    list
+}
+
+fn private(line: usize, module: &str, name: &str, exported: &BTreeSet<String>) -> CompileError {
+    CompileError::at(
+        line,
+        format!(
+            "`{module}.{name}` belongs to {module} itself (its name starts with `_`). \
+             A program uses the names {module} shares: {}",
+            shared_names(module, exported).join(", ")
+        ),
+    )
+    .with_kind(ErrorKind::Attribute)
 }
 
 fn missing(line: usize, module: &str, name: &str, exported: &BTreeSet<String>) -> CompileError {
@@ -256,6 +288,9 @@ pub fn lower_modules(program: &mut Vec<Stmt>) -> Result<(), CompileError> {
                 if source_of(module).is_none() {
                     continue;
                 }
+                if let Some(x) = name.filter(|x| x.starts_with('_')) {
+                    return Err(private(s.line, module, x, &BTreeSet::new()));
+                }
                 if name.is_some_and(|x| is_host_name(module, x)) {
                     continue; // `from robot import set_motor`: the host's
                 }
@@ -307,32 +342,58 @@ pub fn lower_modules(program: &mut Vec<Stmt>) -> Result<(), CompileError> {
         return Ok(());
     }
 
-    // 2. Parse each used module and rename its top-level names.
-    let mut spliced: Vec<Stmt> = Vec::new();
-    let mut student_map: BTreeMap<String, String> = BTreeMap::new();
-    let mut bound = Vec::new();
-    bound_names(program, &mut bound);
+    // 2. Load each used module and the modules it imports, dependencies
+    //    first; splice each once, its top-level names renamed `module.name`.
+    let mut order: Vec<String> = Vec::new();
+    let mut loaded: BTreeMap<String, Vec<Stmt>> = BTreeMap::new();
     for module in &used {
-        let src = source_of(module).expect("checked above");
-        let tokens = crate::lexer::lex(src)?;
-        let mut stmts = crate::parser::parse(&tokens)?;
-        stmts.retain(|s| !defines_host_name(module, s));
+        load_module(module, &mut Vec::new(), &mut order, &mut loaded)?;
+    }
+    let mut spliced: Vec<Stmt> = Vec::new();
+    let mut exports: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for module in &order {
+        let mut stmts = loaded.remove(module).expect("loaded in order");
+        let (deps_plain, deps_from) = take_module_imports(&mut stmts);
         let names = top_level_names(&stmts);
         let map: BTreeMap<String, String> = names
             .iter()
             .map(|n| (n.clone(), format!("{module}.{n}")))
             .collect();
         rename(&mut stmts, &map);
-        // A module's docstring is an expression statement; drop it.
-        stmts.retain(
-            |s| !matches!(&s.kind, StmtKind::Expr(e) if matches!(e.kind, ExprKind::Str(_))),
-        );
+        for d in &deps_plain {
+            rewrite_module_refs(&mut stmts, d, &exports[d])?;
+        }
+        let mut dep_map: BTreeMap<String, String> = BTreeMap::new();
+        for (d, x, line) in &deps_from {
+            if !exports[d].contains(x) {
+                return Err(missing(*line, d, x, &exports[d]));
+            }
+            dep_map.insert(x.clone(), format!("{d}.{x}"));
+        }
+        rename_uses_only(&mut stmts, &dep_map);
+        if host_of(module).is_some() {
+            // The file calls its host functions by their bare names; they are
+            // the host's (`robot._tilt_deg()`), reached through the import.
+            host_refs(&mut stmts, module);
+            spliced.push(Stmt {
+                kind: StmtKind::Import(vec![module.clone()]),
+                line: 1,
+                span: (0, 0),
+            });
+        }
         spliced.extend(stmts);
-        let exported: BTreeSet<String> = names
-            .iter()
-            .filter(|n| !n.starts_with('_'))
-            .cloned()
-            .collect();
+        exports.insert(
+            module.clone(),
+            names.into_iter().filter(|n| !n.starts_with('_')).collect(),
+        );
+    }
+
+    // 3. What the student program takes from its own imports.
+    let mut student_map: BTreeMap<String, String> = BTreeMap::new();
+    let mut bound = Vec::new();
+    bound_names(program, &mut bound);
+    for module in &used {
+        let exported = &exports[module];
         if plain.contains(module) {
             if (host_of(module).is_none() || !exported.is_empty())
                 && let Some((_, line)) = bound.iter().find(|(n, _)| n == module)
@@ -343,7 +404,7 @@ pub fn lower_modules(program: &mut Vec<Stmt>) -> Result<(), CompileError> {
                 )
                 .with_kind(ErrorKind::NotSupported));
             }
-            rewrite_module_refs(program, module, &exported)?;
+            rewrite_module_refs(program, module, exported)?;
         }
         for (name, line) in from.get(module).map(Vec::as_slice).unwrap_or(&[]) {
             if name == "*" {
@@ -354,7 +415,7 @@ pub fn lower_modules(program: &mut Vec<Stmt>) -> Result<(), CompileError> {
                 .with_kind(ErrorKind::NotSupported));
             }
             if !exported.contains(name) {
-                return Err(missing(*line, module, name, &exported));
+                return Err(missing(*line, module, name, exported));
             }
             if let Some((_, l)) = bound.iter().find(|(n, _)| n == name) {
                 return Err(CompileError::at(
@@ -367,11 +428,114 @@ pub fn lower_modules(program: &mut Vec<Stmt>) -> Result<(), CompileError> {
         }
     }
 
-    // 3. The student's own uses of imported names, then splice.
+    // 4. The student's own uses of imported names, then splice.
     rename_uses_only(program, &student_map);
     spliced.append(program);
     *program = spliced;
     Ok(())
+}
+
+/// Parse `module`'s file (host stand-ins and docstring dropped), first
+/// loading the Python-written modules it imports, so `order` lists every
+/// module after the ones it needs.
+fn load_module(
+    module: &str,
+    stack: &mut Vec<String>,
+    order: &mut Vec<String>,
+    loaded: &mut BTreeMap<String, Vec<Stmt>>,
+) -> Result<(), CompileError> {
+    if order.iter().any(|m| m == module) {
+        return Ok(());
+    }
+    if stack.iter().any(|m| m == module) {
+        return Err(CompileError::at(
+            1,
+            format!(
+                "the modules {} import each other in a circle",
+                stack.join(" -> ") + " -> " + module
+            ),
+        )
+        .with_kind(ErrorKind::Import));
+    }
+    let src = source_of(module).expect("a Python-written module");
+    let tokens = crate::lexer::lex(src)?;
+    let mut stmts = crate::parser::parse(&tokens)?;
+    stmts.retain(|s| !defines_host_name(module, s));
+    // A module's docstring is an expression statement; drop it.
+    stmts.retain(|s| !matches!(&s.kind, StmtKind::Expr(e) if matches!(e.kind, ExprKind::Str(_))));
+    stack.push(module.to_string());
+    for s in &stmts {
+        if let StmtKind::Import(names) = &s.kind {
+            for n in names {
+                let d = n.split_once(':').map_or(n.as_str(), |(m, _)| m);
+                if source_of(d).is_some() {
+                    load_module(d, stack, order, loaded)?;
+                }
+            }
+        }
+    }
+    stack.pop();
+    loaded.insert(module.to_string(), stmts);
+    order.push(module.to_string());
+    Ok(())
+}
+
+/// Take a module file's own imports of Python-written modules out of it:
+/// the plain ones (`import units`) and the from-imports
+/// (`from units import degrees`, as (module, name, line)). Others, such as
+/// `from enum import Enum`, stay for later passes.
+#[allow(clippy::type_complexity)]
+fn take_module_imports(stmts: &mut Vec<Stmt>) -> (BTreeSet<String>, Vec<(String, String, usize)>) {
+    let mut plain = BTreeSet::new();
+    let mut from = Vec::new();
+    for s in stmts.iter_mut() {
+        if let StmtKind::Import(names) = &mut s.kind {
+            for n in names.iter() {
+                match n.split_once(':') {
+                    Some((m, x)) if source_of(m).is_some() => {
+                        from.push((m.to_string(), x.to_string(), s.line))
+                    }
+                    None if source_of(n).is_some() => {
+                        plain.insert(n.clone());
+                    }
+                    _ => {}
+                }
+            }
+            names.retain(|n| source_of(n.split_once(':').map_or(n.as_str(), |(m, _)| m)).is_none());
+        }
+    }
+    stmts.retain(|s| !matches!(&s.kind, StmtKind::Import(names) if names.is_empty()));
+    (plain, from)
+}
+
+/// In a host module's own file: a bare host name becomes the host
+/// reference, `_tilt_deg()` -> `robot._tilt_deg()`.
+fn host_refs(stmts: &mut [Stmt], module: &str) {
+    fn expr(e: &mut Expr, module: &str) {
+        crate::fnval::each_child_expr_mut(e, &mut |c| expr(c, module));
+        let line = e.line;
+        let qualify = || Expr {
+            kind: ExprKind::Name(module.to_string()),
+            line,
+            span: (0, 0),
+            full_span: (0, 0),
+        };
+        match &mut e.kind {
+            ExprKind::Call(n, args) if is_host_name(module, n) => {
+                let (n, args) = (n.clone(), std::mem::take(args));
+                e.kind = ExprKind::MethodCall(Box::new(qualify()), n, args);
+            }
+            ExprKind::Name(n) if is_host_name(module, n) => {
+                let n = n.clone();
+                e.kind = ExprKind::Attr(Box::new(qualify()), n);
+            }
+            _ => {}
+        }
+    }
+    for s in stmts.iter_mut() {
+        crate::hoist::stmt_exprs_mut(s, &mut |e| expr(e, module));
+        crate::hoist::child_blocks_mut(s, &mut |b| host_refs(b, module));
+    }
 }
 
 /// Like `rename`, but only uses (names, calls, class bases): the student
@@ -993,6 +1157,16 @@ mod tests {
     }
 
     #[test]
+    fn a_modules_underscore_names_are_its_own() {
+        let err = |src: &str| crate::compile_to_wat(src).unwrap_err().to_string();
+        let e = err("import units\nprint(units._PI)\n");
+        assert!(e.contains("`units._PI` belongs to units itself"), "{e}");
+        assert!(e.contains("degrees") && !e.contains("_angle"), "{e}");
+        let e = err("from units import _angle\n");
+        assert!(e.contains("`units._angle` belongs to units itself"), "{e}");
+    }
+
+    #[test]
     fn a_module_class_shows_its_own_name() {
         // CPython's __name__ (`Angle`), not the spliced `units.Angle`.
         assert_eq!(super::display_name("units.Angle"), "Angle");
@@ -1013,7 +1187,10 @@ mod tests {
         let e = crate::compile_to_wat("from units import _distance\n")
             .unwrap_err()
             .to_string();
-        assert!(e.contains("units has no `_distance`"), "{e}");
+        assert!(
+            e.contains("`units._distance` belongs to units itself"),
+            "{e}"
+        );
         let e = crate::compile_to_wat("from units import yards\n")
             .unwrap_err()
             .to_string();
