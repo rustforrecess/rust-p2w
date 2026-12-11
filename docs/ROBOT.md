@@ -250,6 +250,51 @@ back is a game choice, made above this layer. Every `Tagged` and `Released`
 event names who pinned whom and for how long, so a game can score a pin by
 its hold time.
 
+### What a program sees: one shape for every link (design, 2026-12-10)
+
+Not built. A program reaches a transport as a **link**: an object with the
+same three members whatever carries it, so a class written for one link
+works with any (`Team(robot.ir)`, later `Team(robot.ble)`):
+
+```python
+link.send(data)            # put a message on this link
+link.on_message(handler)   # handler runs when a message arrives
+link.message()             # the latest message, read inside the handler
+```
+
+- **`robot.ir`** is the first link: the beam, to whoever is in front. IR
+  gets its own link because its physics is the point: a beam is directional
+  and line-of-sight, so "who is in front of me" is why a game uses it.
+- **Later links** keep the shape: `robot.ble`, and named channels such as
+  `robot.link("team")`, where the system picks how a message travels
+  (Shuttle's "one session, many transports"). A named channel is ROS's
+  topic; it is another link, not a second API.
+- **The handler takes no arguments** and reads the new value itself, the
+  rule every `on_` handler follows (`on_tilt` and `tilt_state()`).
+- **The tag stays the referee's.** `tag_state()` is computed by the tag
+  rules in the firmware and the simulator, on top of the same IR link. A
+  program can read the link but not run the rule, or it could decide it
+  was never tagged.
+
+**Why these names.** Across industries the noun is *message* (ROS, MQTT, the
+web's `message` event, CAN, Kafka, Erlang) and the verb where you hold a
+link is *send* (sockets, CAN, WebSocket, WebRTC data channels, ZeroMQ).
+Topic systems say *publish/subscribe* (ROS, MQTT, NATS) for the same act
+addressed to a topic. A program can't block (the browser can't), so
+receiving is a callback, and the common callback name is `on_message`
+(MQTT's paho client, the web's `onmessage`). One shape, not one per domain.
+
+**Overlays, not a second API.** A domain's own words are shown over the one
+shape: a ROS lesson says publishing is `send` on a topic link, an MQTT or
+web lesson maps `on_message` straight across. That can be lesson text or an
+IDE projection, the way `∩∪` set notation is shown over plain ASCII; the
+code underneath stays `send` / `on_message`.
+
+**Open, for the group discussion:** whether student code controls its own
+emitter (`robot.ir.send` waits on it; a receive-only `robot.ir` with
+`on_message` and `message()` can come first), and the frame length (short
+MAC frames or longer signed ones), which decides what `send()` accepts.
+
 ## Two hosts
 
 **Browser simulator.** A 2D arena with robots, the same arbiter, and its own
