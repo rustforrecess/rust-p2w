@@ -1,0 +1,223 @@
+# Proving p2w functions in Lean — proposal
+
+**Status: PROPOSAL, not built (2026-12-11).** Every Lean example and every
+fact about Lean below was checked by running it in Lean 4.36.0; every fact
+about p2w by running p2w; every fact about Python by running CPython.
+
+## The proposal in one paragraph
+
+A student's Python function is translated into a Lean 4 `def`, shown beside
+the Python. The student states a `theorem` about it and proves it with a
+small set of Lean tactics, seeing Lean's own goal state after every step.
+Real Lean is the oracle: everything we generate must compile in it, and the
+in-browser checker must accept exactly what it accepts. The vocabulary is
+Lean's, a reduced set of it, so what a student learns is what the industry
+tool uses.
+
+## What a student sees
+
+The Python, unchanged:
+
+```python
+def clamp(x: int, lo: int, hi: int) -> int:
+    if x < lo:
+        return lo
+    if x > hi:
+        return hi
+    return x
+```
+
+The translation, beside it, and the student's theorem and proof:
+
+```lean
+def clamp (x lo hi : Int) : Int :=
+  if x < lo then lo
+  else if x > hi then hi
+  else x
+
+theorem clamp_between (x lo hi : Int) (h : lo ≤ hi) :
+    lo ≤ clamp x lo hi ∧ clamp x lo hi ≤ hi := by
+  unfold clamp
+  split
+  · omega
+  · split
+    · omega
+    · omega
+```
+
+With the cursor on the first `omega`, the goal state, as Lean prints it:
+
+```
+case isTrue
+x lo hi : Int
+h : lo ≤ hi
+h✝ : x < lo
+⊢ lo ≤ lo ∧ lo ≤ hi
+```
+
+Hypotheses above the line, the goal below it. Each tactic changes the goal
+state; the sequence of goal states is the proof, step by step.
+
+## The translation (first slice)
+
+| Python | Lean | Note |
+|---|---|---|
+| `def f(x: int, y: int) -> int:` | `def f (x y : Int) : Int :=` | parameters and the result must be annotated `int` |
+| `if c: … elif d: … else: …` with `return` in every branch | `if c then … else if d then … else …` | an `if` without `else` falls through to the code after it |
+| `+`, `-`, `*` | `+`, `-`, `*` | |
+| `//`, `%` | `Int.fdiv`, `Int.fmod` | **not** Lean's `/` and `%`; see below |
+| `<`, `<=`, `>`, `>=`, `==`, `!=` | `<`, `≤`, `>`, `≥`, `=`, `≠` | |
+| `and`, `or`, `not` | `∧`, `∨`, `¬` | the theorem symbols, in code too: Lean also accepts `&&`, `\|\|`, `!` in an `if`, but one set is enough |
+| a call to another translated function | the same call | functions are translated in dependency order |
+
+Refused, each with a message saying why: floats (Lean's `Float` is not the
+real numbers, and proofs about it are hard), strings, lists, `print`,
+globals, `while` and `for` (see "Totality" below). A function using any of
+them is not translated at all; there is no partial translation.
+
+### Faithfulness
+
+The translation must mean what the Python means. Three places where the
+obvious translation would not:
+
+**Division rounds differently.** Lean's `/` on `Int` is Euclidean division
+(the remainder is never negative); Python's `//` is floor division. They
+agree unless the divisor is negative:
+
+| | `7 / -2` | `7 % -2` | `-7 / 2` | `-7 % 2` |
+|---|---|---|---|---|
+| Python `//`, `%` | -4 | -1 | -4 | 1 |
+| Lean `/`, `%` | -3 | 1 | -4 | 1 |
+| Lean `Int.fdiv`, `Int.fmod` | -4 | -1 | -4 | 1 |
+
+So `//` and `%` translate to `Int.fdiv` and `Int.fmod`.
+
+**Division by zero.** Python raises `ZeroDivisionError`; Lean's division is
+total, and returns `Int.fdiv 7 0 = 0`, `Int.fmod 7 0 = 7`. A theorem about a
+function that divides gets the obligation that the divisor is not 0, so no
+proof can rest on Lean's convention.
+
+**Integer width.** CPython's integers and Lean's `Int` are unbounded; p2w's
+are 32-bit (-2147483648 to 2147483647), and a result outside that range stops
+the program with `OverflowError` rather than wrapping around. So a proof
+about the translated function holds for every run that finishes. The receipt
+says so: "true whenever the program finishes; p2w stops with OverflowError
+outside −2147483648..2147483647".
+
+### Trusting the translation
+
+The translator is a trusted part: a bug in it would make every proof about
+the wrong function. Two checks:
+
+- **Differential.** Each translated function is run on many inputs in p2w,
+  in CPython and in Lean (`#eval`), and the results must agree, exactly as
+  the backends are held to CPython today.
+- **Glass box.** The translation is always shown beside the Python. Nothing
+  the student proves is about code they cannot read.
+
+## The vocabulary (reduced Lean 4)
+
+| Kind | First set | Later |
+|---|---|---|
+| Declarations | `def`, `theorem`, `example` | |
+| Statements | `(x y : Int)`, `∀`, `→`, `∧`, `∨`, `¬`, `=`, `≠`, `≤`, `<` | `↔`, `∃` |
+| Proof state | hypothesis `h : …`, goal `⊢ …`, case labels | |
+| Tactics | `intro`, `unfold`, `split`, `constructor`, `exact`, `rfl`, `omega` | `induction`, `cases`, `simp` |
+
+Students type ASCII (`->`, `<=`, `forall`), which Lean accepts, and the IDE
+shows the symbols, the projection it already uses for set notation. Screen
+readers and every keyboard get the same text.
+
+## Two views of every proof
+
+**The goal states**, as above: what Lean shows, step by step.
+
+**The arithmetic, opened up.** `omega` decides linear integer arithmetic. On
+success it says nothing; on failure Lean prints the constraints it could not
+rule out, in renamed variables. From the theorem `clamp x lo hi = x`, which
+is false:
+
+```
+error: omega could not prove the goal:
+a possible counterexample may satisfy the constraints
+  b - c ≥ 1
+  a - b ≥ 0
+where
+ a := hi
+ b := lo
+ c := x
+```
+
+That is correct and unreadable for a student. Our layer turns it into a
+concrete case in the student's own names ("fails when x = 0, lo = 1, hi = 1:
+clamp returns 1, not 0"), and, for the cases that hold, shows the linear
+combination that rules out the opposite: a certificate a student can check
+with arithmetic alone. Finding it is the solver's job; checking it is one
+multiply-and-add per line.
+
+## Trust
+
+- **Real Lean is the oracle.** Pinned to one version (Lean 4.36.0 to start,
+  like the pinned libm), re-run on every bump: Lean's tactics change between
+  versions. Core Lean only; no Mathlib (`omega` is in core, and Mathlib is
+  gigabytes). Lean's exit status is reliable for the gate: 1 when a file has
+  errors, 0 when it is clean.
+- **The in-browser checker** handles only the reduced tactic set, so it runs
+  offline on a Chromebook, where Lean cannot be installed. It must accept
+  exactly what Lean accepts on every example and lesson; a difference is a
+  bug in the checker.
+- Lean is run, never read.
+
+## Checking the theorem, not only the proof
+
+When a machine writes the proof, the human's job is the statement. The tools
+must help with that:
+
+- **Contradictory hypotheses.** If the hypotheses cannot all hold (`lo ≤ hi`
+  and `hi < lo`), anything can be proved. The receipt says "these hypotheses
+  can never all be true" instead of "proved".
+- **Weak statements.** Exercises where a valid proof proves too little
+  (`clamp x lo hi` is an integer), and the student must strengthen the
+  theorem.
+- **Test before proving.** Sample inputs run first, in Python and with
+  `#eval`; a false theorem gets a counterexample before anyone writes a
+  tactic.
+
+## Totality
+
+Every Lean function must terminate on every input. Without that, a definition
+like `f n = f n + 1` would prove `0 = 1`, and every proof would mean nothing.
+So:
+
+- recursion comes first, with a measure that visibly shrinks;
+- `while` loops come later, translated to recursion with a decreasing
+  measure the student names;
+- a loop that may not terminate is refused, with the reason.
+
+## Plan
+
+Each step's gate is a run, not a review.
+
+1. **Translator**, in rust-p2w (it reads p2w's syntax tree): the first-slice
+   table above; `p2w lean FILE` prints the Lean. Gate: generated code compiles
+   in the pinned Lean, and the differential agrees on sampled inputs.
+2. **Oracle harness** in WSL, beside Kani: every example and lesson file runs
+   through real Lean.
+3. **Checker** for the reduced tactic set, with goal states, counterexamples
+   and certificates. Gate: accepts exactly what Lean accepts on the examples.
+   Where it lives is open: rust-p2w, or beside sequent's proof checker.
+4. **A Prove panel** in the IDE: Python, translation, theorem, goal state.
+5. **Lessons**, on our own examples: `clamp`, leap years, the division table
+   above as its own lesson.
+
+## Not in scope
+
+Floats; strings and lists until a lesson needs them; Mathlib; tactics outside
+the reduced set; proofs about whole programs rather than functions.
+
+## Prior art
+
+Ideas from published work, credited in NOTICE when built: Hoare's logic for
+programs (1969), Dijkstra's weakest preconditions, Farkas' lemma for the
+certificates, and Lean's design of a small trusted kernel checking proofs
+that tactics construct.
