@@ -1162,11 +1162,52 @@ impl Stepper {
                 };
                 Self::eval_in(funcs, scope, out, taken)
             }
+            ExprKind::ListComp { .. } | ExprKind::SetComp { .. } | ExprKind::DictComp { .. } => {
+                let spec = CompSpec::of(e);
+                let saved = spec.save(scope);
+                let mut acc = Vec::new();
+                let walked = Self::comp_walk(funcs, scope, out, &spec, 0, &mut acc);
+                comp_restore(scope, saved);
+                walked?;
+                spec.build(acc)
+            }
             _ => Err(format!(
                 "{} isn't in the step debugger yet — use Run for that",
                 describe_expr(&e.kind)
             )),
         }
+    }
+
+    /// Clause `ci` onward of a comprehension, for the names bound so far.
+    fn comp_walk(
+        funcs: &HashMap<String, FuncDef>,
+        scope: &mut HashMap<String, Value>,
+        out: &mut Option<&mut String>,
+        spec: &CompSpec,
+        ci: usize,
+        acc: &mut Vec<Value>,
+    ) -> Result<(), String> {
+        let Some(clause) = spec.clauses.get(ci) else {
+            for e in &spec.elems {
+                acc.push(Self::eval_in(funcs, scope, out, e)?);
+            }
+            return Ok(());
+        };
+        match clause {
+            crate::ast::CompClause::For { vars, iter } => {
+                let items = comp_items(&Self::eval_in(funcs, scope, out, iter)?)?;
+                for item in items {
+                    comp_bind(scope, vars, item)?;
+                    Self::comp_walk(funcs, scope, out, spec, ci + 1, acc)?;
+                }
+            }
+            crate::ast::CompClause::If(cond) => {
+                if Self::eval_in(funcs, scope, out, cond)?.truthy() {
+                    Self::comp_walk(funcs, scope, out, spec, ci + 1, acc)?;
+                }
+            }
+        }
+        Ok(())
     }
 
     fn eval_bin(
@@ -2029,11 +2070,157 @@ fn describe_expr(k: &ExprKind) -> &'static str {
         ExprKind::Tuple(_) => "tuples",
         ExprKind::Slice { .. } => "slicing",
         ExprKind::Attr(..) => "attribute access",
-        ExprKind::ListComp { .. } | ExprKind::DictComp { .. } | ExprKind::SetComp { .. } => {
-            "comprehensions"
-        }
         _ => "this expression",
     }
+}
+
+// --- Comprehensions, shared by both step modes ------------------------------
+//
+// A comprehension's loop names are its own, as in CPython: a name bound by
+// its `for` is restored (or removed) when it ends, so `n` in
+// `[n * n for n in xs]` never changes an outer `n`. There is no frame of its
+// own on the call stack, as in CPython 3.12 (PEP 709). Clauses run in order,
+// the element last: `[f(n) for n in xs if n]` runs the `for`, then the `if`,
+// then `f(n)`.
+
+#[derive(Clone, Copy)]
+enum CompKind {
+    List,
+    Set,
+    Dict,
+}
+
+/// A comprehension's parts. `elems` is the element, or a dict's key and
+/// value (evaluated in that order).
+struct CompSpec {
+    kind: CompKind,
+    elems: Vec<Expr>,
+    clauses: Vec<crate::ast::CompClause>,
+}
+
+impl CompSpec {
+    fn of(e: &Expr) -> CompSpec {
+        match &e.kind {
+            ExprKind::ListComp { element, clauses } => CompSpec {
+                kind: CompKind::List,
+                elems: vec![(**element).clone()],
+                clauses: clauses.clone(),
+            },
+            ExprKind::SetComp { element, clauses } => CompSpec {
+                kind: CompKind::Set,
+                elems: vec![(**element).clone()],
+                clauses: clauses.clone(),
+            },
+            ExprKind::DictComp {
+                key,
+                value,
+                clauses,
+            } => CompSpec {
+                kind: CompKind::Dict,
+                elems: vec![(**key).clone(), (**value).clone()],
+                clauses: clauses.clone(),
+            },
+            _ => unreachable!("CompSpec::of a comprehension"),
+        }
+    }
+
+    /// The names its `for` clauses bind, and what each was before.
+    fn save(&self, scope: &HashMap<String, Value>) -> Vec<(String, Option<Value>)> {
+        let mut saved: Vec<(String, Option<Value>)> = Vec::new();
+        for c in &self.clauses {
+            if let crate::ast::CompClause::For { vars, .. } = c {
+                for v in vars {
+                    if !saved.iter().any(|(n, _)| n == v) {
+                        saved.push((v.clone(), scope.get(v).cloned()));
+                    }
+                }
+            }
+        }
+        saved
+    }
+
+    /// What it built from the collected elements (a dict's come in pairs).
+    fn build(&self, acc: Vec<Value>) -> Result<Value, String> {
+        match self.kind {
+            CompKind::List => Ok(Value::list(acc)),
+            CompKind::Set => make_set(&Value::list(acc)),
+            CompKind::Dict => {
+                let mut pairs: Vec<(Value, Value)> = Vec::new();
+                let mut it = acc.into_iter();
+                while let (Some(k), Some(v)) = (it.next(), it.next()) {
+                    check_set_elem(&k)?;
+                    match pairs.iter_mut().find(|(x, _)| py_eq(x, &k)) {
+                        Some(slot) => slot.1 = v,
+                        None => pairs.push((k, v)),
+                    }
+                }
+                Ok(Value::dict(pairs))
+            }
+        }
+    }
+}
+
+fn comp_restore(scope: &mut HashMap<String, Value>, saved: Vec<(String, Option<Value>)>) {
+    for (name, before) in saved {
+        match before {
+            Some(v) => {
+                scope.insert(name, v);
+            }
+            None => {
+                scope.remove(&name);
+            }
+        }
+    }
+}
+
+/// The items a comprehension's `for` walks. An instance's own `__iter__`
+/// would mean calling into it mid-loop; the step debugger doesn't yet.
+fn comp_items(v: &Value) -> Result<Vec<Value>, String> {
+    match v {
+        Value::Object(_) => Err(
+            "a comprehension over an object isn't in the step debugger yet — use Run".to_string(),
+        ),
+        Value::Iter(_)
+        | Value::List(_)
+        | Value::Set(_)
+        | Value::Tuple(_)
+        | Value::Str(_)
+        | Value::Dict(_) => to_elements(v),
+        other => Err(fill_msg(
+            &crate::messages::TYPE_FOR_NOT_ITERABLE,
+            &[("type", &type_label(other))],
+        )),
+    }
+}
+
+/// Bind a `for` clause's names to one item: `for n in ...` or
+/// `for a, b in ...`.
+fn comp_bind(
+    scope: &mut HashMap<String, Value>,
+    vars: &[String],
+    item: Value,
+) -> Result<(), String> {
+    if let [one] = vars {
+        scope.insert(one.clone(), item);
+        return Ok(());
+    }
+    let parts = match &item {
+        Value::Tuple(x) => x.clone(),
+        Value::List(x) => x.borrow().clone(),
+        other => {
+            return Err(fill_msg(
+                &crate::messages::TYPE_OBJ_NOT_ITERABLE,
+                &[("type", &type_label(other))],
+            ));
+        }
+    };
+    if parts.len() != vars.len() {
+        return Err(crate::messages::VALUE_UNPACK_COUNT.text.to_string());
+    }
+    for (n, v) in vars.iter().zip(parts) {
+        scope.insert(n.clone(), v);
+    }
+    Ok(())
 }
 
 // ======================================================================
@@ -2114,6 +2301,44 @@ type Branches = Rc<Vec<(Option<Expr>, Rc<Vec<Stmt>>)>>;
 /// One unit of pending work on a frame's continuation stack. Popped from the
 /// back (top). Expression tasks push their result onto the operand stack.
 enum Task {
+    /// A comprehension from clause `ci` on, for the names bound so far;
+    /// past the last clause, evaluate the element into `acc`.
+    CompClause {
+        spec: Rc<CompSpec>,
+        ci: usize,
+        acc: Rc<std::cell::RefCell<Vec<Value>>>,
+    },
+    /// Pop the iterable of `for` clause `ci` and walk it.
+    CompFor {
+        spec: Rc<CompSpec>,
+        ci: usize,
+        acc: Rc<std::cell::RefCell<Vec<Value>>>,
+    },
+    /// A live `for` clause: bind item `idx`, then the clauses after it.
+    CompForNext {
+        spec: Rc<CompSpec>,
+        ci: usize,
+        acc: Rc<std::cell::RefCell<Vec<Value>>>,
+        items: Rc<Vec<Value>>,
+        idx: usize,
+    },
+    /// Pop an `if` clause's condition; go on only if it holds.
+    CompIf {
+        spec: Rc<CompSpec>,
+        ci: usize,
+        acc: Rc<std::cell::RefCell<Vec<Value>>>,
+    },
+    /// Pop the element (a dict's key and value) into `acc`.
+    CompAppend {
+        spec: Rc<CompSpec>,
+        acc: Rc<std::cell::RefCell<Vec<Value>>>,
+    },
+    /// Put back the names it bound; push what it built.
+    CompFinish {
+        spec: Rc<CompSpec>,
+        acc: Rc<std::cell::RefCell<Vec<Value>>>,
+        saved: Vec<(String, Option<Value>)>,
+    },
     /// Statement iterator over a block; `idx < len` is a step boundary.
     Next(Rc<Vec<Stmt>>, usize),
     Eval(Rc<Expr>),
@@ -3129,6 +3354,92 @@ impl Vm {
                 items.reverse();
                 self.push_op(Value::Tuple(items));
             }
+            Task::CompClause { spec, ci, acc } => match spec.clauses.get(ci) {
+                None => {
+                    let elems: Vec<Rc<Expr>> = spec
+                        .elems
+                        .iter()
+                        .rev()
+                        .map(|e| Rc::new(e.clone()))
+                        .collect();
+                    self.push_task(Task::CompAppend { spec, acc });
+                    for e in elems {
+                        self.push_task(Task::Eval(e));
+                    }
+                }
+                Some(crate::ast::CompClause::For { iter, .. }) => {
+                    let iter = Rc::new(iter.clone());
+                    self.push_task(Task::CompFor { spec, ci, acc });
+                    self.push_task(Task::Eval(iter));
+                }
+                Some(crate::ast::CompClause::If(cond)) => {
+                    let cond = Rc::new(cond.clone());
+                    self.push_task(Task::CompIf { spec, ci, acc });
+                    self.push_task(Task::Eval(cond));
+                }
+            },
+            Task::CompFor { spec, ci, acc } => {
+                let v = self.pop_op()?;
+                let items = Rc::new(comp_items(&v)?);
+                self.push_task(Task::CompForNext {
+                    spec,
+                    ci,
+                    acc,
+                    items,
+                    idx: 0,
+                });
+            }
+            Task::CompForNext {
+                spec,
+                ci,
+                acc,
+                items,
+                idx,
+            } => {
+                if let Some(item) = items.get(idx).cloned() {
+                    let Some(crate::ast::CompClause::For { vars, .. }) = spec.clauses.get(ci)
+                    else {
+                        return Err("a comprehension lost its `for`".to_string());
+                    };
+                    let scope = &mut self.frames.last_mut().expect("a running frame").scope;
+                    comp_bind(scope, vars, item)?;
+                    self.push_task(Task::CompForNext {
+                        spec: spec.clone(),
+                        ci,
+                        acc: acc.clone(),
+                        items,
+                        idx: idx + 1,
+                    });
+                    self.push_task(Task::CompClause {
+                        spec,
+                        ci: ci + 1,
+                        acc,
+                    });
+                }
+            }
+            Task::CompIf { spec, ci, acc } => {
+                if self.pop_op()?.truthy() {
+                    self.push_task(Task::CompClause {
+                        spec,
+                        ci: ci + 1,
+                        acc,
+                    });
+                }
+            }
+            Task::CompAppend { spec, acc } => {
+                let mut vals = Vec::with_capacity(spec.elems.len());
+                for _ in 0..spec.elems.len() {
+                    vals.push(self.pop_op()?);
+                }
+                vals.reverse();
+                acc.borrow_mut().extend(vals);
+            }
+            Task::CompFinish { spec, acc, saved } => {
+                let scope = &mut self.frames.last_mut().expect("a running frame").scope;
+                comp_restore(scope, saved);
+                let built = spec.build(std::mem::take(&mut *acc.borrow_mut()))?;
+                self.push_op(built);
+            }
             Task::BuildDict(n) => {
                 let mut flat = Vec::with_capacity(2 * n);
                 for _ in 0..(2 * n) {
@@ -3795,6 +4106,17 @@ impl Vm {
                     }
                     self.push_task(Task::Eval(Rc::new((**obj).clone())));
                 }
+            }
+            ExprKind::ListComp { .. } | ExprKind::SetComp { .. } | ExprKind::DictComp { .. } => {
+                let spec = Rc::new(CompSpec::of(e));
+                let saved = spec.save(&self.frames.last().expect("a running frame").scope);
+                let acc = Rc::new(std::cell::RefCell::new(Vec::new()));
+                self.push_task(Task::CompFinish {
+                    spec: spec.clone(),
+                    acc: acc.clone(),
+                    saved,
+                });
+                self.push_task(Task::CompClause { spec, ci: 0, acc });
             }
             _ => {
                 return Err(format!(
@@ -6619,6 +6941,77 @@ mod tests {
     }
 
     // --- CPS VM (step-into + call stack) ---
+
+    /// Comprehensions in both step modes, against CPython's output for the
+    /// same programs.
+    #[test]
+    fn comprehensions_step_in_both_modes() {
+        for (src, want) in [
+            (
+                "xs = [n * n for n in range(4)]\nprint(xs)\n",
+                "[0, 1, 4, 9]\n",
+            ),
+            // The loop name is the comprehension's own.
+            (
+                "n = 10\nxs = [n for n in range(3)]\nprint(n, xs)\n",
+                "10 [0, 1, 2]\n",
+            ),
+            (
+                "print([(a, b) for a in range(3) for b in range(a)])\nprint([c for w in [\"hi\", \"yo\"] for c in w if c != \"o\"])\n",
+                "[(1, 0), (2, 0), (2, 1)]\n['h', 'i', 'y']\n",
+            ),
+            (
+                "print({n % 3 for n in range(10)})\nprint({k: v for k, v in [(1, 2), (3, 4), (1, 5)]})\n",
+                "{0, 1, 2}\n{1: 5, 3: 4}\n",
+            ),
+            (
+                "def f(xs):\n    return [x * 2 for x in xs if x > 0]\nprint(f([1, -2, 3]))\n",
+                "[2, 6]\n",
+            ),
+        ] {
+            assert_eq!(vm_run(src), want, "call-stack mode: {src}");
+            assert_eq!(run_to_end(src), want, "step-over mode: {src}");
+        }
+    }
+
+    /// A call inside a comprehension is stepped into, and the comprehension
+    /// has no frame of its own, as in CPython 3.12 (PEP 709).
+    #[test]
+    fn a_call_inside_a_comprehension_steps_in() {
+        let src =
+            "def sq(n):\n    return n * n\nxs = [sq(n) for n in range(4) if n != 1]\nprint(xs)\n";
+        let mut vm = Vm::new(src).expect("parse");
+        let mut inside = Vec::new();
+        while vm.is_paused() {
+            let stack = vm.call_stack();
+            if stack[0].0 == "sq" {
+                inside.push((stack.len(), vm.variables()));
+            }
+            vm.step();
+        }
+        let n = |v: &str| vec![("n".to_string(), v.to_string())];
+        assert_eq!(inside, [(2, n("0")), (2, n("2")), (2, n("3"))]);
+        assert_eq!(vm.output(), "[0, 4, 9]\n");
+    }
+
+    #[test]
+    fn a_comprehension_unpacks_with_runs_words() {
+        let src = "print([a for a, b in [(1, 2, 3)]])\n";
+        let (_, status) = run_vm_to_end(src);
+        assert!(
+            matches!(&status, Status::Error { message, .. } if message == "ValueError: wrong number of values to unpack"),
+            "{status:?}"
+        );
+        let mut st = Stepper::new(src).expect("parse");
+        while st.is_paused() {
+            st.step();
+        }
+        assert!(
+            matches!(st.status(), Status::Error { message, .. } if message == "ValueError: wrong number of values to unpack"),
+            "{:?}",
+            st.status()
+        );
+    }
 
     #[test]
     fn robot_module_steps_with_the_same_stand_ins() {
