@@ -1112,8 +1112,10 @@ impl<'a> Parser<'a> {
                 )));
             }
         };
-        // Optional single base class: `class Name(Base):`
+        // Optional single base class: `class Name(Base):`, or an enum with a
+        // data-type mixin: `class Name(T, Enum):`.
         let mut base = None;
+        let mut mixin = None;
         if matches!(self.peek(), Tok::LParen) {
             self.advance();
             if !matches!(self.peek(), Tok::RParen) {
@@ -1129,9 +1131,16 @@ impl<'a> Parser<'a> {
                     }
                 }
                 if matches!(self.peek(), Tok::Comma) {
-                    return Err(
-                        self.err("multiple inheritance isn't supported — one base class only")
-                    );
+                    self.advance();
+                    if matches!(self.peek(), Tok::Name(n) if n == "Enum") {
+                        self.advance();
+                        mixin = base.replace("Enum".to_string());
+                    } else {
+                        return Err(self.err(
+                            "multiple inheritance isn't supported — one base class only \
+                             (or `(T, Enum)`, an Enum whose members are `T`s)",
+                        ));
+                    }
                 }
             }
             self.expect(&Tok::RParen, "')'")?;
@@ -1202,6 +1211,7 @@ impl<'a> Parser<'a> {
             kind: StmtKind::ClassDef {
                 name,
                 base,
+                mixin,
                 methods,
                 class_vars,
             },

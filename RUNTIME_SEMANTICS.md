@@ -115,7 +115,7 @@ The kinds are resolved at compile time (a built-in type, a class the program def
 
 ## Enum
 
-`class C(Enum)` is lowered in the shared front end (`src/enums.rs`) to an ordinary class whose members are made once, so every surface gets the same enum. Members print as `Light.RED`, compare by identity, and iterate in declaration order. Looking a member up by value (`Light(2)`) is refused for now, as are duplicate values (CPython silently makes an alias).
+`class C(Enum)` is lowered in the shared front end (`src/enums.rs`) to an ordinary class whose members are made once, so every surface gets the same enum. Members print as `Light.RED`, compare by identity, and iterate in declaration order. Looking a member up by value (`Light(2)`) is refused for now, as are duplicate values (CPython silently makes an alias). `class E(T, Enum)` makes members that are `T`s too (a subclass of `T`), and an enum without members can be extended, as in CPython.
 
 | program | where | result |
 |---|---|---|
@@ -127,6 +127,9 @@ The kinds are resolved at compile time (a built-in type, a class the program def
 | `len(Light)` | value | `2` |
 | `isinstance(Light.RED, Light)` | value | `True` |
 | `Light(2)` | compile error | `line 5: `Light(2)` looks a member up by its value, which isn't supported yet: name the member instead, like `Light.SOME_MEMBER`` |
+| `[str(m) for m in Light]` | value | `['Light.RED', 'Light.GREEN'] {'RED': 1, 'GREEN': 2}` |
+| `class Water(TempEnum), TempEnum(Temp, Enum)` | value | `Water.BOILS Temp(100) 100 BOILS ⏎ True True True ⏎ 2 ['Water.FREEZES', 'Water.BOILS'] C` |
+| `extending an Enum that has members` | compile error | `line 4: `More` can't extend `Light`: an Enum that already has members can't be extended (Python refuses it too)` |
 
 ## repr()
 

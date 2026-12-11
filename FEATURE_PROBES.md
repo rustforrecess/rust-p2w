@@ -23,7 +23,7 @@ See `UPSTREAM_GAP.md` for what these gaps mean and which of upstream p2w's desig
 | `decorator` | decorators (an `@name` line above a `def`) aren't supported yet, except `@proper… |
 | `*args` | expected a parameter name, found Star |
 | `**kwargs` | expected a parameter name, found DoubleStar |
-| `multiple inheritance` | multiple inheritance isn't supported — one base class only |
+| `multiple inheritance` | multiple inheritance isn't supported — one base class only (or `(T, Enum)`, an E… |
 | `return a closure` | expected ',' or ')' in call, found LParen |
 | `map / filter` | unknown name 'abs' (define it with `abs = ...` first) |
 | `implicit string concatenation` | expected ')', but found a piece of text (a string) |

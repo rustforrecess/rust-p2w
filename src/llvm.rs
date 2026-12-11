@@ -278,6 +278,7 @@ pub fn emit_llvm_ir(stmts: &[Stmt]) -> Result<String, String> {
             base,
             methods,
             class_vars,
+            ..
         } = &s.kind
         {
             let mut mmap = HashMap::new();

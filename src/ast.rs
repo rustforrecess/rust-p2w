@@ -110,6 +110,11 @@ pub enum StmtKind {
     ClassDef {
         name: String,
         base: Option<String>,
+        /// `class E(T, Enum)`: the data type `T` every member is, the
+        /// pattern `IntEnum` packages (`base` is then `Enum`). The only
+        /// two-base class the parser accepts; `enums.rs` lowers it to a
+        /// subclass of `T`.
+        mixin: Option<String>,
         methods: Vec<Method>,
         class_vars: Vec<(String, Expr)>,
     },

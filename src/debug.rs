@@ -2736,6 +2736,7 @@ impl Vm {
                 base,
                 methods,
                 class_vars,
+                ..
             } => {
                 let mut cvs = HashMap::new();
                 for (vname, vexpr) in class_vars {

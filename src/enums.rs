@@ -15,6 +15,16 @@
 //! default) is CPython's member comparison; and `_members` lists them in
 //! declaration order. `for m in Light` and `len(Light)` read `_members`.
 //!
+//! `class E(T, Enum)` gives members that are `T`s too (the pattern
+//! `IntEnum` packages): `E` becomes a subclass of `T` whose generated
+//! `__init__` builds the `T` from the value (`super().__init__(value)`), so
+//! `T`'s comparisons, arithmetic and `isinstance` apply to members, and
+//! `__repr__` is `T`'s, as in CPython. An enum without members can be
+//! extended (`class Tilt(AngleEnum)`), again as in CPython; one with members
+//! can't. In an enum's body, `__str__ = Enum.__str__` and
+//! `__hash__ = Enum.__hash__` say what these enums already do, so they are
+//! accepted and dropped: a mixin enum written for CPython needs them.
+//!
 //! Refused, each with a message: looking a member up by value
 //! (`Light(2)`), a user `__init__`, two members with the same value
 //! (CPython makes the second a silent alias), members named `name` or
@@ -65,32 +75,68 @@ fn refuse(line: usize, msg: String) -> CompileError {
     CompileError::at(line, msg).with_kind(ErrorKind::NotSupported)
 }
 
+/// How an enum class's generated `__init__` reaches its parent, if it has
+/// one: a member-less enum it extends gets `(name, value)`, a mixin type
+/// gets the value alone.
+enum Parent {
+    None,
+    Enum,
+    Mixin,
+}
+
+fn super_init(args: Vec<Expr>, line: usize) -> Stmt {
+    st(
+        StmtKind::Expr(ex(
+            ExprKind::MethodCall(
+                Box::new(ex(ExprKind::Call("super".into(), Vec::new()), line)),
+                "__init__".into(),
+                args,
+            ),
+            line,
+        )),
+        line,
+    )
+}
+
 /// The generated methods of enum class `c`.
-fn enum_methods(c: &str, line: usize) -> Vec<Method> {
+fn enum_methods(c: &str, parent: Parent, with_repr: bool, line: usize) -> Vec<Method> {
     let slf = || name("self", line);
+    // CPython's __name__: `Tilt`, not the spliced `robot.Tilt`.
+    let shown = crate::modules::display_name(c);
+    let mut body = match parent {
+        Parent::None => Vec::new(),
+        Parent::Enum => vec![super_init(
+            vec![name("name", line), name("value", line)],
+            line,
+        )],
+        Parent::Mixin => vec![super_init(vec![name("value", line)], line)],
+    };
     let init = Method {
         name: "__init__".into(),
         params: vec!["self".into(), "name".into(), "value".into()],
         defaults: Vec::new(),
         property: false,
-        body: vec![
-            st(
-                StmtKind::SetAttr {
-                    obj: slf(),
-                    attr: "name".into(),
-                    value: name("name", line),
-                },
-                line,
-            ),
-            st(
-                StmtKind::SetAttr {
-                    obj: slf(),
-                    attr: "value".into(),
-                    value: name("value", line),
-                },
-                line,
-            ),
-        ],
+        body: {
+            body.extend([
+                st(
+                    StmtKind::SetAttr {
+                        obj: slf(),
+                        attr: "name".into(),
+                        value: name("name", line),
+                    },
+                    line,
+                ),
+                st(
+                    StmtKind::SetAttr {
+                        obj: slf(),
+                        attr: "value".into(),
+                        value: name("value", line),
+                    },
+                    line,
+                ),
+            ]);
+            body
+        },
     };
     // __str__: "Light.RED"
     let to_str = Method {
@@ -99,7 +145,10 @@ fn enum_methods(c: &str, line: usize) -> Vec<Method> {
         defaults: Vec::new(),
         property: false,
         body: vec![st(
-            StmtKind::Return(Some(add(text(&format!("{c}."), line), attr(slf(), "name")))),
+            StmtKind::Return(Some(add(
+                text(&format!("{shown}."), line),
+                attr(slf(), "name"),
+            ))),
             line,
         )],
     };
@@ -117,7 +166,7 @@ fn enum_methods(c: &str, line: usize) -> Vec<Method> {
             StmtKind::Return(Some(add(
                 add(
                     add(
-                        add(text(&format!("<{c}."), line), attr(slf(), "name")),
+                        add(text(&format!("<{shown}."), line), attr(slf(), "name")),
                         text(": ", line),
                     ),
                     repr_value,
@@ -127,7 +176,30 @@ fn enum_methods(c: &str, line: usize) -> Vec<Method> {
             line,
         )],
     };
-    vec![init, to_str, to_repr]
+    if with_repr {
+        vec![init, to_str, to_repr]
+    } else {
+        vec![init, to_str]
+    }
+}
+
+/// What the lowering knows about one enum class.
+struct EnumInfo {
+    has_members: bool,
+    /// The data type members are, from this class or the enum it extends.
+    mixin: Option<String>,
+    /// The member-less enum this one extends.
+    parent: Option<String>,
+}
+
+/// `__str__ = Enum.__str__`: a dunder a class body aliases to Enum's own.
+fn enum_alias(m: &str, v: &Expr) -> bool {
+    matches!(&v.kind, ExprKind::Attr(o, a)
+        if a == m && matches!(&o.kind, ExprKind::Name(n) if n == "Enum"))
+}
+
+fn is_dunder(m: &str) -> bool {
+    m.len() > 4 && m.starts_with("__") && m.ends_with("__")
 }
 
 /// Visit every expression in `stmts`, children before parents, descending
@@ -217,18 +289,56 @@ pub fn lower_enums(program: &mut Vec<Stmt>) -> Result<(), CompileError> {
     }
     program.retain(|s| !matches!(&s.kind, StmtKind::Import(names) if names.is_empty()));
 
-    // 2. Which classes are enums.
-    let enums: BTreeSet<String> = program
-        .iter()
-        .filter_map(|s| match &s.kind {
-            StmtKind::ClassDef {
-                name,
-                base: Some(b),
-                ..
-            } if b == "Enum" => Some(name.clone()),
-            _ => None,
-        })
-        .collect();
+    // 2. Which classes are enums: `(Enum)`, `(T, Enum)`, or extending an
+    //    enum defined earlier that has no members.
+    let mut info: std::collections::BTreeMap<String, EnumInfo> = Default::default();
+    for s in program.iter() {
+        let StmtKind::ClassDef {
+            name: c,
+            base: Some(b),
+            mixin,
+            class_vars,
+            ..
+        } = &s.kind
+        else {
+            continue;
+        };
+        let has_members = class_vars.iter().any(|(m, _)| !is_dunder(m));
+        if b == "Enum" {
+            info.insert(
+                c.clone(),
+                EnumInfo {
+                    has_members,
+                    mixin: mixin.clone(),
+                    parent: None,
+                },
+            );
+        } else if let Some(p) = info.get(b) {
+            if p.has_members {
+                let (shown, from) = (
+                    crate::modules::display_name(c),
+                    crate::modules::display_name(b),
+                );
+                return Err(refuse(
+                    s.line,
+                    format!(
+                        "`{shown}` can't extend `{from}`: an Enum that already has members can't \
+                         be extended (Python refuses it too)"
+                    ),
+                ));
+            }
+            let mixin = p.mixin.clone();
+            info.insert(
+                c.clone(),
+                EnumInfo {
+                    has_members,
+                    mixin,
+                    parent: Some(b.clone()),
+                },
+            );
+        }
+    }
+    let enums: BTreeSet<String> = info.keys().cloned().collect();
     if enums.is_empty() {
         return Ok(());
     }
@@ -280,20 +390,36 @@ pub fn lower_enums(program: &mut Vec<Stmt>) -> Result<(), CompileError> {
         if let StmtKind::ClassDef {
             name: c,
             base,
+            mixin,
             methods,
             class_vars,
         } = &mut s.kind
-            && base.as_deref() == Some("Enum")
+            && let Some(e) = info.get(c.as_str())
         {
-            lower_one(c, base, methods, class_vars, line, &mut after)?;
+            lower_one(c, e, base, methods, class_vars, line, &mut after)?;
+            *mixin = None;
         }
         program.push(s);
         program.append(&mut after);
     }
 
-    // 5. Uses: `for m in C`, `len(C)`.
+    // 5. Uses: `for m in C`, `[... for m in C]`, `len(C)`.
     rewrite_for(program, &enums);
     each_expr(program, &mut |e| {
+        if let ExprKind::ListComp { clauses, .. }
+        | ExprKind::SetComp { clauses, .. }
+        | ExprKind::DictComp { clauses, .. } = &mut e.kind
+        {
+            for cl in clauses.iter_mut() {
+                if let crate::ast::CompClause::For { iter, .. } = cl
+                    && let ExprKind::Name(n) = &iter.kind
+                    && enums.contains(n)
+                {
+                    let line = iter.line;
+                    *iter = attr(name(n, line), MEMBERS);
+                }
+            }
+        }
         if let ExprKind::Call(f, args) = &mut e.kind
             && f == "len"
             && args.len() == 1
@@ -311,6 +437,7 @@ pub fn lower_enums(program: &mut Vec<Stmt>) -> Result<(), CompileError> {
 /// Lower one enum class in place; the member assignments go to `after`.
 fn lower_one(
     c: &str,
+    e: &EnumInfo,
     base: &mut Option<String>,
     methods: &mut Vec<Method>,
     class_vars: &mut Vec<(String, Expr)>,
@@ -327,6 +454,19 @@ fn lower_one(
                 ),
             ));
         }
+        // `__str__ = Enum.__str__` / `__hash__ = Enum.__hash__`: already so.
+        if let Some((m, v)) = class_vars.iter().find(|(m, v)| {
+            is_dunder(m) && !(matches!(m.as_str(), "__str__" | "__hash__") && enum_alias(m, v))
+        }) {
+            return Err(refuse(
+                v.line,
+                format!(
+                    "in an Enum, `{m}` here isn't supported: only `__str__ = Enum.__str__` and \
+                     `__hash__ = Enum.__hash__`, which say what p2w's enums already do"
+                ),
+            ));
+        }
+        class_vars.retain(|(m, _)| !is_dunder(m));
         let mut seen: Vec<(String, String)> = Vec::new();
         for (m, v) in class_vars.iter() {
             if m == "name" || m == "value" || m == MEMBERS {
@@ -386,10 +526,17 @@ fn lower_one(
             },
             line,
         ));
-        let mut ms = enum_methods(c, line);
+        let parent = if e.parent.is_some() {
+            Parent::Enum
+        } else if e.mixin.is_some() {
+            Parent::Mixin
+        } else {
+            Parent::None
+        };
+        let mut ms = enum_methods(c, parent, e.mixin.is_none(), line);
         ms.append(methods);
         *methods = ms;
-        *base = None;
+        *base = e.parent.clone().or_else(|| e.mixin.clone());
     }
     Ok(())
 }
@@ -424,6 +571,54 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("pick another member name"), "{err}");
+    }
+
+    #[test]
+    fn a_mixin_enum_is_a_subclass_of_its_type() {
+        // Compiles on every backend; the probe in tests/common checks output.
+        let src = "from enum import Enum\nclass T:\n    def __init__(self, v, u=\"x\"):\n        self.v = v\n\
+                   class E(T, Enum):\n    __str__ = Enum.__str__\n    __hash__ = Enum.__hash__\n\
+                   class F(E):\n    A = 1\n    B = 2\nprint(F.B, F.B.v, isinstance(F.A, T), len(F))\n";
+        crate::compile_to_wat(src).expect("wasm");
+        crate::compile_to_llvm_ir(src).expect("native");
+    }
+
+    #[test]
+    fn refuses_extending_an_enum_with_members() {
+        let err = crate::compile_to_wat(
+            "from enum import Enum\nclass Light(Enum):\n    RED = 1\nclass More(Light):\n    BLUE = 3\n",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("`More` can't extend `Light`"), "{err}");
+    }
+
+    #[test]
+    fn refuses_other_dunders_in_an_enum() {
+        let err = crate::compile_to_wat(
+            "from enum import Enum\nclass Light(Enum):\n    __repr__ = Enum.__repr__\n    RED = 1\n",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("`__repr__` here isn't supported"), "{err}");
+    }
+
+    #[test]
+    fn two_bases_only_when_the_second_is_enum() {
+        let err = crate::compile_to_wat(
+            "class A:\n    pass\nclass B:\n    pass\nclass C(A, B):\n    pass\n",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("one base class only"), "{err}");
+    }
+
+    #[test]
+    fn a_comprehension_iterates_the_members() {
+        let src = "from enum import Enum\nclass Light(Enum):\n    RED = 1\n    GREEN = 2\n\
+                   print([str(m) for m in Light], {m.name for m in Light}, {m.name: m.value for m in Light})\n";
+        crate::compile_to_wat(src).expect("wasm");
+        crate::compile_to_llvm_ir(src).expect("native");
     }
 
     #[test]

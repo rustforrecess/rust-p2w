@@ -333,7 +333,9 @@ pub fn groups() -> Vec<Group> {
                    print as `Light.RED`, compare by identity, and iterate in \
                    declaration order. Looking a member up by value \
                    (`Light(2)`) is refused for now, as are duplicate values \
-                   (CPython silently makes an alias).",
+                   (CPython silently makes an alias). `class E(T, Enum)` \
+                   makes members that are `T`s too (a subclass of `T`), and \
+                   an enum without members can be extended, as in CPython.",
             probes: vec![
                 p(
                     "print(Light.RED)",
@@ -366,6 +368,18 @@ pub fn groups() -> Vec<Group> {
                 p(
                     "Light(2)",
                     "from enum import Enum\nclass Light(Enum):\n    RED = 1\n    GREEN = 2\nprint(Light(2))\n",
+                ),
+                p(
+                    "[str(m) for m in Light]",
+                    "from enum import Enum\nclass Light(Enum):\n    RED = 1\n    GREEN = 2\nprint([str(m) for m in Light], {m.name: m.value for m in Light})\n",
+                ),
+                p(
+                    "class Water(TempEnum), TempEnum(Temp, Enum)",
+                    "from enum import Enum\n\n\nclass Temp:\n    def __init__(self, c, unit=\"C\"):\n        self.c = c\n        self.unit = unit\n\n    def __eq__(self, other):\n        return isinstance(other, Temp) and self.c == other.c\n\n    def __lt__(self, other):\n        return self.c < other.c\n\n    def __repr__(self):\n        return \"Temp(\" + str(self.c) + \")\"\n\n\nclass TempEnum(Temp, Enum):\n    __str__ = Enum.__str__\n    __hash__ = Enum.__hash__\n\n\nclass Water(TempEnum):\n    FREEZES = 0\n    BOILS = 100\n\n\nprint(Water.BOILS, repr(Water.BOILS), Water.BOILS.value, Water.BOILS.name)\nprint(Water.BOILS == Temp(100), Temp(50) < Water.BOILS, isinstance(Water.FREEZES, Temp))\nprint(len(Water), [str(w) for w in Water], Water.BOILS.unit)\n",
+                ),
+                p(
+                    "extending an Enum that has members",
+                    "from enum import Enum\nclass Light(Enum):\n    RED = 1\nclass More(Light):\n    BLUE = 3\n",
                 ),
             ],
         },

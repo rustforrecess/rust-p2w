@@ -168,6 +168,7 @@ pub fn generate(stmts: &[Stmt]) -> Result<String> {
             base,
             methods,
             class_vars,
+            ..
         } = &s.kind
         {
             if g.funcs.contains_key(name) || g.classes.contains_key(name) {
@@ -400,6 +401,7 @@ pub fn generate(stmts: &[Stmt]) -> Result<String> {
                 base,
                 methods,
                 class_vars,
+                ..
             } = &s.kind
             {
                 g.gen_class_init(&mut cx, name, base, methods, class_vars, &mut body)?;
