@@ -231,7 +231,7 @@ A method's last parameters may have defaults, as in CPython: `Sensor('ir')` fill
 
 ## Trigonometry
 
-sin/cos/tan/asin/acos/atan/atan2/hypot through the same vendored libm as exp/log (bit-identical on WASM and native); radians/degrees are CPython's own one multiply by pi/180. Robots need these for heading and distance to x/y, the bearing to a target, and latitude/longitude to metres. `from math import pi` binds a float where the import runs, as in CPython. Known gap: outside a function's domain (asin(2.0), log(-1.0)) CPython raises ValueError; p2w returns nan.
+sin/cos/tan/asin/acos/atan/atan2/hypot/tanh through the same vendored libm as exp/log (bit-identical on WASM and native); radians/degrees are CPython's own one multiply by pi/180. Robots need these for heading and distance to x/y, the bearing to a target, and latitude/longitude to metres. `from math import pi` binds a float where the import runs, as in CPython. Known gap: outside a function's domain (asin(2.0), log(-1.0)) CPython raises ValueError; p2w returns nan.
 
 | program | where | result |
 |---|---|---|
@@ -244,6 +244,7 @@ sin/cos/tan/asin/acos/atan/atan2/hypot through the same vendored libm as exp/log
 | `math.atan2(1.0, 1.0)` | value | `0.7853981633974483` |
 | `math.degrees(math.atan2(-1, -1))` | value | `-135.0` |
 | `math.hypot(3, 4)` | value | `5.0` |
+| `math.tanh(0.5), tanh(-2)` | value | `0.46211715726000974 -0.9640275800758169` |
 | `math.degrees(math.pi)` | value | `180.0` |
 | `math.radians(180)` | value | `3.141592653589793` |
 | `from math import pi, e, tau` | value | `3.141592653589793 2.718281828459045 6.283185307179586` |

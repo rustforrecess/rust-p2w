@@ -5010,6 +5010,10 @@ pub extern "C" fn p2w_math_acos(v: Value) -> Value {
 pub extern "C" fn p2w_math_atan(v: Value) -> Value {
     math1(v, crmath::cr_atan)
 }
+#[unsafe(no_mangle)]
+pub extern "C" fn p2w_math_tanh(v: Value) -> Value {
+    math1(v, crmath::cr_tanh)
+}
 
 /// CPython's `degToRad` / `radToDeg`: one multiply by `pi / 180` or
 /// `180 / pi`, bit-identical to CPython and to the compiler's constants.

@@ -4853,6 +4853,7 @@ fn math_call(func: &str, args: &[Value]) -> Result<Value, String> {
         "asin" => Value::Float(crate::crmath::cr_asin(x)),
         "acos" => Value::Float(crate::crmath::cr_acos(x)),
         "atan" => Value::Float(crate::crmath::cr_atan(x)),
+        "tanh" => Value::Float(crate::crmath::cr_tanh(x)),
         "radians" => Value::Float(x * crate::codegen::RAD_PER_DEG),
         "degrees" => Value::Float(x * crate::codegen::DEG_PER_RAD),
         "floor" => Value::Int(x.floor() as i64),
@@ -4984,6 +4985,7 @@ fn builtin_extra(name: &str, args: &[Value]) -> Result<Option<Value>, String> {
             | "atan"
             | "atan2"
             | "hypot"
+            | "tanh"
             | "radians"
             | "degrees"
     ) {

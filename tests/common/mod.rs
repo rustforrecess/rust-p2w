@@ -632,7 +632,7 @@ pub fn groups() -> Vec<Group> {
         },
         Group {
             title: "Trigonometry",
-            note: "sin/cos/tan/asin/acos/atan/atan2/hypot through the same \
+            note: "sin/cos/tan/asin/acos/atan/atan2/hypot/tanh through the same \
                    vendored libm as exp/log (bit-identical on WASM and \
                    native); radians/degrees are CPython's own one multiply \
                    by pi/180. Robots need these for heading and distance to \
@@ -666,6 +666,10 @@ pub fn groups() -> Vec<Group> {
                     "import math\nprint(math.degrees(math.atan2(-1, -1)))\n",
                 ),
                 p("math.hypot(3, 4)", "import math\nprint(math.hypot(3, 4))\n"),
+                p(
+                    "math.tanh(0.5), tanh(-2)",
+                    "from math import tanh\nprint(tanh(0.5), tanh(-2))\n",
+                ),
                 p(
                     "math.degrees(math.pi)",
                     "import math\nprint(math.degrees(math.pi))\n",

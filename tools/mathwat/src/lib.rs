@@ -74,6 +74,10 @@ pub extern "C" fn m_atan(x: f64) -> f64 {
     crmath::cr_atan(x)
 }
 #[unsafe(no_mangle)]
+pub extern "C" fn m_tanh(x: f64) -> f64 {
+    crmath::cr_tanh(x)
+}
+#[unsafe(no_mangle)]
 pub extern "C" fn m_atan2(a: f64, b: f64) -> f64 {
     crmath::cr_atan2(a, b)
 }

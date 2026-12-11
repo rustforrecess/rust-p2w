@@ -725,6 +725,8 @@ run_case_in input_loop 'a = input()\nb = input()\nprint(b + a)\n' 'ba' 'a\nb\n' 
 run_case math_libm 'import math\nprint(math.exp(1.0))\nprint(math.log(10.0))\nprint(math.log2(8.0))\nprint(math.log10(1000.0))\nprint(math.pow(2, 10))\nprint(math.sqrt(2.0))\n' '2.718281828459045\n2.302585092994046\n3.0\n3.0\n1024.0\n1.4142135623730951' || fails=$((fails+1))
 # fabs/floor/ceil/trunc used to be a compile-time "doesn't handle yet"
 # error on native — the first gap found in this session's parity audit.
+# tanh: correctly rounded (CORE-MATH); these inputs CPython rounds the same.
+run_case math_tanh 'import math\nprint(math.tanh(0.5))\nprint(math.tanh(-2.0))\nprint(math.tanh(20.0))\nprint(math.tanh(-0.0))\nfrom math import tanh\nprint(tanh(3))\n' '0.46211715726000974\n-0.9640275800758169\n1.0\n-0.0\n0.9950547536867305' || fails=$((fails+1))
 run_case math_fabs_etc 'import math\nprint(math.fabs(-2.5))\nprint(math.floor(-2.7))\nprint(math.ceil(-2.1))\nprint(math.trunc(-2.9))\n' '2.5\n-3\n-2\n-2' || fails=$((fails+1))
 run_case random_parity 'import random\nprint(random.randint(1, 100))\nprint(random.random())\nxs = [1, 2, 3, 4, 5]\nrandom.shuffle(xs)\nprint(xs)\nprint(random.choice([1]))\nrandom.seed(7)\nprint(random.randint(1, 100))\n' '70\n0.3458877553122256\n[1, 2, 3, 5, 4]\n1\n43' || fails=$((fails+1))
 

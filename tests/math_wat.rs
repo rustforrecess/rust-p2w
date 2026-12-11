@@ -43,6 +43,7 @@ fn instantiate() -> (Store<()>, Instance) {
          (export \"acos\" (func $mw_m_acos))
          (export \"atan\" (func $mw_m_atan))
          (export \"atan2\" (func $mw_m_atan2))
+         (export \"tanh\" (func $mw_m_tanh))
          (export \"hypot\" (func $mw_m_hypot)))",
         rust_p2w::MATH_MEMORY,
         rust_p2w::MATH_GLOBALS,
@@ -198,6 +199,7 @@ fn trig_is_bit_identical_to_its_sources() {
         ("asin", crmath::cr_asin),
         ("acos", crmath::cr_acos),
         ("atan", crmath::cr_atan),
+        ("tanh", crmath::cr_tanh),
     ];
     for (name, oracle) in one {
         let f: TypedFunc<f64, f64> = instance.get_typed_func(&mut store, name).unwrap();

@@ -265,6 +265,10 @@ Ported, with each source file's copyright notice:
   src/binary64/acos/acos.c — Correctly-rounded arc cosine of binary64
   value. Copyright (c) 2024-2025 Alexei Sibidanov.
 
+  src/binary64/tanh/tanh.c — Correctly rounded hyperbolic tangent function
+  for binary64 values. Copyright (c) 2023-2026 Alexei Sibidanov, Cyprien
+  Peignier, Paul Zimmermann.
+
   src/binary64/pow/pow.c and pow.h — Correctly-rounded power function for
   two binary64 values. Copyright (c) 2022-2025 CERN and Inria. Authors: Tom
   Hubrecht and Paul Zimmermann. The algorithm is described in T. Hubrecht,

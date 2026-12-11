@@ -102,6 +102,7 @@ declare i32 @p2w_math_tan(i32)
 declare i32 @p2w_math_asin(i32)
 declare i32 @p2w_math_acos(i32)
 declare i32 @p2w_math_atan(i32)
+declare i32 @p2w_math_tanh(i32)
 declare i32 @p2w_math_radians(i32)
 declare i32 @p2w_math_degrees(i32)
 declare i32 @p2w_math_atan2(i32, i32)
@@ -4820,6 +4821,7 @@ impl<'a> FuncEmitter<'a> {
                 "asin" => "p2w_math_asin",
                 "acos" => "p2w_math_acos",
                 "atan" => "p2w_math_atan",
+                "tanh" => "p2w_math_tanh",
                 "radians" => "p2w_math_radians",
                 "degrees" => "p2w_math_degrees",
                 "pow" | "atan2" | "hypot" => {

@@ -1937,8 +1937,8 @@ fn random_helpers() -> Vec<Func> {
 
 pub(crate) const MATH_FNS: &[&str] = &[
     "sqrt", "fabs", "floor", "ceil", "trunc", "exp", "log", "log2", "log10", "pow", "sin", "cos",
-    "tan", "asin", "acos", "atan", "atan2", "hypot", "radians", "degrees", "isfinite", "isinf",
-    "isnan",
+    "tan", "asin", "acos", "atan", "atan2", "hypot", "tanh", "radians", "degrees", "isfinite",
+    "isinf", "isnan",
 ];
 
 /// `math.radians` / `math.degrees` multiply by these — CPython's `degToRad`
@@ -8448,7 +8448,8 @@ impl Gen {
             |op: &str| format!("(call $box (i32.trunc_sat_f64_s ({op} (call $unbox_f64 {x}))))");
         match method {
             "sqrt" => Ok(float("f64.sqrt")),
-            "exp" | "log" | "log2" | "log10" | "sin" | "cos" | "tan" | "asin" | "acos" | "atan" => {
+            "exp" | "log" | "log2" | "log10" | "sin" | "cos" | "tan" | "asin" | "acos" | "atan"
+            | "tanh" => {
                 self.uses_math = true;
                 Ok(float(&format!("call $mw_m_{method}")))
             }
