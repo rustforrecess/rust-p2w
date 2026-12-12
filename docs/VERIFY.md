@@ -1,6 +1,6 @@
 # Proving p2w functions in Lean — proposal
 
-**Status (2026-12-11): steps 1-3 BUILT — the translator (`p2w lean`), the oracle harnesses, and the checker (`p2w prove`); steps 4-5 are a proposal.** Every Lean example and every
+**Status (2026-12-11): steps 1-4 BUILT — the translator (`p2w lean`), the oracle harnesses, the checker (`p2w prove`), and the IDE's Prove panel; step 5 (lessons) is a proposal.** Every Lean example and every
 fact about Lean below was checked by running it in Lean 4.36.0; every fact
 about p2w by running p2w; every fact about Python by running CPython.
 
@@ -237,7 +237,12 @@ Each step's gate is a run, not a review.
    `exact` and `rfl` compare the two sides as written (or compute closed
    terms), where Lean also allows definitional unfolding; goals longer than
    Lean's 120-column line are not wrapped as Lean wraps them.
-4. **A Prove panel** in the IDE: Python, translation, theorem, goal state.
+4. **A Prove panel** in the IDE (BUILT, acornstem-ide `src/prove_panel.rs`):
+   the functions in Lean, a box for the student's theorems (kept in the
+   browser), the verdict, and the step-by-step view; errors give the
+   theorems' own line numbers (`prove::check_theorems`). Its Math view
+   (`←`, `=`, `∧ ∨ ¬`, `≤ ≥ ≠`) shows the Python in the notation the Lean
+   uses. Checked in Chrome by `e2e_prove_panel`.
 5. **Lessons**, on our own examples: `clamp`, leap years, the division table
    above as its own lesson.
 
