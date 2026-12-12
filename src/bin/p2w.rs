@@ -93,6 +93,26 @@ fn main() {
                 }
             }
         }
+        "prove" => {
+            let steps = rest.iter().any(|a| a == "--steps");
+            let files: Vec<String> = rest.iter().filter(|a| *a != "--steps").cloned().collect();
+            let source = match read_source(&files) {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("p2w: {e}");
+                    std::process::exit(2);
+                }
+            };
+            let c = rust_p2w::prove::check(&source);
+            print!("{}", c.output);
+            if steps {
+                print!("{}", c.steps);
+            }
+            for e in &c.errors {
+                eprintln!("{e}");
+            }
+            std::process::exit(if c.ok() { 0 } else { 1 });
+        }
         "concepts" => {
             let source = match read_source(rest) {
                 Ok(s) => s,
@@ -195,6 +215,10 @@ USAGE:
     p2w concepts [FILE]     concept evidence only, as JSON
     p2w lean [FILE]         its int functions as Lean 4 definitions
                             (docs/VERIFY.md); the rest listed with reasons
+    p2w prove [FILE]        check a reduced-Lean file's theorems; prints what
+                            Lean would (trace_state, #eval), errors to stderr
+                            --steps  the goals after every tactic, and why
+                            omega holds or a counterexample
     p2w run [FILE]          execute it under a fuel budget; JSON to stdout
                             --fuel N, --stdin TEXT  (needs --features run)
                             --file NAME=PATH  stage a real file for open()

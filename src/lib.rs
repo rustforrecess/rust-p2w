@@ -123,6 +123,7 @@ mod js_string_host;
 mod kid_messages;
 pub mod lean;
 pub mod messages;
+pub mod prove;
 
 /// Minimal RFC 8259 string escaping, for the harness's hand-written JSON.
 ///

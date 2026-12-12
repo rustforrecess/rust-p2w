@@ -1,6 +1,6 @@
 # Proving p2w functions in Lean — proposal
 
-**Status: step 1 BUILT (2026-12-11): the translator, `p2w lean FILE`, checked by `tools/lean_diff.py`; steps 2-5 are a proposal.** Every Lean example and every
+**Status (2026-12-11): steps 1-3 BUILT — the translator (`p2w lean`), the oracle harnesses, and the checker (`p2w prove`); steps 4-5 are a proposal.** Every Lean example and every
 fact about Lean below was checked by running it in Lean 4.36.0; every fact
 about p2w by running p2w; every fact about Python by running CPython.
 
@@ -209,9 +209,31 @@ Each step's gate is a run, not a review.
    makes 56 cases disagree, so the check can fail.
 2. **Oracle harness** in WSL, beside Kani: every example and lesson file runs
    through real Lean.
-3. **Checker** for the reduced tactic set, with goal states, counterexamples
-   and certificates. Gate: accepts exactly what Lean accepts on the examples.
-   Where it lives is open: rust-p2w, or beside sequent's proof checker.
+3. **Checker** (BUILT): `src/prove.rs`; `p2w prove FILE` prints what Lean
+   would (`trace_state` goal states, `#eval` values) and the errors;
+   `--steps` adds the teaching view: the goals after every tactic, and for
+   `omega` the facts it used, then either the steps that combine them into
+   an impossibility or a counterexample, which is checked against those
+   facts before it is shown. Gate: `python tools/lean_prove_diff.py` runs
+   real Lean and `p2w prove` on `tests/lean/proofs/*.lean` and on
+   `p2w lean first_slice.py` followed by `first_slice.proofs.lean`; the
+   verdicts must agree, and where both accept, the output must be identical.
+   First run: 6 files, 0 disagreements (2 accepted with identical goal
+   states and values, 4 rejected by both). Printing `h✝` as `h†` instead
+   makes the gate fail at the first differing line.
+
+   Its `omega` matches what Lean's was measured to accept: ∧ ∨ ¬ → ↔ over
+   integer (in)equalities and `≠`, a goal starting with ∀, and anything
+   non-linear (a call, `a * b`, an `if`, `Int.fdiv`) as an opaque term. It
+   eliminates variables with integer tightening, which can fail to decide a
+   goal Lean's `omega` proves (it then says so; it never proves what Lean
+   would reject, since every proof it accepts is a derivation it shows).
+
+   Known limits, each a case where the checker refuses something Lean
+   accepts: definitions that use `let` (`unfold` and `#eval` say so);
+   `exact` and `rfl` compare the two sides as written (or compute closed
+   terms), where Lean also allows definitional unfolding; goals longer than
+   Lean's 120-column line are not wrapped as Lean wraps them.
 4. **A Prove panel** in the IDE: Python, translation, theorem, goal state.
 5. **Lessons**, on our own examples: `clamp`, leap years, the division table
    above as its own lesson.

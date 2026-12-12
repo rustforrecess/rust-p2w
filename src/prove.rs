@@ -1,0 +1,2020 @@
+//! A proof checker for a reduced Lean 4 (docs/VERIFY.md, plan step 3).
+//!
+//! It reads the Lean that `p2w lean` writes plus a student's theorems, runs
+//! the reduced tactic set (`intro`, `unfold`, `split`, `constructor`,
+//! `exact`, `rfl`, `omega`, with `·` bullets and `<;>`), and prints goal
+//! states exactly as Lean prints them, so a classroom without Lean sees what
+//! Lean would show. Real Lean is the oracle: `tools/lean_prove_diff.py`
+//! runs both on the same files and the goal states and verdicts must match.
+//!
+//! What it adds to Lean is the reason. Where Lean's `omega` says only that
+//! a goal holds or prints constraints over renamed variables, this one
+//! keeps the derivation: for a proved case, the steps that combine the
+//! facts into an impossibility (each checkable by hand); for a failed one,
+//! a counterexample in the student's own names.
+//!
+//! Its `omega` follows the measured behaviour of Lean's (docs/VERIFY.md):
+//! hypotheses built with ∧ ∨ ¬ → ↔ over (in)equalities of integers, `≠`,
+//! a goal that starts with ∀, and every subterm that isn't linear (a call,
+//! `a * b`, an `if`, `Int.fdiv`) as an opaque atom. It eliminates variables
+//! Fourier-Motzkin style, tightening each inequality by the gcd of its
+//! coefficients (sound over the integers), and gives up rather than guess
+//! where that is not enough to decide.
+
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+
+// ---------------------------------------------------------------------------
+// Terms and propositions
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq)]
+enum E {
+    Num(i128),
+    Var(String),
+    App(String, Vec<E>),
+    Neg(Box<E>),
+    Arith(char, Box<E>, Box<E>),
+    Cmp(Cmp, Box<E>, Box<E>),
+    And(Box<E>, Box<E>),
+    Or(Box<E>, Box<E>),
+    Not(Box<E>),
+    Imp(Box<E>, Box<E>),
+    Iff(Box<E>, Box<E>),
+    Forall(Vec<String>, Box<E>),
+    Ite(Box<E>, Box<E>, Box<E>),
+    True,
+    False,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Cmp {
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    Eq,
+    Ne,
+}
+
+impl Cmp {
+    fn sym(self) -> &'static str {
+        match self {
+            Cmp::Lt => "<",
+            Cmp::Le => "≤",
+            Cmp::Gt => ">",
+            Cmp::Ge => "≥",
+            Cmp::Eq => "=",
+            Cmp::Ne => "≠",
+        }
+    }
+}
+
+fn b(e: E) -> Box<E> {
+    Box::new(e)
+}
+
+/// Replace free variables, by name.
+fn subst(e: &E, map: &BTreeMap<String, E>) -> E {
+    let s = |x: &E| b(subst(x, map));
+    match e {
+        E::Var(v) => map.get(v).cloned().unwrap_or_else(|| e.clone()),
+        E::Num(_) | E::True | E::False => e.clone(),
+        E::App(f, args) => E::App(f.clone(), args.iter().map(|a| subst(a, map)).collect()),
+        E::Neg(x) => E::Neg(s(x)),
+        E::Not(x) => E::Not(s(x)),
+        E::Arith(o, x, y) => E::Arith(*o, s(x), s(y)),
+        E::Cmp(o, x, y) => E::Cmp(*o, s(x), s(y)),
+        E::And(x, y) => E::And(s(x), s(y)),
+        E::Or(x, y) => E::Or(s(x), s(y)),
+        E::Imp(x, y) => E::Imp(s(x), s(y)),
+        E::Iff(x, y) => E::Iff(s(x), s(y)),
+        E::Ite(c, x, y) => E::Ite(s(c), s(x), s(y)),
+        E::Forall(vs, body) => {
+            let mut inner = map.clone();
+            for v in vs {
+                inner.remove(v);
+            }
+            E::Forall(vs.clone(), b(subst(body, &inner)))
+        }
+    }
+}
+
+/// Rewrite every subterm equal to `from` into `to`.
+fn replace(e: &E, from: &E, to: &E) -> E {
+    if e == from {
+        return to.clone();
+    }
+    let r = |x: &E| b(replace(x, from, to));
+    match e {
+        E::Num(_) | E::Var(_) | E::True | E::False => e.clone(),
+        E::App(f, args) => E::App(
+            f.clone(),
+            args.iter().map(|a| replace(a, from, to)).collect(),
+        ),
+        E::Neg(x) => E::Neg(r(x)),
+        E::Not(x) => E::Not(r(x)),
+        E::Arith(o, x, y) => E::Arith(*o, r(x), r(y)),
+        E::Cmp(o, x, y) => E::Cmp(*o, r(x), r(y)),
+        E::And(x, y) => E::And(r(x), r(y)),
+        E::Or(x, y) => E::Or(r(x), r(y)),
+        E::Imp(x, y) => E::Imp(r(x), r(y)),
+        E::Iff(x, y) => E::Iff(r(x), r(y)),
+        E::Ite(c, x, y) => E::Ite(r(c), r(x), r(y)),
+        E::Forall(vs, body) => E::Forall(vs.clone(), r(body)),
+    }
+}
+
+/// The first `if` in reading order, the one Lean's `split` takes.
+fn first_ite(e: &E) -> Option<&E> {
+    match e {
+        E::Ite(..) => Some(e),
+        E::Num(_) | E::Var(_) | E::True | E::False => None,
+        E::App(_, args) => args.iter().find_map(first_ite),
+        E::Neg(x) | E::Not(x) => first_ite(x),
+        E::Forall(_, x) => first_ite(x),
+        E::Arith(_, x, y)
+        | E::Cmp(_, x, y)
+        | E::And(x, y)
+        | E::Or(x, y)
+        | E::Imp(x, y)
+        | E::Iff(x, y) => first_ite(x).or_else(|| first_ite(y)),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Printing, as Lean prints
+// ---------------------------------------------------------------------------
+
+const MAX: u32 = 1024;
+
+/// Text, binding strength, and whether it ends in an open `if` or `∀` (which
+/// then needs brackets anywhere but last).
+fn show(e: &E) -> (String, u32, bool) {
+    let paren = |t: (String, u32, bool), need: u32, last: bool| -> String {
+        if t.1 < need && !(last && t.2) || (t.2 && !last) {
+            format!("({})", t.0)
+        } else {
+            t.0
+        }
+    };
+    match e {
+        E::Num(n) => (n.to_string(), MAX, false),
+        E::Var(v) => (v.clone(), MAX, false),
+        E::True => ("True".into(), MAX, false),
+        E::False => ("False".into(), MAX, false),
+        E::App(f, args) => {
+            let mut s = f.clone();
+            for a in args {
+                s.push(' ');
+                s.push_str(&paren(show(a), MAX, false));
+            }
+            (s, MAX - 1, false)
+        }
+        E::Neg(x) => (format!("-{}", paren(show(x), 75, false)), 75, false),
+        E::Not(x) => {
+            let t = show(x);
+            let open = t.2;
+            (format!("¬{}", paren(t, 40, true)), 40, open)
+        }
+        E::Arith(o, x, y) => {
+            let p = if *o == '*' { 70 } else { 65 };
+            let r = show(y);
+            let open = r.2;
+            (
+                format!("{} {o} {}", paren(show(x), p, false), paren(r, p + 1, true)),
+                p,
+                open,
+            )
+        }
+        E::Cmp(o, x, y) => {
+            let r = show(y);
+            let open = r.2;
+            (
+                format!(
+                    "{} {} {}",
+                    paren(show(x), 51, false),
+                    o.sym(),
+                    paren(r, 51, true)
+                ),
+                50,
+                open,
+            )
+        }
+        E::And(x, y) | E::Or(x, y) | E::Imp(x, y) | E::Iff(x, y) => {
+            let (sym, p) = match e {
+                E::And(..) => ("∧", 35),
+                E::Or(..) => ("∨", 30),
+                E::Imp(..) => ("→", 25),
+                _ => ("↔", 20),
+            };
+            let r = show(y);
+            let open = r.2;
+            (
+                format!(
+                    "{} {sym} {}",
+                    paren(show(x), p + 1, false),
+                    paren(r, p, true)
+                ),
+                p,
+                open,
+            )
+        }
+        E::Ite(c, x, y) => (
+            format!(
+                "if {} then {} else {}",
+                show(c).0,
+                show(x).0,
+                paren(show(y), 0, true)
+            ),
+            0,
+            true,
+        ),
+        E::Forall(vs, body) => (
+            format!("∀ ({} : Int), {}", vs.join(" "), show(body).0),
+            0,
+            true,
+        ),
+    }
+}
+
+fn text(e: &E) -> String {
+    show(e).0
+}
+
+// ---------------------------------------------------------------------------
+// Reading the reduced Lean
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq)]
+enum Tok {
+    Id(String),
+    Num(i128),
+    Sym(&'static str),
+}
+
+const SYMS: &[(&str, &str)] = &[
+    ("<;>", "<;>"),
+    (":=", ":="),
+    ("<->", "↔"),
+    ("<=", "≤"),
+    (">=", "≥"),
+    ("!=", "≠"),
+    ("->", "→"),
+    ("/\\", "∧"),
+    ("\\/", "∨"),
+    ("↔", "↔"),
+    ("≤", "≤"),
+    ("≥", "≥"),
+    ("≠", "≠"),
+    ("→", "→"),
+    ("∧", "∧"),
+    ("∨", "∨"),
+    ("¬", "¬"),
+    ("∀", "∀"),
+    ("·", "·"),
+    ("(", "("),
+    (")", ")"),
+    (":", ":"),
+    (",", ","),
+    ("<", "<"),
+    (">", ">"),
+    ("=", "="),
+    ("+", "+"),
+    ("-", "-"),
+    ("*", "*"),
+];
+
+fn lex(s: &str, line: usize) -> Result<Vec<Tok>, String> {
+    let mut out = Vec::new();
+    let mut rest = s;
+    while let Some(c) = rest.chars().next() {
+        if c.is_whitespace() {
+            rest = &rest[c.len_utf8()..];
+            continue;
+        }
+        if let Some((pat, sym)) = SYMS.iter().find(|(p, _)| rest.starts_with(p)) {
+            out.push(Tok::Sym(sym));
+            rest = &rest[pat.len()..];
+            continue;
+        }
+        if c == '«' {
+            let end = rest
+                .find('»')
+                .ok_or(format!("line {line}: a « without its »"))?;
+            out.push(Tok::Id(rest[..end + '»'.len_utf8()].to_string()));
+            rest = &rest[end + '»'.len_utf8()..];
+            continue;
+        }
+        if c.is_ascii_digit() {
+            let n = rest
+                .find(|c: char| !c.is_ascii_digit())
+                .unwrap_or(rest.len());
+            let v = rest[..n]
+                .parse::<i128>()
+                .map_err(|_| format!("line {line}: a number too big for this checker"))?;
+            out.push(Tok::Num(v));
+            rest = &rest[n..];
+            continue;
+        }
+        if c.is_alphabetic() || c == '_' {
+            let n = rest
+                .find(|c: char| !(c.is_alphanumeric() || c == '_' || c == '\'' || c == '.'))
+                .unwrap_or(rest.len());
+            let word = &rest[..n];
+            if word == "forall" {
+                out.push(Tok::Sym("∀"));
+            } else {
+                out.push(Tok::Id(word.to_string()));
+            }
+            rest = &rest[n..];
+            continue;
+        }
+        return Err(format!("line {line}: `{c}` isn't in the reduced Lean"));
+    }
+    Ok(out)
+}
+
+struct Parser<'a> {
+    toks: &'a [Tok],
+    i: usize,
+    line: usize,
+}
+
+impl Parser<'_> {
+    fn peek(&self) -> Option<&Tok> {
+        self.toks.get(self.i)
+    }
+    fn is_sym(&self, s: &str) -> bool {
+        matches!(self.peek(), Some(Tok::Sym(x)) if *x == s)
+    }
+    fn is_id(&self, s: &str) -> bool {
+        matches!(self.peek(), Some(Tok::Id(x)) if x == s)
+    }
+    fn eat(&mut self, s: &str) -> Result<(), String> {
+        if self.is_sym(s) || self.is_id(s) {
+            self.i += 1;
+            Ok(())
+        } else {
+            Err(self.err(&format!("`{s}`")))
+        }
+    }
+    fn err(&self, want: &str) -> String {
+        match self.peek() {
+            Some(t) => format!("line {}: expected {want}, found {}", self.line, tok_text(t)),
+            None => format!("line {}: expected {want}, but the line ends", self.line),
+        }
+    }
+    fn ident(&mut self) -> Result<String, String> {
+        match self.peek() {
+            Some(Tok::Id(s)) => {
+                let s = s.clone();
+                self.i += 1;
+                Ok(s)
+            }
+            _ => Err(self.err("a name")),
+        }
+    }
+
+    /// `(x y : Int)` binders and `(h : P)` hypotheses, in order.
+    fn binders(&mut self) -> Result<Vec<Entry>, String> {
+        let mut out = Vec::new();
+        while self.is_sym("(") {
+            self.i += 1;
+            let mut names = vec![self.ident()?];
+            while let Some(Tok::Id(_)) = self.peek() {
+                names.push(self.ident()?);
+            }
+            self.eat(":")?;
+            if self.is_id("Int") {
+                self.i += 1;
+                out.extend(names.into_iter().map(|n| Entry {
+                    name: Some(n),
+                    ty: Ty::Int,
+                }));
+            } else {
+                let p = self.expr(0)?;
+                out.extend(names.into_iter().map(|n| Entry {
+                    name: Some(n),
+                    ty: Ty::Prop(p.clone()),
+                }));
+            }
+            self.eat(")")?;
+        }
+        Ok(out)
+    }
+
+    fn expr(&mut self, min: u32) -> Result<E, String> {
+        let mut lhs = self.prefix()?;
+        loop {
+            let (lp, rp, mk): (u32, u32, fn(E, E) -> E) = match self.peek() {
+                Some(Tok::Sym("↔")) => (20, 21, |a, c| E::Iff(b(a), b(c))),
+                Some(Tok::Sym("→")) => (25, 25, |a, c| E::Imp(b(a), b(c))),
+                Some(Tok::Sym("∨")) => (30, 30, |a, c| E::Or(b(a), b(c))),
+                Some(Tok::Sym("∧")) => (35, 35, |a, c| E::And(b(a), b(c))),
+                Some(Tok::Sym("<")) => (50, 51, |a, c| E::Cmp(Cmp::Lt, b(a), b(c))),
+                Some(Tok::Sym("≤")) => (50, 51, |a, c| E::Cmp(Cmp::Le, b(a), b(c))),
+                Some(Tok::Sym(">")) => (50, 51, |a, c| E::Cmp(Cmp::Gt, b(a), b(c))),
+                Some(Tok::Sym("≥")) => (50, 51, |a, c| E::Cmp(Cmp::Ge, b(a), b(c))),
+                Some(Tok::Sym("=")) => (50, 51, |a, c| E::Cmp(Cmp::Eq, b(a), b(c))),
+                Some(Tok::Sym("≠")) => (50, 51, |a, c| E::Cmp(Cmp::Ne, b(a), b(c))),
+                Some(Tok::Sym("+")) => (65, 66, |a, c| E::Arith('+', b(a), b(c))),
+                Some(Tok::Sym("-")) => (65, 66, |a, c| E::Arith('-', b(a), b(c))),
+                Some(Tok::Sym("*")) => (70, 71, |a, c| E::Arith('*', b(a), b(c))),
+                _ => break,
+            };
+            if lp < min {
+                break;
+            }
+            self.i += 1;
+            let rhs = self.expr(rp)?;
+            lhs = mk(lhs, rhs);
+        }
+        Ok(lhs)
+    }
+
+    fn starts_atom(&self) -> bool {
+        matches!(self.peek(), Some(Tok::Num(_)) | Some(Tok::Sym("(")))
+            || matches!(self.peek(), Some(Tok::Id(s)) if !KEYWORDS.contains(&s.as_str()))
+    }
+
+    fn atom(&mut self) -> Result<E, String> {
+        match self.peek().cloned() {
+            Some(Tok::Num(n)) => {
+                self.i += 1;
+                Ok(E::Num(n))
+            }
+            Some(Tok::Sym("(")) => {
+                self.i += 1;
+                let e = self.expr(0)?;
+                self.eat(")")?;
+                Ok(e)
+            }
+            Some(Tok::Id(s)) if s == "True" => {
+                self.i += 1;
+                Ok(E::True)
+            }
+            Some(Tok::Id(s)) if s == "False" => {
+                self.i += 1;
+                Ok(E::False)
+            }
+            Some(Tok::Id(s)) if !KEYWORDS.contains(&s.as_str()) => {
+                self.i += 1;
+                Ok(E::Var(s))
+            }
+            _ => Err(self.err("a term")),
+        }
+    }
+
+    fn prefix(&mut self) -> Result<E, String> {
+        if self.is_sym("-") {
+            self.i += 1;
+            return Ok(E::Neg(b(self.expr(75)?)));
+        }
+        if self.is_sym("¬") {
+            self.i += 1;
+            return Ok(E::Not(b(self.expr(40)?)));
+        }
+        if self.is_id("if") {
+            self.i += 1;
+            let c = self.expr(0)?;
+            self.eat("then")?;
+            let x = self.expr(0)?;
+            self.eat("else")?;
+            let y = self.expr(0)?;
+            return Ok(E::Ite(b(c), b(x), b(y)));
+        }
+        if self.is_sym("∀") {
+            self.i += 1;
+            let mut vs = Vec::new();
+            if self.is_sym("(") {
+                for e in self.binders()? {
+                    if e.ty != Ty::Int {
+                        return Err(format!(
+                            "line {}: ∀ over something other than Int isn't in the reduced Lean",
+                            self.line
+                        ));
+                    }
+                    vs.push(e.name.unwrap_or_default());
+                }
+            } else {
+                while let Some(Tok::Id(_)) = self.peek() {
+                    if self.is_id("Int") {
+                        break;
+                    }
+                    vs.push(self.ident()?);
+                }
+                if self.is_sym(":") {
+                    self.i += 1;
+                    self.eat("Int")?;
+                }
+            }
+            self.eat(",")?;
+            let body = self.expr(0)?;
+            return Ok(E::Forall(vs, b(body)));
+        }
+        let head = self.atom()?;
+        if let E::Var(f) = &head
+            && self.starts_atom()
+        {
+            let mut args = Vec::new();
+            while self.starts_atom() {
+                args.push(self.atom()?);
+            }
+            return Ok(E::App(f.clone(), args));
+        }
+        Ok(head)
+    }
+}
+
+const KEYWORDS: &[&str] = &["if", "then", "else", "Int", "by", "fun", "let"];
+
+fn tok_text(t: &Tok) -> String {
+    match t {
+        Tok::Id(s) => format!("`{s}`"),
+        Tok::Num(n) => format!("`{n}`"),
+        Tok::Sym(s) => format!("`{s}`"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Goals
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq)]
+enum Ty {
+    Int,
+    Prop(E),
+}
+
+/// One line of the context: a variable or a hypothesis. A `None` name is
+/// inaccessible (Lean's `h✝`): made by `split`, unusable by name.
+#[derive(Debug, Clone, PartialEq)]
+struct Entry {
+    name: Option<String>,
+    ty: Ty,
+}
+
+#[derive(Debug, Clone)]
+struct Goal {
+    tag: String,
+    ctx: Vec<Entry>,
+    target: E,
+}
+
+const SUPERSCRIPTS: [char; 10] = ['⁰', '¹', '²', '³', '⁴', '⁵', '⁶', '⁷', '⁸', '⁹'];
+
+fn superscript(n: usize) -> String {
+    n.to_string()
+        .chars()
+        .map(|c| SUPERSCRIPTS[c.to_digit(10).unwrap_or(0) as usize])
+        .collect()
+}
+
+impl Goal {
+    /// The goal as Lean prints it.
+    fn render(&self) -> String {
+        let mut out = String::new();
+        if !self.tag.is_empty() {
+            let _ = writeln!(out, "case {}", self.tag);
+        }
+        // Inaccessible names count back from the newest: h✝, h✝¹, h✝², …
+        let total = self.ctx.iter().filter(|e| e.name.is_none()).count();
+        let mut seen = 0;
+        let names: Vec<String> = self
+            .ctx
+            .iter()
+            .map(|e| match &e.name {
+                Some(n) => n.clone(),
+                None => {
+                    seen += 1;
+                    let age = total - seen;
+                    if age == 0 {
+                        "h✝".to_string()
+                    } else {
+                        format!("h✝{}", superscript(age))
+                    }
+                }
+            })
+            .collect();
+        let mut i = 0;
+        while i < self.ctx.len() {
+            let mut j = i + 1;
+            while j < self.ctx.len() && self.ctx[j].ty == self.ctx[i].ty {
+                j += 1;
+            }
+            let ty = match &self.ctx[i].ty {
+                Ty::Int => "Int".to_string(),
+                Ty::Prop(p) => text(p),
+            };
+            let _ = writeln!(out, "{} : {ty}", names[i..j].join(" "));
+            i = j;
+        }
+        let _ = write!(out, "⊢ {}", text(&self.target));
+        out
+    }
+
+    fn hyp(&self, name: &str) -> Option<&E> {
+        self.ctx.iter().rev().find_map(|e| match (&e.name, &e.ty) {
+            (Some(n), Ty::Prop(p)) if n == name => Some(p),
+            _ => None,
+        })
+    }
+}
+
+fn render_goals(goals: &[Goal]) -> String {
+    goals
+        .iter()
+        .map(Goal::render)
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
+fn join_tag(parent: &str, child: &str) -> String {
+    if parent.is_empty() {
+        child.to_string()
+    } else {
+        format!("{parent}.{child}")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tactics
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+enum Tac {
+    Intro(Vec<String>),
+    Unfold(Vec<String>),
+    Split,
+    Constructor,
+    Exact(String),
+    Rfl,
+    Omega,
+    Trace,
+    Bullet(Vec<(usize, Tac)>),
+    All(Box<Tac>, Box<Tac>),
+}
+
+/// A definition `p2w lean` wrote: parameters and body.
+#[derive(Debug, Clone)]
+struct Def {
+    params: Vec<String>,
+    body: E,
+}
+
+/// What the checker says about one file.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Checked {
+    /// What Lean would print: `trace_state` goals and `#eval` values, in order.
+    pub output: String,
+    /// One per problem, in the student's terms, with its line.
+    pub errors: Vec<String>,
+    /// The teaching view: each tactic, the goals after it, and for `omega`
+    /// the derivation or the counterexample.
+    pub steps: String,
+}
+
+impl Checked {
+    pub fn ok(&self) -> bool {
+        self.errors.is_empty()
+    }
+}
+
+struct Checker {
+    defs: BTreeMap<String, Def>,
+    out: String,
+    steps: String,
+}
+
+/// Check every `def`, `theorem`, `example` and `#eval` in `source`.
+pub fn check(source: &str) -> Checked {
+    let mut c = Checker {
+        defs: BTreeMap::new(),
+        out: String::new(),
+        steps: String::new(),
+    };
+    let mut errors = Vec::new();
+    for item in items(source) {
+        if let Err(e) = c.item(&item) {
+            errors.push(e);
+        }
+    }
+    Checked {
+        output: c.out,
+        errors,
+        steps: c.steps,
+    }
+}
+
+/// A top-level item: its first line number and its lines (number, text),
+/// comments removed.
+struct Item {
+    lines: Vec<(usize, String)>,
+}
+
+fn items(source: &str) -> Vec<Item> {
+    let mut out: Vec<Item> = Vec::new();
+    for (n, raw) in source.lines().enumerate() {
+        let line = match raw.find("--") {
+            Some(i) => &raw[..i],
+            None => raw,
+        };
+        if line.trim().is_empty() {
+            continue;
+        }
+        let starts = !line.starts_with(char::is_whitespace);
+        if starts || out.is_empty() {
+            out.push(Item { lines: Vec::new() });
+        }
+        if let Some(it) = out.last_mut() {
+            it.lines.push((n + 1, line.trim_end().to_string()));
+        }
+    }
+    out
+}
+
+impl Checker {
+    fn item(&mut self, item: &Item) -> Result<(), String> {
+        let (first_line, first) = &item.lines[0];
+        let word = first.split_whitespace().next().unwrap_or("");
+        match word {
+            "def" => self.def(item),
+            "theorem" | "example" => self.theorem(item),
+            "#eval" => {
+                let all: String = item
+                    .lines
+                    .iter()
+                    .map(|(_, l)| l.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let toks = lex(all.trim_start_matches("#eval"), *first_line)?;
+                let mut p = Parser {
+                    toks: &toks,
+                    i: 0,
+                    line: *first_line,
+                };
+                let e = p.expr(0)?;
+                let v = self.eval(&e, *first_line)?;
+                let _ = writeln!(self.out, "{v}");
+                Ok(())
+            }
+            _ => Err(format!(
+                "line {first_line}: `{word}` isn't in the reduced Lean"
+            )),
+        }
+    }
+
+    fn def(&mut self, item: &Item) -> Result<(), String> {
+        let line = item.lines[0].0;
+        let all: String = item
+            .lines
+            .iter()
+            .map(|(_, l)| l.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        if all.contains(" let ") || all.contains(":= let") {
+            // Kept off the reduced set for now: Lean's goals then show `let`.
+            let name = all.split_whitespace().nth(1).unwrap_or("?").to_string();
+            self.defs.insert(
+                name,
+                Def {
+                    params: Vec::new(),
+                    body: E::Var("let".into()),
+                },
+            );
+            return Ok(());
+        }
+        let toks = lex(&all, line)?;
+        let mut p = Parser {
+            toks: &toks,
+            i: 0,
+            line,
+        };
+        p.eat("def")?;
+        let name = p.ident()?;
+        let params: Vec<String> = p
+            .binders()?
+            .into_iter()
+            .filter(|e| e.ty == Ty::Int)
+            .filter_map(|e| e.name)
+            .collect();
+        p.eat(":")?;
+        p.eat("Int")?;
+        p.eat(":=")?;
+        let body = p.expr(0)?;
+        if p.peek().is_some() {
+            return Err(p.err("the end of the definition"));
+        }
+        self.defs.insert(name, Def { params, body });
+        Ok(())
+    }
+
+    fn theorem(&mut self, item: &Item) -> Result<(), String> {
+        let line = item.lines[0].0;
+        // The statement runs up to `:= by`; the tactics follow.
+        let all: Vec<&(usize, String)> = item.lines.iter().collect();
+        let mut head = String::new();
+        let mut tactic_lines: Vec<(usize, usize, String)> = Vec::new(); // (line, indent, text)
+        let mut in_proof = false;
+        for (n, l) in &all {
+            if in_proof {
+                let indent = l.len() - l.trim_start().len();
+                tactic_lines.push((*n, indent, l.trim().to_string()));
+                continue;
+            }
+            if let Some(i) = l.find(":= by") {
+                head.push_str(&l[..i]);
+                head.push(' ');
+                in_proof = true;
+                let rest = l[i + ":= by".len()..].trim();
+                if !rest.is_empty() {
+                    tactic_lines.push((*n, usize::MAX / 2, rest.to_string()));
+                }
+            } else {
+                head.push_str(l);
+                head.push(' ');
+            }
+        }
+        if !in_proof {
+            return Err(format!(
+                "line {line}: a theorem here is proved with `:= by` and tactics"
+            ));
+        }
+        let toks = lex(&head, line)?;
+        let mut p = Parser {
+            toks: &toks,
+            i: 0,
+            line,
+        };
+        let kind = p.ident()?;
+        let name = if kind == "theorem" {
+            p.ident()?
+        } else {
+            "example".to_string()
+        };
+        let ctx = p.binders()?;
+        p.eat(":")?;
+        let target = p.expr(0)?;
+        if p.peek().is_some() {
+            return Err(p.err("`:= by`"));
+        }
+        let tactics = parse_block(&tactic_lines)?;
+        let _ = writeln!(self.steps, "theorem {name}");
+        let goals = vec![Goal {
+            tag: String::new(),
+            ctx,
+            target,
+        }];
+        let left = self.run(&tactics, goals)?;
+        if !left.is_empty() {
+            return Err(format!(
+                "line {line}: `{name}` isn't finished; still to prove:\n{}",
+                render_goals(&left)
+            ));
+        }
+        let _ = writeln!(self.steps, "  proved\n");
+        Ok(())
+    }
+
+    /// Run tactics on the goals; the goals left.
+    fn run(&mut self, tactics: &[(usize, Tac)], mut goals: Vec<Goal>) -> Result<Vec<Goal>, String> {
+        for (line, t) in tactics {
+            goals = self.tactic(*line, t, goals)?;
+            if !matches!(t, Tac::Trace | Tac::Bullet(_)) {
+                let state = if goals.is_empty() {
+                    "no goals".to_string()
+                } else {
+                    render_goals(&goals)
+                };
+                let _ = writeln!(
+                    self.steps,
+                    "  line {line}: {}\n{}\n",
+                    tac_name(t),
+                    indent(&state)
+                );
+            }
+        }
+        Ok(goals)
+    }
+
+    fn tactic(&mut self, line: usize, t: &Tac, mut goals: Vec<Goal>) -> Result<Vec<Goal>, String> {
+        if let Tac::Trace = t {
+            let _ = writeln!(self.out, "{}", render_goals(&goals));
+            return Ok(goals);
+        }
+        if goals.is_empty() {
+            return Err(format!(
+                "line {line}: there are no goals left for `{}`",
+                tac_name(t)
+            ));
+        }
+        if let Tac::All(first, then) = t {
+            let g = goals.remove(0);
+            let made = self.tactic(line, first, vec![g])?;
+            let mut out = Vec::new();
+            for g in made {
+                out.extend(self.tactic(line, then, vec![g])?);
+            }
+            out.extend(goals);
+            return Ok(out);
+        }
+        if let Tac::Bullet(inner) = t {
+            let g = goals.remove(0);
+            let left = self.run(inner, vec![g])?;
+            if !left.is_empty() {
+                return Err(format!(
+                    "line {line}: this `·` leaves goals unproved:\n{}",
+                    render_goals(&left)
+                ));
+            }
+            return Ok(goals);
+        }
+        let g = goals.remove(0);
+        let mut made = self.one(line, t, g)?;
+        made.extend(goals);
+        Ok(made)
+    }
+
+    /// One tactic on the main goal; the goals it leaves.
+    fn one(&mut self, line: usize, t: &Tac, mut g: Goal) -> Result<Vec<Goal>, String> {
+        match t {
+            Tac::Intro(names) => {
+                for n in names {
+                    g.target = match g.target {
+                        E::Forall(mut vs, body) if !vs.is_empty() => {
+                            let v = vs.remove(0);
+                            let body = subst(&body, &BTreeMap::from([(v, E::Var(n.clone()))]));
+                            g.ctx.push(Entry {
+                                name: Some(n.clone()),
+                                ty: Ty::Int,
+                            });
+                            if vs.is_empty() {
+                                body
+                            } else {
+                                E::Forall(vs, b(body))
+                            }
+                        }
+                        E::Imp(a, c) => {
+                            g.ctx.push(Entry {
+                                name: Some(n.clone()),
+                                ty: Ty::Prop(*a),
+                            });
+                            *c
+                        }
+                        other => {
+                            return Err(format!(
+                                "line {line}: `intro {n}` needs a goal that starts with ∀ or →; the goal is {}",
+                                text(&other)
+                            ));
+                        }
+                    };
+                }
+                Ok(vec![g])
+            }
+            Tac::Unfold(fs) => {
+                for f in fs {
+                    let def = self
+                        .defs
+                        .get(f)
+                        .ok_or(format!(
+                            "line {line}: there's no definition `{f}` to unfold"
+                        ))?
+                        .clone();
+                    if def.body == E::Var("let".into()) {
+                        return Err(format!(
+                            "line {line}: `{f}` uses `let`, which this checker doesn't unfold yet"
+                        ));
+                    }
+                    let before = g.target.clone();
+                    g.target = unfold(&g.target, f, &def);
+                    if g.target == before {
+                        return Err(format!("line {line}: the goal doesn't mention `{f}`"));
+                    }
+                }
+                Ok(vec![g])
+            }
+            Tac::Split => {
+                let ite = first_ite(&g.target).cloned().ok_or(format!(
+                    "line {line}: `split` needs an `if` in the goal; there isn't one"
+                ))?;
+                let E::Ite(c, x, y) = &ite else {
+                    unreachable!()
+                };
+                let mut yes = g.clone();
+                yes.tag = join_tag(&g.tag, "isTrue");
+                yes.ctx.push(Entry {
+                    name: None,
+                    ty: Ty::Prop((**c).clone()),
+                });
+                yes.target = replace(&g.target, &ite, x);
+                let mut no = g.clone();
+                no.tag = join_tag(&g.tag, "isFalse");
+                no.ctx.push(Entry {
+                    name: None,
+                    ty: Ty::Prop(E::Not(c.clone())),
+                });
+                no.target = replace(&g.target, &ite, y);
+                Ok(vec![yes, no])
+            }
+            Tac::Constructor => match &g.target {
+                E::And(x, y) => {
+                    let mut l = g.clone();
+                    l.tag = join_tag(&g.tag, "left");
+                    l.target = (**x).clone();
+                    let mut r = g.clone();
+                    r.tag = join_tag(&g.tag, "right");
+                    r.target = (**y).clone();
+                    Ok(vec![l, r])
+                }
+                other => Err(format!(
+                    "line {line}: `constructor` splits a goal of the form A ∧ B; the goal is {}",
+                    text(other)
+                )),
+            },
+            Tac::Exact(h) => match g.hyp(h) {
+                Some(p) if *p == g.target => Ok(Vec::new()),
+                Some(p) => Err(format!(
+                    "line {line}: `{h}` says {}, but the goal is {}",
+                    text(p),
+                    text(&g.target)
+                )),
+                None => Err(format!("line {line}: there's no hypothesis named `{h}`")),
+            },
+            Tac::Rfl => match &g.target {
+                E::Cmp(Cmp::Eq, x, y)
+                    if x == y
+                        || matches!(
+                            (self.eval(x, line), self.eval(y, line)),
+                            (Ok(a), Ok(c)) if a == c
+                        ) =>
+                {
+                    Ok(Vec::new())
+                }
+                other => Err(format!(
+                    "line {line}: `rfl` proves a goal whose two sides are the same; {} isn't",
+                    text(other)
+                )),
+            },
+            Tac::Omega => {
+                let report = omega(&g);
+                let _ = writeln!(self.steps, "{}", indent(&report.explanation));
+                if report.proved {
+                    Ok(Vec::new())
+                } else {
+                    Err(format!(
+                        "line {line}: omega could not prove the goal: {}",
+                        report.short
+                    ))
+                }
+            }
+            Tac::Trace | Tac::Bullet(_) | Tac::All(..) => unreachable!("handled by the caller"),
+        }
+    }
+
+    /// The value of a closed term, as `#eval` prints it.
+    fn eval(&self, e: &E, line: usize) -> Result<i128, String> {
+        let ev = |x: &E| self.eval(x, line);
+        let over = || format!("line {line}: a number too big for this checker");
+        match e {
+            E::Num(n) => Ok(*n),
+            E::Neg(x) => ev(x)?.checked_neg().ok_or_else(over),
+            E::Arith(o, x, y) => {
+                let (a, c) = (ev(x)?, ev(y)?);
+                match o {
+                    '+' => a.checked_add(c),
+                    '-' => a.checked_sub(c),
+                    _ => a.checked_mul(c),
+                }
+                .ok_or_else(over)
+            }
+            E::App(f, args) if f == "Int.fdiv" || f == "Int.fmod" => {
+                let (a, c) = (ev(&args[0])?, ev(&args[1])?);
+                if c == 0 {
+                    // Lean's division is total: fdiv a 0 = 0, fmod a 0 = a.
+                    return Ok(if f == "Int.fdiv" { 0 } else { a });
+                }
+                let q = a.div_euclid(c) - if c < 0 && a.rem_euclid(c) != 0 { 1 } else { 0 };
+                Ok(if f == "Int.fdiv" { q } else { a - q * c })
+            }
+            E::App(f, args) => {
+                let def = self
+                    .defs
+                    .get(f)
+                    .ok_or(format!("line {line}: there's no definition `{f}`"))?;
+                if def.body == E::Var("let".into()) {
+                    return Err(format!(
+                        "line {line}: `{f}` uses `let`, which this checker doesn't run yet"
+                    ));
+                }
+                let mut map = BTreeMap::new();
+                for (p, a) in def.params.iter().zip(args) {
+                    map.insert(p.clone(), E::Num(ev(a)?));
+                }
+                ev(&subst(&def.body, &map))
+            }
+            E::Ite(c, x, y) => {
+                if self.truth(c, line)? {
+                    ev(x)
+                } else {
+                    ev(y)
+                }
+            }
+            _ => Err(format!(
+                "line {line}: {} isn't a whole number this checker can compute",
+                text(e)
+            )),
+        }
+    }
+
+    fn truth(&self, p: &E, line: usize) -> Result<bool, String> {
+        match p {
+            E::True => Ok(true),
+            E::False => Ok(false),
+            E::Not(x) => Ok(!self.truth(x, line)?),
+            E::And(x, y) => Ok(self.truth(x, line)? && self.truth(y, line)?),
+            E::Or(x, y) => Ok(self.truth(x, line)? || self.truth(y, line)?),
+            E::Imp(x, y) => Ok(!self.truth(x, line)? || self.truth(y, line)?),
+            E::Iff(x, y) => Ok(self.truth(x, line)? == self.truth(y, line)?),
+            E::Cmp(o, x, y) => {
+                let (a, c) = (self.eval(x, line)?, self.eval(y, line)?);
+                Ok(match o {
+                    Cmp::Lt => a < c,
+                    Cmp::Le => a <= c,
+                    Cmp::Gt => a > c,
+                    Cmp::Ge => a >= c,
+                    Cmp::Eq => a == c,
+                    Cmp::Ne => a != c,
+                })
+            }
+            _ => Err(format!(
+                "line {line}: {} isn't a condition this checker can decide",
+                text(p)
+            )),
+        }
+    }
+}
+
+fn unfold(e: &E, f: &str, def: &Def) -> E {
+    match e {
+        E::App(g, args) if g == f => {
+            let args: Vec<E> = args.iter().map(|a| unfold(a, f, def)).collect();
+            let map: BTreeMap<String, E> = def.params.iter().cloned().zip(args).collect();
+            subst(&def.body, &map)
+        }
+        E::App(g, args) => E::App(g.clone(), args.iter().map(|a| unfold(a, f, def)).collect()),
+        E::Num(_) | E::Var(_) | E::True | E::False => e.clone(),
+        E::Neg(x) => E::Neg(b(unfold(x, f, def))),
+        E::Not(x) => E::Not(b(unfold(x, f, def))),
+        E::Arith(o, x, y) => E::Arith(*o, b(unfold(x, f, def)), b(unfold(y, f, def))),
+        E::Cmp(o, x, y) => E::Cmp(*o, b(unfold(x, f, def)), b(unfold(y, f, def))),
+        E::And(x, y) => E::And(b(unfold(x, f, def)), b(unfold(y, f, def))),
+        E::Or(x, y) => E::Or(b(unfold(x, f, def)), b(unfold(y, f, def))),
+        E::Imp(x, y) => E::Imp(b(unfold(x, f, def)), b(unfold(y, f, def))),
+        E::Iff(x, y) => E::Iff(b(unfold(x, f, def)), b(unfold(y, f, def))),
+        E::Ite(c, x, y) => E::Ite(
+            b(unfold(c, f, def)),
+            b(unfold(x, f, def)),
+            b(unfold(y, f, def)),
+        ),
+        E::Forall(vs, body) => E::Forall(vs.clone(), b(unfold(body, f, def))),
+    }
+}
+
+fn tac_name(t: &Tac) -> String {
+    match t {
+        Tac::Intro(n) => format!("intro {}", n.join(" ")),
+        Tac::Unfold(n) => format!("unfold {}", n.join(" ")),
+        Tac::Split => "split".into(),
+        Tac::Constructor => "constructor".into(),
+        Tac::Exact(h) => format!("exact {h}"),
+        Tac::Rfl => "rfl".into(),
+        Tac::Omega => "omega".into(),
+        Tac::Trace => "trace_state".into(),
+        Tac::Bullet(_) => "·".into(),
+        Tac::All(a, c) => format!("{} <;> {}", tac_name(a), tac_name(c)),
+    }
+}
+
+fn indent(s: &str) -> String {
+    s.lines()
+        .map(|l| format!("    {l}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Tactic lines (line, indent, text) into tactics. A `·` takes the lines
+/// indented past it.
+fn parse_block(lines: &[(usize, usize, String)]) -> Result<Vec<(usize, Tac)>, String> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < lines.len() {
+        let (n, ind, t) = &lines[i];
+        if let Some(rest) = t.strip_prefix('·').or_else(|| t.strip_prefix(". ")) {
+            let mut inner = vec![(*n, ind + 2, rest.trim().to_string())];
+            let mut j = i + 1;
+            while j < lines.len() && lines[j].1 > *ind && lines[j].1 != usize::MAX / 2 {
+                inner.push(lines[j].clone());
+                j += 1;
+            }
+            out.push((*n, Tac::Bullet(parse_block(&inner)?)));
+            i = j;
+            continue;
+        }
+        out.push((*n, parse_tactic(t, *n)?));
+        i += 1;
+    }
+    Ok(out)
+}
+
+fn parse_tactic(t: &str, line: usize) -> Result<Tac, String> {
+    if let Some((a, c)) = t.split_once("<;>") {
+        return Ok(Tac::All(
+            b_tac(parse_tactic(a.trim(), line)?),
+            b_tac(parse_tactic(c.trim(), line)?),
+        ));
+    }
+    let mut words = t.split_whitespace();
+    let head = words.next().unwrap_or("");
+    let args: Vec<String> = words.map(str::to_string).collect();
+    let none = |tac: Tac| -> Result<Tac, String> {
+        if args.is_empty() {
+            Ok(tac)
+        } else {
+            Err(format!("line {line}: `{head}` takes nothing after it here"))
+        }
+    };
+    match head {
+        "intro" if !args.is_empty() => Ok(Tac::Intro(args)),
+        "intro" => Err(format!(
+            "line {line}: name what `intro` introduces, like `intro h`"
+        )),
+        "unfold" if !args.is_empty() => Ok(Tac::Unfold(args)),
+        "unfold" => Err(format!(
+            "line {line}: say which definition to unfold, like `unfold clamp`"
+        )),
+        "exact" if args.len() == 1 => Ok(Tac::Exact(args[0].clone())),
+        "exact" => Err(format!(
+            "line {line}: `exact` takes the name of one hypothesis here"
+        )),
+        "split" => none(Tac::Split),
+        "constructor" => none(Tac::Constructor),
+        "rfl" => none(Tac::Rfl),
+        "omega" => none(Tac::Omega),
+        "trace_state" => none(Tac::Trace),
+        other => Err(format!(
+            "line {line}: `{other}` isn't in the reduced tactic set (intro, unfold, split, constructor, exact, rfl, omega)"
+        )),
+    }
+}
+
+fn b_tac(t: Tac) -> Box<Tac> {
+    Box::new(t)
+}
+
+// ---------------------------------------------------------------------------
+// omega
+// ---------------------------------------------------------------------------
+
+/// A linear form Σ c·atom + k over integer atoms.
+#[derive(Debug, Clone, PartialEq)]
+struct Lin {
+    c: BTreeMap<usize, i128>,
+    k: i128,
+}
+
+impl Lin {
+    fn konst(k: i128) -> Lin {
+        Lin {
+            c: BTreeMap::new(),
+            k,
+        }
+    }
+    fn add(&self, o: &Lin, s: i128) -> Option<Lin> {
+        let mut c = self.c.clone();
+        for (a, v) in &o.c {
+            let e = c.entry(*a).or_insert(0);
+            *e = e.checked_add(v.checked_mul(s)?)?;
+            if *e == 0 {
+                c.remove(a);
+            }
+        }
+        Some(Lin {
+            c,
+            k: self.k.checked_add(o.k.checked_mul(s)?)?,
+        })
+    }
+    fn scale(&self, s: i128) -> Option<Lin> {
+        Lin::konst(0).add(self, s)
+    }
+}
+
+/// A constraint `lin ≤ 0` or `lin = 0`, with how it was obtained.
+#[derive(Debug, Clone)]
+struct Fact {
+    lin: Lin,
+    eq: bool,
+    why: String,
+}
+
+struct Atoms {
+    list: Vec<E>,
+}
+
+impl Atoms {
+    fn id(&mut self, e: &E) -> usize {
+        if let Some(i) = self.list.iter().position(|x| x == e) {
+            return i;
+        }
+        self.list.push(e.clone());
+        self.list.len() - 1
+    }
+    fn name(&self, i: usize) -> String {
+        match &self.list[i] {
+            E::Var(v) => v.clone(),
+            e => format!("({})", text(e)),
+        }
+    }
+}
+
+fn linear(e: &E, atoms: &mut Atoms) -> Option<Lin> {
+    Some(match e {
+        E::Num(n) => Lin::konst(*n),
+        E::Neg(x) => linear(x, atoms)?.scale(-1)?,
+        E::Arith('+', x, y) => linear(x, atoms)?.add(&linear(y, atoms)?, 1)?,
+        E::Arith('-', x, y) => linear(x, atoms)?.add(&linear(y, atoms)?, -1)?,
+        E::Arith('*', x, y) => {
+            let (l, r) = (linear(x, atoms)?, linear(y, atoms)?);
+            if l.c.is_empty() {
+                r.scale(l.k)?
+            } else if r.c.is_empty() {
+                l.scale(r.k)?
+            } else {
+                atom(e, atoms)
+            }
+        }
+        _ => atom(e, atoms),
+    })
+}
+
+fn atom(e: &E, atoms: &mut Atoms) -> Lin {
+    Lin {
+        c: BTreeMap::from([(atoms.id(e), 1)]),
+        k: 0,
+    }
+}
+
+/// A literal: a comparison, possibly negated.
+#[derive(Debug, Clone)]
+struct Lit {
+    cmp: Cmp,
+    x: E,
+    y: E,
+    why: String,
+}
+
+/// The proposition as a disjunction of conjunctions of literals (DNF), or
+/// None if it isn't arithmetic.
+fn dnf(p: &E, positive: bool, why: &str) -> Option<Vec<Vec<Lit>>> {
+    let neg = |c: Cmp| match c {
+        Cmp::Lt => Cmp::Ge,
+        Cmp::Le => Cmp::Gt,
+        Cmp::Gt => Cmp::Le,
+        Cmp::Ge => Cmp::Lt,
+        Cmp::Eq => Cmp::Ne,
+        Cmp::Ne => Cmp::Eq,
+    };
+    let and = |a: Vec<Vec<Lit>>, c: Vec<Vec<Lit>>| -> Vec<Vec<Lit>> {
+        let mut out = Vec::new();
+        for x in &a {
+            for y in &c {
+                out.push(x.iter().chain(y).cloned().collect());
+            }
+        }
+        out
+    };
+    Some(match (p, positive) {
+        (E::True, true) | (E::False, false) => vec![vec![]],
+        (E::True, false) | (E::False, true) => vec![],
+        (E::Cmp(c, x, y), pos) => vec![vec![Lit {
+            cmp: if pos { *c } else { neg(*c) },
+            x: (**x).clone(),
+            y: (**y).clone(),
+            why: why.to_string(),
+        }]],
+        (E::Not(x), pos) => dnf(x, !pos, why)?,
+        (E::And(x, y), true) | (E::Or(x, y), false) => {
+            and(dnf(x, positive, why)?, dnf(y, positive, why)?)
+        }
+        (E::Or(x, y), true) | (E::And(x, y), false) => {
+            let mut a = dnf(x, positive, why)?;
+            a.extend(dnf(y, positive, why)?);
+            a
+        }
+        (E::Imp(x, y), true) => {
+            let mut a = dnf(x, false, why)?;
+            a.extend(dnf(y, true, why)?);
+            a
+        }
+        (E::Imp(x, y), false) => and(dnf(x, true, why)?, dnf(y, false, why)?),
+        (E::Iff(x, y), pos) => {
+            // (x ∧ y) ∨ (¬x ∧ ¬y), or its negation.
+            let both = and(dnf(x, true, why)?, dnf(y, pos, why)?);
+            let neither = and(dnf(x, false, why)?, dnf(y, !pos, why)?);
+            both.into_iter().chain(neither).collect()
+        }
+        _ => return None,
+    })
+}
+
+struct OmegaReport {
+    proved: bool,
+    short: String,
+    explanation: String,
+}
+
+const MAX_CASES: usize = 4096;
+const MAX_FACTS: usize = 4000;
+
+fn omega(g: &Goal) -> OmegaReport {
+    // A goal ∀ x, P: omega introduces x itself.
+    let mut target = g.target.clone();
+    while let E::Forall(_, body) = target {
+        target = *body;
+    }
+    let mut parts: Vec<Vec<Vec<Lit>>> = Vec::new();
+    for e in &g.ctx {
+        if let Ty::Prop(p) = &e.ty {
+            let why = e
+                .name
+                .clone()
+                .unwrap_or_else(|| "a case of `split`".to_string());
+            if let Some(d) = dnf(p, true, &why) {
+                parts.push(d);
+            }
+        }
+    }
+    let Some(goal) = dnf(&target, false, "the goal's opposite") else {
+        return OmegaReport {
+            proved: false,
+            short: "the goal isn't about whole numbers".into(),
+            explanation: "omega: the goal isn't arithmetic".into(),
+        };
+    };
+    parts.push(goal);
+    let mut cases: Vec<Vec<Lit>> = vec![vec![]];
+    for d in parts {
+        let mut next = Vec::new();
+        for c in &cases {
+            for x in &d {
+                next.push(c.iter().chain(x).cloned().collect::<Vec<_>>());
+            }
+        }
+        cases = next;
+        if cases.len() > MAX_CASES {
+            return OmegaReport {
+                proved: false,
+                short: "too many cases for this checker".into(),
+                explanation: "omega: too many cases".into(),
+            };
+        }
+    }
+    let mut explanation =
+        String::from("omega: assume the goal is false and look for a contradiction.\n");
+    let many = cases.len() > 1;
+    for (n, case) in cases.iter().enumerate() {
+        let mut atoms = Atoms { list: Vec::new() };
+        let mut facts = Vec::new();
+        let mut ne = Vec::new();
+        for l in case {
+            let (Some(x), Some(y)) = (linear(&l.x, &mut atoms), linear(&l.y, &mut atoms)) else {
+                return give_up("a number too big for this checker");
+            };
+            let Some(d) = x.add(&y, -1) else {
+                return give_up("a number too big for this checker");
+            };
+            let lit = format!("{} {} {}", text(&l.x), l.cmp.sym(), text(&l.y));
+            let why = format!("{lit}   (from {})", l.why);
+            let le = |lin: Lin| Fact {
+                lin,
+                eq: false,
+                why: why.clone(),
+            };
+            match l.cmp {
+                Cmp::Le => facts.push(le(d)),
+                Cmp::Lt => facts.push(le(d.add(&Lin::konst(1), 1).unwrap_or(d))),
+                Cmp::Ge => facts.push(le(d.scale(-1).unwrap_or(d))),
+                Cmp::Gt => facts.push(le(d
+                    .scale(-1)
+                    .and_then(|m| m.add(&Lin::konst(1), 1))
+                    .unwrap_or(d))),
+                Cmp::Eq => facts.push(Fact {
+                    lin: d,
+                    eq: true,
+                    why,
+                }),
+                Cmp::Ne => ne.push((d, lit.clone(), l.why.clone(), text(&l.x), text(&l.y))),
+            }
+        }
+        // a ≠ b splits into a < b or a > b, each its own case.
+        let mut variants: Vec<(Vec<String>, Vec<Fact>)> = vec![(Vec::new(), facts)];
+        for (d, lit, from, x, y) in ne {
+            let mut next = Vec::new();
+            for (label, v) in &variants {
+                let sides = [
+                    (format!("{x} < {y}"), d.add(&Lin::konst(1), 1)),
+                    (
+                        format!("{x} > {y}"),
+                        d.scale(-1).and_then(|m| m.add(&Lin::konst(1), 1)),
+                    ),
+                ];
+                for (side, lin) in sides {
+                    let Some(lin) = lin else {
+                        return give_up("a number too big for this checker");
+                    };
+                    let mut w = v.clone();
+                    w.push(Fact {
+                        lin,
+                        eq: false,
+                        why: format!("{side}   (one way {lit} holds; from {from})"),
+                    });
+                    let mut l = label.clone();
+                    l.push(side);
+                    next.push((l, w));
+                }
+            }
+            variants = next;
+        }
+        for (label, facts) in variants {
+            match (many, label.is_empty()) {
+                (true, true) => {
+                    let _ = writeln!(explanation, "case {}:", n + 1);
+                }
+                (true, false) => {
+                    let _ = writeln!(explanation, "case {}, with {}:", n + 1, label.join(" and "));
+                }
+                (false, false) => {
+                    let _ = writeln!(explanation, "with {}:", label.join(" and "));
+                }
+                (false, true) => {}
+            }
+            match refute(facts, &atoms) {
+                Refuted::Yes(steps) => explanation.push_str(&steps),
+                Refuted::No(val, steps) => {
+                    explanation.push_str(&steps);
+                    // Only a real counterexample is reported as one: every
+                    // literal of this case must hold at these values.
+                    let at = |e: &E, atoms: &mut Atoms| -> Option<i128> {
+                        let l = linear(e, atoms)?;
+                        let mut v = l.k;
+                        for (a, c) in &l.c {
+                            v = v.checked_add(c.checked_mul(val.get(a).copied().unwrap_or(0))?)?;
+                        }
+                        Some(v)
+                    };
+                    let holds =
+                        case.iter()
+                            .all(|l| match (at(&l.x, &mut atoms), at(&l.y, &mut atoms)) {
+                                (Some(x), Some(y)) => match l.cmp {
+                                    Cmp::Lt => x < y,
+                                    Cmp::Le => x <= y,
+                                    Cmp::Gt => x > y,
+                                    Cmp::Ge => x >= y,
+                                    Cmp::Eq => x == y,
+                                    Cmp::Ne => x != y,
+                                },
+                                _ => false,
+                            });
+                    if !holds {
+                        let why = "no contradiction found, but no whole-number example either"
+                            .to_string();
+                        let _ = writeln!(explanation, "  {why}");
+                        return OmegaReport {
+                            proved: false,
+                            short: why,
+                            explanation,
+                        };
+                    }
+                    let model: Vec<String> = (0..atoms.list.len())
+                        .map(|i| {
+                            format!("{} = {}", atoms.name(i), val.get(&i).copied().unwrap_or(0))
+                        })
+                        .collect();
+                    let short = format!("it is false when {}", model.join(", "));
+                    let _ = writeln!(explanation, "  no contradiction: {short}");
+                    return OmegaReport {
+                        proved: false,
+                        short,
+                        explanation,
+                    };
+                }
+                Refuted::Unknown(why) => {
+                    let _ = writeln!(explanation, "  {why}");
+                    return OmegaReport {
+                        proved: false,
+                        short: why,
+                        explanation,
+                    };
+                }
+            }
+        }
+    }
+    let _ = writeln!(explanation, "every case is impossible, so the goal holds.");
+    OmegaReport {
+        proved: true,
+        short: String::new(),
+        explanation,
+    }
+}
+
+fn give_up(why: &str) -> OmegaReport {
+    OmegaReport {
+        proved: false,
+        short: why.to_string(),
+        explanation: format!("omega: {why}"),
+    }
+}
+
+enum Refuted {
+    Yes(String),
+    /// Whole-number values for the atoms, by atom number.
+    No(BTreeMap<usize, i128>, String),
+    Unknown(String),
+}
+
+fn gcd(a: i128, b: i128) -> i128 {
+    if b == 0 { a.abs() } else { gcd(b, a % b) }
+}
+
+fn show_fact(f: &Fact, atoms: &Atoms) -> String {
+    let mut s = String::new();
+    for (a, c) in &f.lin.c {
+        let term = match *c {
+            1 => atoms.name(*a),
+            -1 => format!("-{}", atoms.name(*a)),
+            c => format!("{c}·{}", atoms.name(*a)),
+        };
+        if s.is_empty() {
+            s = term;
+        } else if let Some(t) = term.strip_prefix('-') {
+            let _ = write!(s, " - {t}");
+        } else {
+            let _ = write!(s, " + {term}");
+        }
+    }
+    let k = -f.lin.k;
+    if s.is_empty() {
+        s = "0".into();
+    }
+    format!("{s} {} {k}", if f.eq { "=" } else { "≤" })
+}
+
+/// Tighten `Σ c·x + k ≤ 0` by the gcd g of the c's: `Σ (c/g)·x ≤ ⌊-k/g⌋`.
+fn tighten(f: &mut Fact) -> bool {
+    let g = f.lin.c.values().fold(0, |a, v| gcd(a, *v));
+    if g > 1 && !f.eq {
+        for v in f.lin.c.values_mut() {
+            *v /= g;
+        }
+        // -k/g rounded down, as a ≤ bound.
+        f.lin.k = -((-f.lin.k).div_euclid(g));
+        return true;
+    }
+    false
+}
+
+fn refute(mut facts: Vec<Fact>, atoms: &Atoms) -> Refuted {
+    let mut steps = String::new();
+    for f in &facts {
+        let _ = writeln!(steps, "  {}", f.why);
+    }
+    // Equalities: solve one with a ±1 coefficient and substitute; one whose
+    // coefficients share a factor not dividing the constant is impossible.
+    let mut solved: Vec<(usize, Lin)> = Vec::new();
+    while let Some(i) = facts.iter().position(|f| f.eq) {
+        let f = facts.remove(i);
+        if f.lin.c.is_empty() {
+            if f.lin.k != 0 {
+                let _ = writeln!(steps, "  {} is impossible.", show_fact(&f, atoms));
+                return Refuted::Yes(steps);
+            }
+            continue;
+        }
+        let g = f.lin.c.values().fold(0, |a, v| gcd(a, *v));
+        if f.lin.k % g != 0 {
+            let _ = writeln!(
+                steps,
+                "  {}: the left side is a multiple of {g} and the right side isn't, so this is impossible for whole numbers.",
+                show_fact(&f, atoms)
+            );
+            return Refuted::Yes(steps);
+        }
+        match f
+            .lin
+            .c
+            .iter()
+            .find(|(_, c)| c.abs() == 1)
+            .map(|(a, c)| (*a, *c))
+        {
+            Some((a, c)) => {
+                // a = -(rest)/c: substitute everywhere.
+                let mut rest = f.lin.clone();
+                rest.c.remove(&a);
+                let Some(value) = rest.scale(-c) else {
+                    return Refuted::Unknown("a number too big for this checker".into());
+                };
+                let _ = writeln!(
+                    steps,
+                    "  from {}: {} = {}",
+                    show_fact(&f, atoms),
+                    atoms.name(a),
+                    show_lin(&value, atoms)
+                );
+                for h in facts.iter_mut() {
+                    if let Some(k) = h.lin.c.remove(&a) {
+                        match h.lin.add(&value, k) {
+                            Some(l) => h.lin = l,
+                            None => {
+                                return Refuted::Unknown(
+                                    "a number too big for this checker".into(),
+                                );
+                            }
+                        }
+                    }
+                }
+                solved.push((a, value));
+            }
+            None => {
+                // Keep it as two inequalities.
+                let (lo, hi) = (f.lin.clone(), f.lin.scale(-1));
+                let Some(hi) = hi else {
+                    return Refuted::Unknown("a number too big for this checker".into());
+                };
+                facts.push(Fact {
+                    lin: lo,
+                    eq: false,
+                    why: f.why.clone(),
+                });
+                facts.push(Fact {
+                    lin: hi,
+                    eq: false,
+                    why: f.why,
+                });
+            }
+        }
+    }
+    // Inequalities: eliminate atoms one by one.
+    for f in facts.iter_mut() {
+        tighten(f);
+    }
+    let mut order: Vec<usize> = Vec::new();
+    // The facts that bounded each eliminated atom, for the counterexample.
+    let mut bounds: Vec<(usize, Vec<Fact>)> = Vec::new();
+    loop {
+        if let Some(f) = facts.iter().find(|f| f.lin.c.is_empty() && f.lin.k > 0) {
+            let _ = writeln!(steps, "  so {}, which is impossible.", show_fact(f, atoms));
+            return Refuted::Yes(steps);
+        }
+        let Some(&a) = facts.iter().flat_map(|f| f.lin.c.keys()).min() else {
+            break;
+        };
+        order.push(a);
+        let (with, without): (Vec<Fact>, Vec<Fact>) =
+            facts.into_iter().partition(|f| f.lin.c.contains_key(&a));
+        let (ups, downs): (Vec<&Fact>, Vec<&Fact>) = with.iter().partition(|f| f.lin.c[&a] > 0);
+        let mut next = without;
+        for u in &ups {
+            for d in &downs {
+                let (cu, cd) = (u.lin.c[&a], -d.lin.c[&a]);
+                let l = cu / gcd(cu, cd) * cd;
+                let (mu, md) = (l / cu, l / cd);
+                let Some(lin) = u.lin.scale(mu).and_then(|x| x.add(&d.lin, md)) else {
+                    return Refuted::Unknown("a number too big for this checker".into());
+                };
+                let mut f = Fact {
+                    lin,
+                    eq: false,
+                    why: String::new(),
+                };
+                tighten(&mut f);
+                if f.lin.c.is_empty() && f.lin.k > 0 {
+                    let _ = writeln!(
+                        steps,
+                        "  {mu} × ({}) + {md} × ({}) gives {}, which is impossible.",
+                        show_fact(u, atoms),
+                        show_fact(d, atoms),
+                        show_fact(&f, atoms)
+                    );
+                    return Refuted::Yes(steps);
+                }
+                if !f.lin.c.is_empty() {
+                    next.push(f);
+                }
+            }
+        }
+        facts = next;
+        if facts.len() > MAX_FACTS {
+            return Refuted::Unknown("too many steps for this checker".into());
+        }
+        bounds.push((a, with));
+    }
+    // No contradiction: build whole-number values, last-eliminated first.
+    let mut val: BTreeMap<usize, i128> = BTreeMap::new();
+    for (a, with) in bounds.into_iter().rev() {
+        let (mut lo, mut hi) = (i128::MIN, i128::MAX);
+        for f in &with {
+            let c = f.lin.c[&a];
+            let mut rest = f.lin.k;
+            for (x, cx) in &f.lin.c {
+                if *x != a {
+                    rest += cx * val.get(x).copied().unwrap_or(0);
+                }
+            }
+            // c·a + rest ≤ 0
+            if c > 0 {
+                hi = hi.min((-rest).div_euclid(c));
+            } else {
+                let q = rest.div_euclid(-c);
+                lo = lo.max(if rest.rem_euclid(-c) == 0 { q } else { q + 1 });
+            }
+        }
+        if lo > hi {
+            return Refuted::Unknown(
+                "no contradiction found, but no whole-number example either".into(),
+            );
+        }
+        let v = if lo <= 0 && 0 <= hi {
+            0
+        } else if lo > 0 {
+            lo
+        } else {
+            hi
+        };
+        val.insert(a, v);
+    }
+    for (a, lin) in solved.iter().rev() {
+        let mut v = lin.k;
+        for (x, c) in &lin.c {
+            v += c * val.get(x).copied().unwrap_or(0);
+        }
+        val.insert(*a, v);
+    }
+    Refuted::No(val, steps)
+}
+
+fn show_lin(l: &Lin, atoms: &Atoms) -> String {
+    let f = Fact {
+        lin: l.clone(),
+        eq: true,
+        why: String::new(),
+    };
+    // "Σ = -k" printed as an expression: reuse the fact printer's left side.
+    let s = show_fact(
+        &Fact {
+            lin: Lin {
+                c: f.lin.c.clone(),
+                k: 0,
+            },
+            ..f.clone()
+        },
+        atoms,
+    );
+    let left = s.trim_end_matches(" = 0").to_string();
+    match l.k {
+        0 => left,
+        k if left == "0" => k.to_string(),
+        k if k > 0 => format!("{left} + {k}"),
+        k => format!("{left} - {}", -k),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CLAMP: &str = "def clamp (x lo hi : Int) : Int :=\n  if x < lo then\n    lo\n  else if x > hi then\n    hi\n  else\n    x\n";
+
+    /// What Lean 4.36.0 printed for the same file (docs/VERIFY.md).
+    #[test]
+    fn clamp_goal_states_match_lean() {
+        let src = format!(
+            "{CLAMP}\ntheorem t1 (x lo hi : Int) (h : lo ≤ hi) :\n    lo ≤ clamp x lo hi ∧ clamp x lo hi ≤ hi := by\n  unfold clamp\n  trace_state\n  split\n  trace_state\n  · omega\n  · split\n    trace_state\n    · omega\n    · omega\n"
+        );
+        let c = check(&src);
+        assert!(c.ok(), "{:?}", c.errors);
+        let want = "x lo hi : Int
+h : lo ≤ hi
+⊢ (lo ≤ if x < lo then lo else if x > hi then hi else x) ∧ (if x < lo then lo else if x > hi then hi else x) ≤ hi
+case isTrue
+x lo hi : Int
+h : lo ≤ hi
+h✝ : x < lo
+⊢ lo ≤ lo ∧ lo ≤ hi
+
+case isFalse
+x lo hi : Int
+h : lo ≤ hi
+h✝ : ¬x < lo
+⊢ (lo ≤ if x > hi then hi else x) ∧ (if x > hi then hi else x) ≤ hi
+case isFalse.isTrue
+x lo hi : Int
+h : lo ≤ hi
+h✝¹ : ¬x < lo
+h✝ : x > hi
+⊢ lo ≤ hi ∧ hi ≤ hi
+
+case isFalse.isFalse
+x lo hi : Int
+h : lo ≤ hi
+h✝¹ : ¬x < lo
+h✝ : ¬x > hi
+⊢ lo ≤ x ∧ x ≤ hi
+";
+        assert_eq!(c.output, want);
+    }
+
+    #[test]
+    fn intro_constructor_and_grouped_hypotheses_match_lean() {
+        let c = check(
+            "theorem t2 : ∀ (a b : Int), a < b → a ≤ b ∧ a ≠ b := by\n  intro a b hab\n  trace_state\n  constructor\n  trace_state\n  · omega\n  · omega\n\ntheorem t4 (a b : Int) (h1 : a ≤ b) (h2 : a ≤ b) : a ≤ b := by\n  trace_state\n  exact h1\n",
+        );
+        assert!(c.ok(), "{:?}", c.errors);
+        assert_eq!(
+            c.output,
+            "a b : Int\nhab : a < b\n⊢ a ≤ b ∧ a ≠ b\ncase left\na b : Int\nhab : a < b\n⊢ a ≤ b\n\ncase right\na b : Int\nhab : a < b\n⊢ a ≠ b\na b : Int\nh1 h2 : a ≤ b\n⊢ a ≤ b\n"
+        );
+    }
+
+    /// The hypothesis shapes Lean's omega was measured to accept, and the
+    /// one it rejected (Int.fdiv is an opaque atom).
+    #[test]
+    fn omega_accepts_what_lean_accepted() {
+        let src = "def f (x : Int) : Int := x + 1
+theorem o1 (a b : Int) (h : a < b → b < 5) (h2 : a < b) : b < 5 := by omega
+theorem o2 (a : Int) (h : a < 0 ∨ a > 10) (h2 : 0 ≤ a) : a > 10 := by omega
+theorem o3 (a : Int) (h : ¬ (a ≤ 3)) : a ≥ 4 := by omega
+theorem o4 (a : Int) (h : a ≠ 3) (h2 : 3 ≤ a) (h3 : a ≤ 3) : False := by omega
+theorem o5 (a : Int) (h : f a > 2) : f a ≥ 3 := by omega
+theorem o6 (a b : Int) (h : a * b > 2) : a * b ≥ 3 := by omega
+theorem o7 (a : Int) (h : 2 * a = 1) : False := by omega
+theorem o8 (a : Int) (h : (if a < 0 then -a else a) > 2) : (if a < 0 then -a else a) ≥ 3 := by omega
+theorem o10 : ∀ (a : Int), a < a + 1 := by omega
+theorem o11 (a : Int) (h : a ≤ 3 ∧ a ≥ 3) : a = 3 := by omega
+theorem o12 (a b : Int) (h : a ≤ b ↔ b ≤ 0) (h2 : a = 5) (h3 : b = 7) : False := by omega
+";
+        let c = check(src);
+        assert!(c.ok(), "{:?}", c.errors);
+        let c = check("theorem o9 (a : Int) : Int.fdiv a 2 * 2 ≤ a := by omega\n");
+        assert_eq!(c.errors.len(), 1, "{:?}", c.errors);
+    }
+
+    /// A false theorem: the counterexample is in the student's names, and
+    /// actually is one.
+    #[test]
+    fn a_false_theorem_gets_a_real_counterexample() {
+        let c = check(&format!(
+            "{CLAMP}\ntheorem w (x lo hi : Int) (h : lo ≤ hi) : clamp x lo hi = x := by\n  unfold clamp\n  split <;> omega\n"
+        ));
+        assert_eq!(c.errors.len(), 1, "{:?}", c.errors);
+        let e = &c.errors[0];
+        assert!(
+            e.contains("omega could not prove the goal: it is false when"),
+            "{e}"
+        );
+        // The case x < lo: e.g. x = -1, lo = 0 makes clamp return lo ≠ x.
+        assert!(e.contains("x = ") && e.contains("lo = "), "{e}");
+    }
+
+    #[test]
+    fn rfl_computes_and_eval_prints() {
+        let c = check(&format!(
+            "{CLAMP}\ntheorem r (a : Int) : 2 + 2 = 4 ∧ a = a := by\n  constructor\n  · rfl\n  · rfl\n#eval clamp 5 0 3\n#eval Int.fdiv 7 (-2)\n#eval Int.fmod 7 (-2)\n#eval Int.fdiv 7 0\n"
+        ));
+        assert!(c.ok(), "{:?}", c.errors);
+        assert_eq!(c.output, "3\n-4\n-1\n0\n");
+    }
+
+    #[test]
+    fn the_teaching_view_shows_the_derivation() {
+        let c = check("theorem t (a : Int) (h : a > 3) : a * 2 > 5 := by omega\n");
+        assert!(c.ok(), "{:?}", c.errors);
+        assert!(c.steps.contains("assume the goal is false"), "{}", c.steps);
+        assert!(c.steps.contains("which is impossible"), "{}", c.steps);
+    }
+
+    #[test]
+    fn outside_the_reduced_set_is_named() {
+        let c = check("theorem t (a : Int) : a = a := by\n  simp\n");
+        assert!(
+            c.errors[0].contains("`simp` isn't in the reduced tactic set"),
+            "{:?}",
+            c.errors
+        );
+        let c = check("theorem t (a b : Int) (h : a < b) : a ≤ b := by\n  exact h\n");
+        assert!(
+            c.errors[0].contains("`h` says a < b, but the goal is a ≤ b"),
+            "{:?}",
+            c.errors
+        );
+    }
+}

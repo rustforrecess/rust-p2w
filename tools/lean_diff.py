@@ -115,6 +115,7 @@ def check(file: Path) -> int:
 
 
 def main() -> int:
+    sys.stdout.reconfigure(encoding="utf-8")  # ≤, ⊢ on a Windows console
     files = [Path(a) for a in sys.argv[1:]] or sorted((ROOT / "tests" / "lean").glob("*.py"))
     return max((check(f) for f in files), default=0)
 
