@@ -218,13 +218,16 @@ Each step's gate is a run, not a review.
    real Lean and `p2w prove` on `tests/lean/proofs/*.lean` and on
    `p2w lean first_slice.py` followed by `first_slice.proofs.lean`; the
    verdicts must agree, and where both accept, the output must be identical.
-   First run: 6 files, 0 disagreements (2 accepted with identical goal
-   states and values, 4 rejected by both). Printing `h✝` as `h†` instead
+   Now 7 files, 0 disagreements (3 accepted with identical goal states
+   and values, 4 rejected by both). Printing `h✝` as `h†` instead
    makes the gate fail at the first differing line.
 
    Its `omega` matches what Lean's was measured to accept: ∧ ∨ ¬ → ↔ over
-   integer (in)equalities and `≠`, a goal starting with ∀, and anything
-   non-linear (a call, `a * b`, an `if`, `Int.fdiv`) as an opaque term. It
+   integer (in)equalities and `≠`, a goal starting with ∀, an `if` inside a
+   fact or the goal split into its two cases (found when a one-`split`
+   proof of `clamp x lo hi ≤ hi` passed in Lean and failed here; now in the
+   corpus), and anything else non-linear (a call, `a * b`, `Int.fdiv`) as an
+   opaque term. It
    eliminates variables with integer tightening, which can fail to decide a
    goal Lean's `omega` proves (it then says so; it never proves what Lean
    would reject, since every proof it accepts is a derivation it shows).

@@ -15,8 +15,9 @@
 //!
 //! Its `omega` follows the measured behaviour of Lean's (docs/VERIFY.md):
 //! hypotheses built with ∧ ∨ ¬ → ↔ over (in)equalities of integers, `≠`,
-//! a goal that starts with ∀, and every subterm that isn't linear (a call,
-//! `a * b`, an `if`, `Int.fdiv`) as an opaque atom. It eliminates variables
+//! a goal that starts with ∀, an `if` split into its two cases, and every
+//! other subterm that isn't linear (a call, `a * b`, `Int.fdiv`) as an
+//! opaque atom. It eliminates variables
 //! Fourier-Motzkin style, tightening each inequality by the gcd of its
 //! coefficients (sound over the integers), and gives up rather than guess
 //! where that is not enough to decide.
@@ -689,15 +690,28 @@ struct Checker {
 
 /// Check every `def`, `theorem`, `example` and `#eval` in `source`.
 pub fn check(source: &str) -> Checked {
+    check_parts(&[("", source)])
+}
+
+/// Check a student's `theorems` against the definitions `p2w lean` wrote
+/// (`defs`). Line numbers in the result are the theorems' own, as the
+/// student sees them; a problem inside the translation says so.
+pub fn check_theorems(defs: &str, theorems: &str) -> Checked {
+    check_parts(&[("in the translation, ", defs), ("", theorems)])
+}
+
+fn check_parts(parts: &[(&str, &str)]) -> Checked {
     let mut c = Checker {
         defs: BTreeMap::new(),
         out: String::new(),
         steps: String::new(),
     };
     let mut errors = Vec::new();
-    for item in items(source) {
-        if let Err(e) = c.item(&item) {
-            errors.push(e);
+    for (label, source) in parts {
+        for item in items(source) {
+            if let Err(e) = c.item(&item) {
+                errors.push(format!("{label}{e}"));
+            }
         }
     }
     Checked {
@@ -1427,6 +1441,28 @@ fn dnf(p: &E, positive: bool, why: &str) -> Option<Vec<Vec<Lit>>> {
     })
 }
 
+/// `P[if c then a else b]` as `(c ∧ P[a]) ∨ (¬c ∧ P[b])`, for every `if`:
+/// Lean's omega reasons by cases on an `if` in a fact or the goal (measured:
+/// it proves `clamp x lo hi ≤ hi` after one `split`), rather than treating
+/// it as an opaque number.
+fn split_ites(p: &E) -> E {
+    match first_ite(p).cloned() {
+        Some(ite @ E::Ite(..)) => {
+            let E::Ite(c, x, y) = &ite else {
+                unreachable!()
+            };
+            E::Or(
+                b(E::And(c.clone(), b(split_ites(&replace(p, &ite, x))))),
+                b(E::And(
+                    b(E::Not(c.clone())),
+                    b(split_ites(&replace(p, &ite, y))),
+                )),
+            )
+        }
+        _ => p.clone(),
+    }
+}
+
 struct OmegaReport {
     proved: bool,
     short: String,
@@ -1442,6 +1478,7 @@ fn omega(g: &Goal) -> OmegaReport {
     while let E::Forall(_, body) = target {
         target = *body;
     }
+    let target = split_ites(&target);
     let mut parts: Vec<Vec<Vec<Lit>>> = Vec::new();
     for e in &g.ctx {
         if let Ty::Prop(p) = &e.ty {
@@ -1449,7 +1486,7 @@ fn omega(g: &Goal) -> OmegaReport {
                 .name
                 .clone()
                 .unwrap_or_else(|| "a case of `split`".to_string());
-            if let Some(d) = dnf(p, true, &why) {
+            if let Some(d) = dnf(&split_ites(p), true, &why) {
                 parts.push(d);
             }
         }
@@ -2000,6 +2037,24 @@ theorem o12 (a b : Int) (h : a ≤ b ↔ b ≤ 0) (h2 : a = 5) (h3 : b = 7) : Fa
         assert!(c.ok(), "{:?}", c.errors);
         assert!(c.steps.contains("assume the goal is false"), "{}", c.steps);
         assert!(c.steps.contains("which is impossible"), "{}", c.steps);
+    }
+
+    /// Theorems checked against a translation report their own line numbers.
+    #[test]
+    fn theorems_report_their_own_lines() {
+        let c = check_theorems(
+            CLAMP,
+            "theorem ok (x lo hi : Int) (h : lo ≤ hi) : clamp x lo hi ≤ hi := by\n  unfold clamp\n  split <;> (try split) <;> omega\n",
+        );
+        // `(try split)` isn't in the reduced set; the error is on line 3 of
+        // the theorems, not line 10 of the combined text.
+        assert_eq!(c.errors.len(), 1, "{:?}", c.errors);
+        assert!(c.errors[0].starts_with("line 3:"), "{:?}", c.errors);
+        let c = check_theorems(
+            CLAMP,
+            "theorem ok (x lo hi : Int) (h : lo ≤ hi) : clamp x lo hi ≤ hi := by\n  unfold clamp\n  split\n  · omega\n  · split <;> omega\n",
+        );
+        assert!(c.ok(), "{:?}", c.errors);
     }
 
     #[test]
