@@ -503,6 +503,55 @@ fn infer_set_names(stmts: &[Stmt]) -> HashSet<String> {
 /// `set(...)` result, or nested set ops all classify properly. See
 /// `acornstem-ide/SET_NOTATION_SPEC.md` (Part 2). Spans are `[start, end)` byte
 /// offsets into the source.
+/// Spans of the `and` / `or` operators whose two sides are both conditions
+/// (comparisons, `not …`, True/False, `isinstance`/`all`/`any`, or `and`/`or`
+/// of those): the ones that mean logical ∧ / ∨. A value-returning use such as
+/// `x or default` is left out, so a notation view can show the first as a
+/// logic symbol and keep the Python word for the second.
+pub fn logic_operator_spans(stmts: &[Stmt]) -> Vec<crate::ast::Span> {
+    fn is_condition(e: &Expr) -> bool {
+        match &e.kind {
+            ExprKind::Bool(_) => true,
+            ExprKind::Unary(crate::ast::UnOp::Not, _) => true,
+            ExprKind::Bin(op, a, b) => match op {
+                BinOp::Lt
+                | BinOp::Le
+                | BinOp::Gt
+                | BinOp::Ge
+                | BinOp::Eq
+                | BinOp::Ne
+                | BinOp::Is
+                | BinOp::IsNot
+                | BinOp::In
+                | BinOp::NotIn => true,
+                BinOp::And | BinOp::Or => is_condition(a) && is_condition(b),
+                _ => false,
+            },
+            ExprKind::Call(f, _) => matches!(f.as_str(), "isinstance" | "all" | "any"),
+            _ => false,
+        }
+    }
+    fn walk(e: &Expr, out: &mut Vec<crate::ast::Span>) {
+        if let ExprKind::Bin(BinOp::And | BinOp::Or, a, b) = &e.kind
+            && is_condition(a)
+            && is_condition(b)
+        {
+            out.push(e.span);
+        }
+        each_child_expr(e, &mut |c| walk(c, out));
+    }
+    fn stmts_walk(stmts: &[Stmt], out: &mut Vec<crate::ast::Span>) {
+        for s in stmts {
+            stmt_exprs(s, &mut |e| walk(e, out));
+            for_each_child_block(s, |b, _| stmts_walk(b, out));
+        }
+    }
+    let mut out = Vec::new();
+    stmts_walk(stmts, &mut out);
+    out.sort_unstable();
+    out
+}
+
 pub fn set_operator_spans(stmts: &[Stmt]) -> Vec<crate::ast::Span> {
     let sets = infer_set_names(stmts);
     let mut out: Vec<crate::ast::Span> = Vec::new();

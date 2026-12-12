@@ -248,6 +248,33 @@ pub fn set_operator_spans(source: &str) -> Vec<(usize, usize)> {
     }
 }
 
+/// Byte spans `[start, end)` of the `and` / `or` operators that are logical
+/// (both sides are conditions), for the IDE's notation views (∧ ∨, AND OR).
+/// `x or default`, which returns a value, is not included; neither is the
+/// `and` a comparison chain such as `0 < a < b` means but doesn't write.
+/// Empty when `source` doesn't lex.
+pub fn logic_operator_spans(source: &str) -> Vec<(usize, usize)> {
+    match lexer::lex(source) {
+        Ok(toks) => {
+            let (stmts, _) = parser::parse_recovering(&toks);
+            // An operator's span is its first character; widen it to the
+            // whole word, and drop what isn't written `and`/`or`.
+            lint::logic_operator_spans(&stmts)
+                .into_iter()
+                .filter_map(|(s, _)| {
+                    let rest = source.get(s..)?;
+                    ["and", "or"].iter().find_map(|w| {
+                        let after = rest.get(w.len()..)?;
+                        let ends = !after.starts_with(|c: char| c.is_alphanumeric() || c == '_');
+                        (rest.starts_with(w) && ends).then_some((s, s + w.len()))
+                    })
+                })
+                .collect()
+        }
+        Err(_) => Vec::new(),
+    }
+}
+
 pub use lint::{LintKind, Scaffold, scaffold};
 
 /// The zero-argument top-level functions, sorted by name — their index is the
@@ -1196,6 +1223,22 @@ for i in range(1, 16):
 
 #[cfg(test)]
 mod error_kind_tests {
+    #[test]
+    fn logic_operator_spans_are_the_logical_ones() {
+        let src = "if a > 0 and not b or c == 1:\n    x = y or 5\nz = 0 < a < b\nw = isinstance(a, int) and all([a])\n";
+        let words: Vec<&str> = crate::logic_operator_spans(src)
+            .into_iter()
+            .map(|(s, e)| &src[s..e])
+            .collect();
+        // Two in the `if`, one in `w`; not `y or 5` (a value) nor the chain.
+        assert_eq!(words, ["and", "or", "and"]);
+        let firsts: Vec<usize> = crate::logic_operator_spans(src)
+            .iter()
+            .map(|p| p.0)
+            .collect();
+        assert_eq!(firsts, [9, 19, src.find(") and").unwrap() + 2]);
+    }
+
     use super::*;
 
     #[test]
