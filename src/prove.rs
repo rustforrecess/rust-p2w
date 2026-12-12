@@ -894,19 +894,20 @@ impl Checker {
     /// Run tactics on the goals; the goals left.
     fn run(&mut self, tactics: &[(usize, Tac)], mut goals: Vec<Goal>) -> Result<Vec<Goal>, String> {
         for (line, t) in tactics {
+            // The tactic first, then what it worked out (omega's cases),
+            // then the goals it leaves; a tactic that fails still shows.
+            let shown = !matches!(t, Tac::Trace | Tac::Bullet(_));
+            if shown {
+                let _ = writeln!(self.steps, "  line {line}: {}", tac_name(t));
+            }
             goals = self.tactic(*line, t, goals)?;
-            if !matches!(t, Tac::Trace | Tac::Bullet(_)) {
+            if shown {
                 let state = if goals.is_empty() {
                     "no goals".to_string()
                 } else {
                     render_goals(&goals)
                 };
-                let _ = writeln!(
-                    self.steps,
-                    "  line {line}: {}\n{}\n",
-                    tac_name(t),
-                    indent(&state)
-                );
+                let _ = writeln!(self.steps, "{}\n", indent(&state));
             }
         }
         Ok(goals)
@@ -2036,6 +2037,13 @@ theorem o12 (a b : Int) (h : a ≤ b ↔ b ≤ 0) (h2 : a = 5) (h3 : b = 7) : Fa
         let c = check("theorem t (a : Int) (h : a > 3) : a * 2 > 5 := by omega\n");
         assert!(c.ok(), "{:?}", c.errors);
         assert!(c.steps.contains("assume the goal is false"), "{}", c.steps);
+        // The tactic's heading comes before its reasoning.
+        let at = |w: &str| c.steps.find(w).unwrap_or(usize::MAX);
+        assert!(
+            at("line 1: omega") < at("assume the goal is false"),
+            "{}",
+            c.steps
+        );
         assert!(c.steps.contains("which is impossible"), "{}", c.steps);
     }
 
