@@ -1,6 +1,6 @@
 # Proving p2w functions in Lean — proposal
 
-**Status (2026-12-11): steps 1-4 BUILT — the translator (`p2w lean`), the oracle harnesses, the checker (`p2w prove`), and the IDE's Prove panel; step 5 (lessons) is a proposal.** Every Lean example and every
+**Status (2026-12-12): steps 1-4 BUILT — the translator (`p2w lean`), the oracle harnesses, the checker (`p2w prove`), and the IDE's Prove panel; step 5 (lessons) started: the `clamp` exercises.** Every Lean example and every
 fact about Lean below was checked by running it in Lean 4.36.0; every fact
 about p2w by running p2w; every fact about Python by running CPython.
 
@@ -174,9 +174,12 @@ multiply-and-add per line.
 When a machine writes the proof, the human's job is the statement. The tools
 must help with that:
 
-- **Contradictory hypotheses.** If the hypotheses cannot all hold (`lo ≤ hi`
-  and `hi < lo`), anything can be proved. The receipt says "these hypotheses
-  can never all be true" instead of "proved".
+- **Contradictory hypotheses** (BUILT). If the hypotheses cannot all hold
+  (`lo ≤ hi` and `hi < lo`), anything can be proved, and Lean accepts it.
+  The checker runs `omega` on the hypotheses alone; when they are
+  contradictory the theorem still passes, as in Lean, with a warning: "`t`
+  is proved, but h1 and h2 can never both be true, so it proves nothing".
+  A call it cannot see inside stays opaque, so it warns only when sure.
 - **Weak statements.** Exercises where a valid proof proves too little
   (`clamp x lo hi` is an integer), and the student must strengthen the
   theorem.
@@ -244,7 +247,14 @@ Each step's gate is a run, not a review.
    (`←`, `=`, `∧ ∨ ¬`, `≤ ≥ ≠`) shows the Python in the notation the Lean
    uses. Checked in Chrome by `e2e_prove_panel`.
 5. **Lessons**, on our own examples: `clamp`, leap years, the division table
-   above as its own lesson.
+   above as its own lesson. Each lesson is a folder,
+   `tests/lean/lessons/NAME/`: the Python (`NAME.py`) and one `.lean` file
+   per page, some meant to fail. `tools/lean_prove_diff.py` checks every
+   page after `p2w lean NAME.py`, so each page's verdict is real Lean's.
+   `clamp` (exercises drafted): run it with `#eval`; a false claim
+   (`clamp x lo hi = x`) and its counterexample; the between proof, goal
+   state by goal state; the same claim without `h` and the inputs that break
+   it; `clamp` leaves x alone; a proof that passes and proves nothing.
 
 ## Not in scope
 

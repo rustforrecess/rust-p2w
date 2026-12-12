@@ -108,6 +108,9 @@ fn main() {
             if steps {
                 print!("{}", c.steps);
             }
+            for w in &c.warnings {
+                eprintln!("warning: {w}");
+            }
             for e in &c.errors {
                 eprintln!("{e}");
             }

@@ -7,7 +7,9 @@ both accept it, print exactly the same output (`trace_state` goal states and
 The corpus: tests/lean/proofs/*.lean as they are, and for each
 tests/lean/NAME.py with a NAME.proofs.lean beside it, `p2w lean NAME.py`
 followed by those proofs, so the translator and the checker are tested
-together.
+together. And each lesson, tests/lean/lessons/NAME/: `p2w lean NAME.py`
+followed by each of its pages (*.lean) on its own, since a lesson has pages
+meant to fail.
 
 Lean runs in WSL (Ubuntu-26.04), installed with elan; see docs/VERIFY.md.
 
@@ -55,6 +57,13 @@ def corpus() -> list[Path]:
             encoding="utf-8",
         )
         files.append(combined)
+    for lesson in sorted((ROOT / "tests" / "lean" / "lessons").iterdir()):
+        py = lesson / (lesson.name + ".py")
+        defs = p2w("lean", str(py)).stdout
+        for page in sorted(lesson.glob("*.lean")):
+            combined = OUT / f"{lesson.name}_{page.name}"
+            combined.write_text(defs + "\n" + page.read_text(encoding="utf-8"), encoding="utf-8")
+            files.append(combined)
     return files
 
 

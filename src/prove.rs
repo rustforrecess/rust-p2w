@@ -674,6 +674,10 @@ pub struct Checked {
     /// The teaching view: each tactic, the goals after it, and for `omega`
     /// the derivation or the counterexample.
     pub steps: String,
+    /// Theorems that pass but prove nothing: their hypotheses can never all
+    /// be true, so anything follows from them. Lean accepts these; the
+    /// student should know. One per theorem, with its line.
+    pub warnings: Vec<String>,
 }
 
 impl Checked {
@@ -686,6 +690,7 @@ struct Checker {
     defs: BTreeMap<String, Def>,
     out: String,
     steps: String,
+    warnings: Vec<String>,
 }
 
 /// Check every `def`, `theorem`, `example` and `#eval` in `source`.
@@ -705,6 +710,7 @@ fn check_parts(parts: &[(&str, &str)]) -> Checked {
         defs: BTreeMap::new(),
         out: String::new(),
         steps: String::new(),
+        warnings: Vec::new(),
     };
     let mut errors = Vec::new();
     for (label, source) in parts {
@@ -718,6 +724,7 @@ fn check_parts(parts: &[(&str, &str)]) -> Checked {
         output: c.out,
         errors,
         steps: c.steps,
+        warnings: c.warnings,
     }
 }
 
@@ -875,6 +882,21 @@ impl Checker {
         }
         let tactics = parse_block(&tactic_lines)?;
         let _ = writeln!(self.steps, "theorem {name}");
+        let hyps: Vec<String> = ctx
+            .iter()
+            .filter(|e| matches!(e.ty, Ty::Prop(_)))
+            .filter_map(|e| e.name.clone())
+            .collect();
+        // The hypotheses alone, with nothing to prove: if omega finds them
+        // contradictory, any goal would follow. Atoms it can't see inside
+        // (calls) stay opaque, so this only warns when it is sure.
+        let vacuous = !hyps.is_empty()
+            && omega(&Goal {
+                tag: String::new(),
+                ctx: ctx.clone(),
+                target: E::False,
+            })
+            .proved;
         let goals = vec![Goal {
             tag: String::new(),
             ctx,
@@ -887,7 +909,24 @@ impl Checker {
                 render_goals(&left)
             ));
         }
-        let _ = writeln!(self.steps, "  proved\n");
+        if vacuous {
+            let never = match hyps.len() {
+                1 => format!("{} can never be true", hyps[0]),
+                2 => format!("{} can never both be true", hyps.join(" and ")),
+                _ => format!("{} can never all be true", hyps.join(", ")),
+            };
+            let warning = format!(
+                "line {line}: `{name}` is proved, but {never}, \
+                 so it proves nothing: any claim follows from them"
+            );
+            let _ = writeln!(
+                self.steps,
+                "  proved, but it proves nothing:\n    {never}\n"
+            );
+            self.warnings.push(warning);
+        } else {
+            let _ = writeln!(self.steps, "  proved\n");
+        }
         Ok(())
     }
 
@@ -2078,6 +2117,46 @@ theorem o12 (a b : Int) (h : a ≤ b ↔ b ≤ 0) (h2 : a = 5) (h3 : b = 7) : Fa
             c.errors[0].contains("`h` says a < b, but the goal is a ≤ b"),
             "{:?}",
             c.errors
+        );
+    }
+
+    #[test]
+    fn hypotheses_that_cannot_hold_are_named() {
+        // Lean accepts this, so it is not an error; it proves nothing.
+        let c = check_theorems(
+            CLAMP,
+            "theorem t (x lo hi : Int) (h1 : lo ≤ hi) (h2 : hi < lo) :\n    clamp x lo hi = 42 := by\n  omega\n",
+        );
+        assert!(c.ok(), "{:?}", c.errors);
+        assert_eq!(c.warnings.len(), 1, "{:?}", c.warnings);
+        assert!(
+            c.warnings[0]
+                .starts_with("line 1: `t` is proved, but h1 and h2 can never both be true"),
+            "{:?}",
+            c.warnings
+        );
+        assert!(
+            c.steps.contains("proved, but it proves nothing"),
+            "{}",
+            c.steps
+        );
+        // One hypothesis against itself.
+        let c = check("theorem t (a : Int) (h : a < a) : a = 7 := by\n  omega\n");
+        assert!(
+            c.warnings[0].contains("h can never be true"),
+            "{:?}",
+            c.warnings
+        );
+        // Hypotheses that can hold: no warning.
+        let c = check_theorems(
+            CLAMP,
+            "theorem t (x lo hi : Int) (h1 : lo ≤ x) (h2 : x ≤ hi) :\n    clamp x lo hi = x := by\n  unfold clamp\n  omega\n",
+        );
+        assert!(
+            c.ok() && c.warnings.is_empty(),
+            "{:?} {:?}",
+            c.errors,
+            c.warnings
         );
     }
 }
