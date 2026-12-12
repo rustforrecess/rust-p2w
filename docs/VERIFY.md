@@ -169,6 +169,33 @@ multiply-and-add per line.
   bug in the checker.
 - Lean is run, never read.
 
+## Pictures: A and B as squares (BUILT)
+
+A theorem's two parts, A and B, drawn as the whole-number points where each
+holds: two hypotheses; or a hypothesis and the goal; or, with no
+hypotheses, the two sides of a goal `P ∧ Q`. A ∧ B is where they overlap.
+The first two variables are the axes; any others are fixed at a value the
+student sets, and the picture is redrawn. Each square is decided by the
+same evaluator as `#eval`, so the picture is exact on the window it shows,
+which runs 3 past the theorem's numbers on each side.
+
+- **Venn first, then squares.** The IDE draws both, side by side, with the
+  same four counts (A only, both, B only, neither); a region chosen in one
+  is lit in the other. Venn is the picture students have seen; the squares
+  are the one that carries on, because an overlap of boxes is what `∧` is
+  and each region can be counted. Which one leads is a question for
+  transfer data, not taste.
+- **What it shows about proofs.** Hypotheses that can never both hold
+  don't overlap. With two hypotheses, ✗ marks the squares in the overlap
+  where the goal is false: counterexamples. With a hypothesis and the goal,
+  A only is the counterexamples.
+- **Later, the same picture:** intersection over union, for boxes found in
+  an image.
+
+`prove::Picture` (`src/prove/picture.rs`) holds the squares and a
+description in words, which is the drawing's text for screen readers;
+`p2w prove --pictures` prints both.
+
 ## Checking the theorem, not only the proof
 
 When a machine writes the proof, the human's job is the statement. The tools

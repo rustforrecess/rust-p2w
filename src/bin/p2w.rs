@@ -95,7 +95,12 @@ fn main() {
         }
         "prove" => {
             let steps = rest.iter().any(|a| a == "--steps");
-            let files: Vec<String> = rest.iter().filter(|a| *a != "--steps").cloned().collect();
+            let pictures = rest.iter().any(|a| a == "--pictures");
+            let files: Vec<String> = rest
+                .iter()
+                .filter(|a| *a != "--steps" && *a != "--pictures")
+                .cloned()
+                .collect();
             let source = match read_source(&files) {
                 Ok(s) => s,
                 Err(e) => {
@@ -107,6 +112,11 @@ fn main() {
             print!("{}", c.output);
             if steps {
                 print!("{}", c.steps);
+            }
+            if pictures {
+                for p in &c.pictures {
+                    println!("picture of {}\n{}\n{}", p.theorem, p.describe(), p.grid());
+                }
             }
             for w in &c.warnings {
                 eprintln!("warning: {w}");
@@ -222,6 +232,7 @@ USAGE:
                             Lean would (trace_state, #eval), errors to stderr
                             --steps  the goals after every tactic, and why
                             omega holds or a counterexample
+                            --pictures  each theorem's A and B as squares
     p2w run [FILE]          execute it under a fuel budget; JSON to stdout
                             --fuel N, --stdin TEXT  (needs --features run)
                             --file NAME=PATH  stage a real file for open()

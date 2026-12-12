@@ -25,6 +25,9 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
+mod picture;
+pub use picture::{Cell, Part, Picture, Region};
+
 // ---------------------------------------------------------------------------
 // Terms and propositions
 // ---------------------------------------------------------------------------
@@ -678,6 +681,8 @@ pub struct Checked {
     /// be true, so anything follows from them. Lean accepts these; the
     /// student should know. One per theorem, with its line.
     pub warnings: Vec<String>,
+    /// A picture of A and B for each theorem that has one (`picture.rs`).
+    pub pictures: Vec<Picture>,
 }
 
 impl Checked {
@@ -691,26 +696,38 @@ struct Checker {
     out: String,
     steps: String,
     warnings: Vec<String>,
+    /// Values for the variables a picture doesn't put on an axis, keyed
+    /// `theorem.variable`; 0 when absent.
+    fixed: BTreeMap<String, i128>,
+    pictures: Vec<Picture>,
 }
 
 /// Check every `def`, `theorem`, `example` and `#eval` in `source`.
 pub fn check(source: &str) -> Checked {
-    check_parts(&[("", source)])
+    check_parts(&[("", source)], &BTreeMap::new())
 }
 
 /// Check a student's `theorems` against the definitions `p2w lean` wrote
 /// (`defs`). Line numbers in the result are the theorems' own, as the
 /// student sees them; a problem inside the translation says so.
 pub fn check_theorems(defs: &str, theorems: &str) -> Checked {
-    check_parts(&[("in the translation, ", defs), ("", theorems)])
+    check_theorems_at(defs, theorems, &BTreeMap::new())
 }
 
-fn check_parts(parts: &[(&str, &str)]) -> Checked {
+/// [`check_theorems`], with the pictures' other variables fixed at
+/// `fixed` (keyed `theorem.variable`).
+pub fn check_theorems_at(defs: &str, theorems: &str, fixed: &BTreeMap<String, i128>) -> Checked {
+    check_parts(&[("in the translation, ", defs), ("", theorems)], fixed)
+}
+
+fn check_parts(parts: &[(&str, &str)], fixed: &BTreeMap<String, i128>) -> Checked {
     let mut c = Checker {
         defs: BTreeMap::new(),
         out: String::new(),
         steps: String::new(),
         warnings: Vec::new(),
+        fixed: fixed.clone(),
+        pictures: Vec::new(),
     };
     let mut errors = Vec::new();
     for (label, source) in parts {
@@ -725,6 +742,7 @@ fn check_parts(parts: &[(&str, &str)]) -> Checked {
         errors,
         steps: c.steps,
         warnings: c.warnings,
+        pictures: c.pictures,
     }
 }
 
@@ -897,6 +915,9 @@ impl Checker {
                 target: E::False,
             })
             .proved;
+        if let Some(pic) = self.picture(&name, &ctx, &target) {
+            self.pictures.push(pic);
+        }
         let goals = vec![Goal {
             tag: String::new(),
             ctx,
