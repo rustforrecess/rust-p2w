@@ -1237,6 +1237,17 @@ mod error_kind_tests {
             .map(|p| p.0)
             .collect();
         assert_eq!(firsts, [9, 19, src.find(") and").unwrap() + 2]);
+        // In a condition's place, any operands: only the truth is used.
+        let cond_src = "if ok and n:\n    pass\nwhile a or b:\n    pass\nv = not (p and q)\nu = [x for x in xs if x and y]\nt = a or b\n";
+        let at: Vec<usize> = crate::logic_operator_spans(cond_src)
+            .iter()
+            .map(|p| p.0)
+            .collect();
+        let want: Vec<usize> = ["ok and", "a or b:", "p and", "x and"]
+            .iter()
+            .map(|w| cond_src.find(w).unwrap() + w.find(' ').unwrap() + 1)
+            .collect();
+        assert_eq!(at, want, "and `t = a or b` keeps its word");
     }
 
     use super::*;

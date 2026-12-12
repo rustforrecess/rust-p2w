@@ -503,11 +503,14 @@ fn infer_set_names(stmts: &[Stmt]) -> HashSet<String> {
 /// `set(...)` result, or nested set ops all classify properly. See
 /// `acornstem-ide/SET_NOTATION_SPEC.md` (Part 2). Spans are `[start, end)` byte
 /// offsets into the source.
-/// Spans of the `and` / `or` operators whose two sides are both conditions
-/// (comparisons, `not …`, True/False, `isinstance`/`all`/`any`, or `and`/`or`
-/// of those): the ones that mean logical ∧ / ∨. A value-returning use such as
-/// `x or default` is left out, so a notation view can show the first as a
-/// logic symbol and keep the Python word for the second.
+/// Spans of the `and` / `or` operators that mean logical ∧ / ∨, for the
+/// IDE's notation views. Two ways to qualify: being in a condition's place
+/// (an `if`/`elif`/`while` test, the operand of `not`, a comprehension's
+/// `if`, a conditional expression's test), where only the truth of the
+/// result is used; or having two sides that are both conditions
+/// (comparisons, `not …`, True/False, isinstance/all/any, and/or of those),
+/// where the result is True or False anyway. Left out: a value-returning use
+/// such as `x = a or default`, where the view keeps the Python word.
 pub fn logic_operator_spans(stmts: &[Stmt]) -> Vec<crate::ast::Span> {
     fn is_condition(e: &Expr) -> bool {
         match &e.kind {
@@ -531,6 +534,19 @@ pub fn logic_operator_spans(stmts: &[Stmt]) -> Vec<crate::ast::Span> {
             _ => false,
         }
     }
+    /// `e` is in a condition's place: its and/or are logic whatever their
+    /// operands.
+    fn cond(e: &Expr, out: &mut Vec<crate::ast::Span>) {
+        match &e.kind {
+            ExprKind::Bin(BinOp::And | BinOp::Or, a, b) => {
+                out.push(e.span);
+                cond(a, out);
+                cond(b, out);
+            }
+            ExprKind::Unary(crate::ast::UnOp::Not, x) => cond(x, out),
+            _ => walk(e, out),
+        }
+    }
     fn walk(e: &Expr, out: &mut Vec<crate::ast::Span>) {
         if let ExprKind::Bin(BinOp::And | BinOp::Or, a, b) = &e.kind
             && is_condition(a)
@@ -538,10 +554,34 @@ pub fn logic_operator_spans(stmts: &[Stmt]) -> Vec<crate::ast::Span> {
         {
             out.push(e.span);
         }
+        match &e.kind {
+            ExprKind::Unary(crate::ast::UnOp::Not, x) => cond(x, out),
+            ExprKind::IfExp { cond: c, .. } => cond(c, out),
+            ExprKind::ListComp { clauses, .. }
+            | ExprKind::SetComp { clauses, .. }
+            | ExprKind::DictComp { clauses, .. } => {
+                for cl in clauses {
+                    if let crate::ast::CompClause::If(c) = cl {
+                        cond(c, out);
+                    }
+                }
+            }
+            _ => {}
+        }
         each_child_expr(e, &mut |c| walk(c, out));
     }
     fn stmts_walk(stmts: &[Stmt], out: &mut Vec<crate::ast::Span>) {
         for s in stmts {
+            match &s.kind {
+                StmtKind::If { cond: c, elifs, .. } => {
+                    cond(c, out);
+                    for (c, _) in elifs {
+                        cond(c, out);
+                    }
+                }
+                StmtKind::While { cond: c, .. } => cond(c, out),
+                _ => {}
+            }
             stmt_exprs(s, &mut |e| walk(e, out));
             for_each_child_block(s, |b, _| stmts_walk(b, out));
         }
@@ -549,6 +589,7 @@ pub fn logic_operator_spans(stmts: &[Stmt]) -> Vec<crate::ast::Span> {
     let mut out = Vec::new();
     stmts_walk(stmts, &mut out);
     out.sort_unstable();
+    out.dedup();
     out
 }
 
