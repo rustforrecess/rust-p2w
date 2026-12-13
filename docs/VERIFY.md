@@ -1,6 +1,6 @@
 # Proving p2w functions in Lean — proposal
 
-**Status (2026-12-13): steps 1-4 BUILT — the translator (`p2w lean`), the oracle harnesses, the checker (`p2w prove`), and the IDE's Prove panel; step 5 (lessons) started: the `clamp` and `days_in_year` exercises.** Every Lean example and every
+**Status (2026-12-13): steps 1-4 BUILT — the translator (`p2w lean`), the oracle harnesses, the checker (`p2w prove`), and the IDE's Prove panel; step 5 (lessons): the `clamp`, `days_in_year` and `division` exercises drafted, each page checked in real Lean; not yet in the lesson player.** Every Lean example and every
 fact about Lean below was checked by running it in Lean 4.36.0; every fact
 about p2w by running p2w; every fact about Python by running CPython.
 
@@ -302,6 +302,12 @@ Each step's gate is a run, not a review.
    year divisible by 4 has 366 days" and its counterexample, 100; only two
    answers; a 366-day year is divisible by 4 (`unfold … at h`); the
    century rule, with `split`.
+   `division` (exercises drafted): `halve` and `parity` (`// 2`, `% 2`,
+   so Lean's `/` and `%`) and `floor_by` (`a // b`, so `Int.fdiv`): half
+   and remainder of 7 and -7; they rebuild n; the remainder is 0 or 1 for
+   negative n too; "half of -n is minus half of n" is false (n = 1); and
+   the table above, Python's answer beside Lean's own, with `b = 0` giving
+   Lean a value where Python stops.
    `clamp` (exercises drafted): run it with `#eval`; a false claim
    (`clamp x lo hi = x`) and its counterexample; the between proof, goal
    state by goal state; the same claim without `h` and the inputs that break
