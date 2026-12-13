@@ -87,3 +87,17 @@ def max_of(a: int, b: int) -> int:
 def fun(at: int) -> int:
     show = at * 2 - 1
     return show
+
+
+# Division by a number written in the code: Lean's `/` and `%`, which agree
+# with Python's floor division only because the divisor is positive.
+def tens(n: int) -> int:
+    return n // 10
+
+
+def last_digit(n: int) -> int:
+    return n % 10
+
+
+def week_day(day: int, shift: int) -> int:
+    return (day + shift) % 7 - (day - shift) // 3

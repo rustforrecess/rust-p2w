@@ -13,9 +13,11 @@
 //! translated functions. Every path must end in `return`.
 //!
 //! Faithfulness, each checked by running both languages (docs/VERIFY.md):
-//! - `//` and `%` are floor division, as Lean's `Int.fdiv` and `Int.fmod`
-//!   are; Lean's own `/` is Euclidean and differs when the divisor is
-//!   negative.
+//! - `//` and `%` are floor division. By a positive number written in the
+//!   code they become Lean's `/` and `%`, which are Euclidean and agree with
+//!   floor division when the divisor is positive (and which Lean's `omega`
+//!   reasons about); by anything else, `Int.fdiv` and `Int.fmod`, which are
+//!   floor division for every divisor.
 //! - Lean's division is total (`Int.fdiv 7 0 = 0`) where Python raises, so
 //!   each divisor is listed as an obligation in the output.
 //! - p2w's integers are 32-bit and stop with OverflowError outside that
@@ -460,6 +462,10 @@ impl Translator<'_> {
             BinOp::Add => infix("+", P_ADD),
             BinOp::Sub => infix("-", P_ADD),
             BinOp::Mul => infix("*", P_MUL),
+            BinOp::FloorDiv | BinOp::Mod if matches!(r.parse::<i64>(), Ok(n) if n > 0) => {
+                // Euclidean = floor when the divisor is positive.
+                infix(if op == BinOp::FloorDiv { "/" } else { "%" }, P_MUL)
+            }
             BinOp::FloorDiv | BinOp::Mod => {
                 let f = if op == BinOp::FloorDiv {
                     "Int.fdiv"

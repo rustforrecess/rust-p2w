@@ -1,6 +1,6 @@
 # Proving p2w functions in Lean — proposal
 
-**Status (2026-12-12): steps 1-4 BUILT — the translator (`p2w lean`), the oracle harnesses, the checker (`p2w prove`), and the IDE's Prove panel; step 5 (lessons) started: the `clamp` exercises.** Every Lean example and every
+**Status (2026-12-13): steps 1-4 BUILT — the translator (`p2w lean`), the oracle harnesses, the checker (`p2w prove`), and the IDE's Prove panel; step 5 (lessons) started: the `clamp` and `days_in_year` exercises.** Every Lean example and every
 fact about Lean below was checked by running it in Lean 4.36.0; every fact
 about p2w by running p2w; every fact about Python by running CPython.
 
@@ -66,7 +66,8 @@ state; the sequence of goal states is the proof, step by step.
 | `if c: … elif d: … else: …` | `if c then … else if d then … else …` | the code after an `if` continues each branch that doesn't return, so `if d < 0: d = -d` then `return d` translates; every path must end in `return` |
 | `y = e` | `let y := e` | a later `y = …` shadows it, which is the same thing in a function with no loops |
 | `+`, `-`, `*` | `+`, `-`, `*` | |
-| `//`, `%` | `Int.fdiv`, `Int.fmod` | **not** Lean's `/` and `%`; see below |
+| `//`, `%` by a positive number written in the code | `/`, `%` | Lean's own, which agree with Python's for a positive divisor; see below |
+| `//`, `%` by anything else | `Int.fdiv`, `Int.fmod` | **not** Lean's `/` and `%`; see below |
 | `<`, `<=`, `>`, `>=`, `==`, `!=` | `<`, `≤`, `>`, `≥`, `=`, `≠` | |
 | `and`, `or`, `not` | `∧`, `∨`, `¬` | the theorem symbols, in code too: Lean also accepts `&&`, `\|\|`, `!` in an `if`, but one set is enough |
 | a call to another translated function | the same call | functions are translated in dependency order |
@@ -91,7 +92,13 @@ agree unless the divisor is negative:
 | Lean `/`, `%` | -3 | 1 | -4 | 1 |
 | Lean `Int.fdiv`, `Int.fmod` | -4 | -1 | -4 | 1 |
 
-So `//` and `%` translate to `Int.fdiv` and `Int.fmod`.
+So `//` and `%` translate to `Int.fdiv` and `Int.fmod`, except by a
+positive number written in the code (`year % 4`, `n // 10`), where the
+rounding rules agree and Lean's own `/` and `%` are used. That is not only
+shorter: Lean's `omega` reasons about `/` and `%` by a number (it proves
+`y % 400 = 0 → y % 4 = 0`) and treats `Int.fmod` as an opaque term
+(measured), so without it no proof about divisibility goes through. The
+differential runs negative numbers through both forms.
 
 **Division by zero.** Python raises `ZeroDivisionError`; Lean's division is
 total, and returns `Int.fdiv 7 0 = 0`, `Int.fmod 7 0 = 7`. A theorem about a
@@ -257,11 +264,23 @@ Each step's gate is a run, not a review.
    integer (in)equalities and `≠`, a goal starting with ∀, an `if` inside a
    fact or the goal split into its two cases (found when a one-`split`
    proof of `clamp x lo hi ≤ hi` passed in Lean and failed here; now in the
-   corpus), and anything else non-linear (a call, `a * b`, `Int.fdiv`) as an
-   opaque term. It
+   corpus), `/` and `%` by a positive number (`x / k` is a new whole number
+   q with 0 ≤ x − k·q ≤ k − 1, and `x % k` is x − k·q), and anything else
+   non-linear (a call, `a * b`, `Int.fdiv`) as an opaque term. It
    eliminates variables with integer tightening, which can fail to decide a
    goal Lean's `omega` proves (it then says so; it never proves what Lean
    would reject, since every proof it accepts is a derivation it shows).
+   A counterexample is shown only after it is checked by computing every
+   fact at those numbers (so `y % 4` is the real remainder); when the
+   elimination finds none, values near 0 are tried (positive first), which
+   is how the leap-year claim gets `y = 100`.
+
+   `split`, as measured: the first `if` in the goal is split, and then in
+   each case every `if` whose condition is written exactly as a hypothesis
+   is replaced by its branch (`c` gives then, `¬c` or `x ≠ y` gives else;
+   `0 = b` does not decide `if b = 0`; the earliest hypothesis wins).
+   `unfold f at h` works in a hypothesis; `split at h` is not in the
+   reduced set (Lean accepts it).
 
    Known limits, each a case where the checker refuses something Lean
    accepts: definitions that use `let` (`unfold` and `#eval` say so);
@@ -279,6 +298,10 @@ Each step's gate is a run, not a review.
    `tests/lean/lessons/NAME/`: the Python (`NAME.py`) and one `.lean` file
    per page, some meant to fail. `tools/lean_prove_diff.py` checks every
    page after `p2w lean NAME.py`, so each page's verdict is real Lean's.
+   `days_in_year` (exercises drafted, returns 365 or 366): run it; "every
+   year divisible by 4 has 366 days" and its counterexample, 100; only two
+   answers; a 366-day year is divisible by 4 (`unfold … at h`); the
+   century rule, with `split`.
    `clamp` (exercises drafted): run it with `#eval`; a false claim
    (`clamp x lo hi = x`) and its counterexample; the between proof, goal
    state by goal state; the same claim without `h` and the inputs that break

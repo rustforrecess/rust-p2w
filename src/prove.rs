@@ -15,9 +15,10 @@
 //!
 //! Its `omega` follows the measured behaviour of Lean's (docs/VERIFY.md):
 //! hypotheses built with ∧ ∨ ¬ → ↔ over (in)equalities of integers, `≠`,
-//! a goal that starts with ∀, an `if` split into its two cases, and every
-//! other subterm that isn't linear (a call, `a * b`, `Int.fdiv`) as an
-//! opaque atom. It eliminates variables
+//! a goal that starts with ∀, an `if` split into its two cases,
+//! `/` and `%` by a positive number (a new whole number with its bounds),
+//! and every other subterm that isn't linear (a call, `a * b`,
+//! `Int.fdiv`) as an opaque atom. It eliminates variables
 //! Fourier-Motzkin style, tightening each inequality by the gcd of its
 //! coefficients (sound over the integers), and gives up rather than guess
 //! where that is not enough to decide.
@@ -182,7 +183,7 @@ fn show(e: &E) -> (String, u32, bool) {
             (format!("¬{}", paren(t, 40, true)), 40, open)
         }
         E::Arith(o, x, y) => {
-            let p = if *o == '*' { 70 } else { 65 };
+            let p = if matches!(o, '*' | '/' | '%') { 70 } else { 65 };
             let r = show(y);
             let open = r.2;
             (
@@ -287,6 +288,8 @@ const SYMS: &[(&str, &str)] = &[
     ("+", "+"),
     ("-", "-"),
     ("*", "*"),
+    ("/", "/"),
+    ("%", "%"),
 ];
 
 fn lex(s: &str, line: usize) -> Result<Vec<Tok>, String> {
@@ -425,6 +428,8 @@ impl Parser<'_> {
                 Some(Tok::Sym("+")) => (65, 66, |a, c| E::Arith('+', b(a), b(c))),
                 Some(Tok::Sym("-")) => (65, 66, |a, c| E::Arith('-', b(a), b(c))),
                 Some(Tok::Sym("*")) => (70, 71, |a, c| E::Arith('*', b(a), b(c))),
+                Some(Tok::Sym("/")) => (70, 71, |a, c| E::Arith('/', b(a), b(c))),
+                Some(Tok::Sym("%")) => (70, 71, |a, c| E::Arith('%', b(a), b(c))),
                 _ => break,
             };
             if lp < min {
@@ -650,6 +655,8 @@ fn join_tag(parent: &str, child: &str) -> String {
 enum Tac {
     Intro(Vec<String>),
     Unfold(Vec<String>),
+    /// `unfold f at h`: in hypothesis h instead of the goal.
+    UnfoldAt(Vec<String>, String),
     Split,
     Constructor,
     Exact(String),
@@ -1069,11 +1076,44 @@ impl Checker {
                 }
                 Ok(vec![g])
             }
+            Tac::UnfoldAt(fs, h) => {
+                let Some(at) = g
+                    .ctx
+                    .iter()
+                    .rposition(|e| e.name.as_deref() == Some(h.as_str()))
+                else {
+                    return Err(format!("line {line}: there's no hypothesis `{h}`"));
+                };
+                let Ty::Prop(mut p) = g.ctx[at].ty.clone() else {
+                    return Err(format!("line {line}: `{h}` is a number, not a hypothesis"));
+                };
+                for f in fs {
+                    let def = self
+                        .defs
+                        .get(f)
+                        .ok_or(format!(
+                            "line {line}: there's no definition `{f}` to unfold"
+                        ))?
+                        .clone();
+                    if def.body == E::Var("let".into()) {
+                        return Err(format!(
+                            "line {line}: `{f}` uses `let`, which this checker doesn't unfold yet"
+                        ));
+                    }
+                    let before = p.clone();
+                    p = unfold(&p, f, &def);
+                    if p == before {
+                        return Err(format!("line {line}: `{h}` doesn't mention `{f}`"));
+                    }
+                }
+                g.ctx[at].ty = Ty::Prop(p);
+                Ok(vec![g])
+            }
             Tac::Split => {
                 let ite = first_ite(&g.target).cloned().ok_or(format!(
                     "line {line}: `split` needs an `if` in the goal; there isn't one"
                 ))?;
-                let E::Ite(c, x, y) = &ite else {
+                let E::Ite(c, _, _) = &ite else {
                     unreachable!()
                 };
                 let mut yes = g.clone();
@@ -1082,14 +1122,14 @@ impl Checker {
                     name: None,
                     ty: Ty::Prop((**c).clone()),
                 });
-                yes.target = replace(&g.target, &ite, x);
+                yes.target = resolve_ites(&g.target, &yes.ctx);
                 let mut no = g.clone();
                 no.tag = join_tag(&g.tag, "isFalse");
                 no.ctx.push(Entry {
                     name: None,
                     ty: Ty::Prop(E::Not(c.clone())),
                 });
-                no.target = replace(&g.target, &ite, y);
+                no.target = resolve_ites(&g.target, &no.ctx);
                 Ok(vec![yes, no])
             }
             Tac::Constructor => match &g.target {
@@ -1159,6 +1199,12 @@ impl Checker {
                 match o {
                     '+' => a.checked_add(c),
                     '-' => a.checked_sub(c),
+                    // Lean's Int `/` and `%` are Euclidean, and total:
+                    // a / 0 = 0, a % 0 = a.
+                    '/' if c == 0 => Some(0),
+                    '%' if c == 0 => Some(a),
+                    '/' => a.checked_div_euclid(c),
+                    '%' => a.checked_rem_euclid(c),
                     _ => a.checked_mul(c),
                 }
                 .ok_or_else(over)
@@ -1256,10 +1302,55 @@ fn unfold(e: &E, f: &str, def: &Def) -> E {
     }
 }
 
+/// What `split` does after splitting, as measured in Lean 4.36.0: every
+/// `if` in the goal whose condition is written exactly as a hypothesis is
+/// replaced by its branch: `c` gives the then-branch, `¬c` (or `x ≠ y` for
+/// `x = y`) the else-branch. The match is by the text (`0 = b` doesn't
+/// decide `if b = 0`), and the earliest hypothesis in the context wins.
+fn resolve_ites(target: &E, ctx: &[Entry]) -> E {
+    let decides = |c: &E| -> Option<bool> {
+        ctx.iter().find_map(|e| match &e.ty {
+            Ty::Prop(p) if p == c => Some(true),
+            Ty::Prop(E::Not(p)) if **p == *c => Some(false),
+            Ty::Prop(E::Cmp(Cmp::Ne, a, b)) if *c == E::Cmp(Cmp::Eq, a.clone(), b.clone()) => {
+                Some(false)
+            }
+            _ => None,
+        })
+    };
+    fn find(e: &E, decides: &dyn Fn(&E) -> Option<bool>) -> Option<(E, E)> {
+        if let E::Ite(c, x, y) = e
+            && let Some(v) = decides(c)
+        {
+            return Some((e.clone(), if v { (**x).clone() } else { (**y).clone() }));
+        }
+        match e {
+            E::Num(_) | E::Var(_) | E::True | E::False => None,
+            E::App(_, args) => args.iter().find_map(|a| find(a, decides)),
+            E::Neg(x) | E::Not(x) | E::Forall(_, x) => find(x, decides),
+            E::Arith(_, x, y)
+            | E::Cmp(_, x, y)
+            | E::And(x, y)
+            | E::Or(x, y)
+            | E::Imp(x, y)
+            | E::Iff(x, y) => find(x, decides).or_else(|| find(y, decides)),
+            E::Ite(c, x, y) => find(c, decides)
+                .or_else(|| find(x, decides))
+                .or_else(|| find(y, decides)),
+        }
+    }
+    let mut t = target.clone();
+    while let Some((ite, branch)) = find(&t, &decides) {
+        t = replace(&t, &ite, &branch);
+    }
+    t
+}
+
 fn tac_name(t: &Tac) -> String {
     match t {
         Tac::Intro(n) => format!("intro {}", n.join(" ")),
         Tac::Unfold(n) => format!("unfold {}", n.join(" ")),
+        Tac::UnfoldAt(n, h) => format!("unfold {} at {h}", n.join(" ")),
         Tac::Split => "split".into(),
         Tac::Constructor => "constructor".into(),
         Tac::Exact(h) => format!("exact {h}"),
@@ -1323,6 +1414,13 @@ fn parse_tactic(t: &str, line: usize) -> Result<Tac, String> {
         "intro" if !args.is_empty() => Ok(Tac::Intro(args)),
         "intro" => Err(format!(
             "line {line}: name what `intro` introduces, like `intro h`"
+        )),
+        "unfold" if args.len() >= 3 && args[args.len() - 2] == "at" => Ok(Tac::UnfoldAt(
+            args[..args.len() - 2].to_vec(),
+            args[args.len() - 1].clone(),
+        )),
+        "unfold" if args.iter().any(|a| a == "at") => Err(format!(
+            "line {line}: write `unfold f at h`, with one hypothesis after `at`"
         )),
         "unfold" if !args.is_empty() => Ok(Tac::Unfold(args)),
         "unfold" => Err(format!(
@@ -1428,8 +1526,50 @@ fn linear(e: &E, atoms: &mut Atoms) -> Option<Lin> {
                 atom(e, atoms)
             }
         }
+        // By a positive number, x / k is a new whole number q (its meaning
+        // is added as facts in `omega`) and x % k is x - k·q; by 0, Lean
+        // gives 0 and x. Any other divisor is opaque, as in Lean.
+        E::Arith('/', _, k) if **k == E::Num(0) => Lin::konst(0),
+        E::Arith('%', x, k) if **k == E::Num(0) => linear(x, atoms)?,
+        E::Arith('%', x, k) if matches!(**k, E::Num(n) if n > 0) => {
+            let E::Num(n) = **k else { unreachable!() };
+            let q = atom(&E::Arith('/', x.clone(), k.clone()), atoms);
+            linear(x, atoms)?.add(&q, -n)?
+        }
         _ => atom(e, atoms),
     })
+}
+
+/// What `x / k` means, for each such atom with k > 0: 0 ≤ x - k·q ≤ k - 1,
+/// as two facts. Atoms found while linearizing x are handled too.
+fn division_facts(atoms: &mut Atoms, facts: &mut Vec<Fact>) -> Option<()> {
+    let mut i = 0;
+    while i < atoms.list.len() {
+        if let E::Arith('/', x, k) = atoms.list[i].clone()
+            && let E::Num(n) = *k
+            && n > 0
+        {
+            let q = Lin {
+                c: BTreeMap::from([(i, 1)]),
+                k: 0,
+            };
+            let r = linear(&x, atoms)?.add(&q, -n)?;
+            let q = text(&atoms.list[i]);
+            let rest = format!("{} - {n} × ({q})", text(&x));
+            facts.push(Fact {
+                lin: r.scale(-1)?,
+                eq: false,
+                why: format!("0 ≤ {rest}   (what {q} means)"),
+            });
+            facts.push(Fact {
+                lin: r.add(&Lin::konst(n - 1), -1)?,
+                eq: false,
+                why: format!("{rest} ≤ {}   (what {q} means)", n - 1),
+            });
+        }
+        i += 1;
+    }
+    Some(())
 }
 
 fn atom(e: &E, atoms: &mut Atoms) -> Lin {
@@ -1580,6 +1720,7 @@ fn omega(g: &Goal) -> OmegaReport {
     let mut explanation =
         String::from("omega: assume the goal is false and look for a contradiction.\n");
     let many = cases.len() > 1;
+    let mut undecided: Option<String> = None;
     for (n, case) in cases.iter().enumerate() {
         let mut atoms = Atoms { list: Vec::new() };
         let mut facts = Vec::new();
@@ -1613,6 +1754,9 @@ fn omega(g: &Goal) -> OmegaReport {
                 }),
                 Cmp::Ne => ne.push((d, lit.clone(), l.why.clone(), text(&l.x), text(&l.y))),
             }
+        }
+        if division_facts(&mut atoms, &mut facts).is_none() {
+            return give_up("a number too big for this checker");
         }
         // a ≠ b splits into a < b or a > b, each its own case.
         let mut variants: Vec<(Vec<String>, Vec<Fact>)> = vec![(Vec::new(), facts)];
@@ -1656,66 +1800,57 @@ fn omega(g: &Goal) -> OmegaReport {
                 }
                 (false, true) => {}
             }
-            match refute(facts, &atoms) {
-                Refuted::Yes(steps) => explanation.push_str(&steps),
+            // Only a real counterexample is reported as one: every literal
+            // of this case must hold at its values, computed directly (so
+            // x / k is the real quotient, not the solver's guess). Failing
+            // that, look for one near 0.
+            let found = match refute(facts, &atoms) {
+                Refuted::Yes(steps) => {
+                    explanation.push_str(&steps);
+                    continue;
+                }
                 Refuted::No(val, steps) => {
                     explanation.push_str(&steps);
-                    // Only a real counterexample is reported as one: every
-                    // literal of this case must hold at these values.
-                    let at = |e: &E, atoms: &mut Atoms| -> Option<i128> {
-                        let l = linear(e, atoms)?;
-                        let mut v = l.k;
-                        for (a, c) in &l.c {
-                            v = v.checked_add(c.checked_mul(val.get(a).copied().unwrap_or(0))?)?;
-                        }
-                        Some(v)
-                    };
-                    let holds =
-                        case.iter()
-                            .all(|l| match (at(&l.x, &mut atoms), at(&l.y, &mut atoms)) {
-                                (Some(x), Some(y)) => match l.cmp {
-                                    Cmp::Lt => x < y,
-                                    Cmp::Le => x <= y,
-                                    Cmp::Gt => x > y,
-                                    Cmp::Ge => x >= y,
-                                    Cmp::Eq => x == y,
-                                    Cmp::Ne => x != y,
-                                },
-                                _ => false,
-                            });
-                    if !holds {
-                        let why = "no contradiction found, but no whole-number example either"
-                            .to_string();
-                        let _ = writeln!(explanation, "  {why}");
-                        return OmegaReport {
-                            proved: false,
-                            short: why,
-                            explanation,
-                        };
-                    }
-                    let model: Vec<String> = (0..atoms.list.len())
-                        .map(|i| {
-                            format!("{} = {}", atoms.name(i), val.get(&i).copied().unwrap_or(0))
+                    if case_holds(case, &atoms, &val) {
+                        Ok(val)
+                    } else {
+                        search_example(case, &atoms).ok_or_else(|| {
+                            "no contradiction found, but no whole-number example either".to_string()
                         })
-                        .collect();
-                    let short = format!("it is false when {}", model.join(", "));
-                    let _ = writeln!(explanation, "  no contradiction: {short}");
-                    return OmegaReport {
-                        proved: false,
-                        short,
-                        explanation,
-                    };
+                    }
                 }
-                Refuted::Unknown(why) => {
+                Refuted::Unknown(why) => search_example(case, &atoms).ok_or(why),
+            };
+            let val = match found {
+                Ok(val) => val,
+                Err(why) => {
+                    // Undecided; a later case may still have a real
+                    // counterexample, which is the better answer.
                     let _ = writeln!(explanation, "  {why}");
-                    return OmegaReport {
-                        proved: false,
-                        short: why,
-                        explanation,
-                    };
+                    undecided.get_or_insert(why);
+                    continue;
                 }
-            }
+            };
+            // The quotients x / k follow from the rest; not shown.
+            let model: Vec<String> = (0..atoms.list.len())
+                .filter(|i| !is_division(&atoms.list[*i]))
+                .map(|i| format!("{} = {}", atoms.name(i), val.get(&i).copied().unwrap_or(0)))
+                .collect();
+            let short = format!("it is false when {}", model.join(", "));
+            let _ = writeln!(explanation, "  no contradiction: {short}");
+            return OmegaReport {
+                proved: false,
+                short,
+                explanation,
+            };
         }
+    }
+    if let Some(why) = undecided {
+        return OmegaReport {
+            proved: false,
+            short: why,
+            explanation,
+        };
     }
     let _ = writeln!(explanation, "every case is impossible, so the goal holds.");
     OmegaReport {
@@ -1723,6 +1858,113 @@ fn omega(g: &Goal) -> OmegaReport {
         short: String::new(),
         explanation,
     }
+}
+
+fn is_division(e: &E) -> bool {
+    matches!(e, E::Arith('/', _, k) if matches!(**k, E::Num(n) if n > 0))
+}
+
+/// The value of an arithmetic term, computing + - * and / % by a positive
+/// number directly; every other atom takes its value from `val`.
+fn value(e: &E, atoms: &Atoms, val: &BTreeMap<usize, i128>) -> Option<i128> {
+    let opaque = |e: &E| -> Option<i128> {
+        let i = atoms.list.iter().position(|x| x == e)?;
+        Some(val.get(&i).copied().unwrap_or(0))
+    };
+    match e {
+        E::Num(n) => Some(*n),
+        E::Neg(x) => value(x, atoms, val)?.checked_neg(),
+        E::Arith(o, x, k) if matches!(o, '/' | '%') => match **k {
+            E::Num(n) if n > 0 => {
+                let a = value(x, atoms, val)?;
+                Some(if *o == '/' {
+                    a.div_euclid(n)
+                } else {
+                    a.rem_euclid(n)
+                })
+            }
+            E::Num(0) => {
+                let a = value(x, atoms, val)?;
+                Some(if *o == '/' { 0 } else { a })
+            }
+            _ => opaque(e),
+        },
+        E::Arith(o, x, y) => {
+            let (a, b) = (value(x, atoms, val)?, value(y, atoms, val)?);
+            match o {
+                '+' => a.checked_add(b),
+                '-' => a.checked_sub(b),
+                '*' => a.checked_mul(b),
+                _ => None,
+            }
+        }
+        _ => opaque(e),
+    }
+}
+
+fn case_holds(case: &[Lit], atoms: &Atoms, val: &BTreeMap<usize, i128>) -> bool {
+    case.iter().all(
+        |l| match (value(&l.x, atoms, val), value(&l.y, atoms, val)) {
+            (Some(x), Some(y)) => match l.cmp {
+                Cmp::Lt => x < y,
+                Cmp::Le => x <= y,
+                Cmp::Gt => x > y,
+                Cmp::Ge => x >= y,
+                Cmp::Eq => x == y,
+                Cmp::Ne => x != y,
+            },
+            _ => false,
+        },
+    )
+}
+
+/// A counterexample near 0, when every atom is a variable or a quotient by
+/// a positive number (so the literals can be computed outright): values
+/// tried in order of size, the largest first allowed shrinking with the
+/// number of variables.
+fn search_example(case: &[Lit], atoms: &Atoms) -> Option<BTreeMap<usize, i128>> {
+    let vars: Vec<usize> = (0..atoms.list.len())
+        .filter(|i| !is_division(&atoms.list[*i]))
+        .collect();
+    if vars.iter().any(|i| !matches!(atoms.list[*i], E::Var(_))) {
+        return None;
+    }
+    let bound: i128 = match vars.len() {
+        1 => 2000,
+        2 => 60,
+        3 => 15,
+        4 => 6,
+        _ => return None,
+    };
+    // Values in the order tried: 0, 1, -1, 2, -2, …
+    let order: Vec<i128> = std::iter::once(0)
+        .chain((1..=bound).flat_map(|v| [v, -v]))
+        .collect();
+    for r in 0..=bound {
+        // Every point whose largest coordinate (by size) is r, each
+        // coordinate taken in `order`.
+        let width = (2 * r + 1) as usize;
+        let mut idx = vec![0usize; vars.len()];
+        loop {
+            let point: Vec<i128> = idx.iter().map(|i| order[*i]).collect();
+            if point.iter().any(|v| v.abs() == r) {
+                let val: BTreeMap<usize, i128> = vars.iter().copied().zip(point).collect();
+                if case_holds(case, atoms, &val) {
+                    return Some(val);
+                }
+            }
+            let mut i = 0;
+            while i < idx.len() && idx[i] + 1 == width {
+                idx[i] = 0;
+                i += 1;
+            }
+            if i == idx.len() {
+                break;
+            }
+            idx[i] += 1;
+        }
+    }
+    None
 }
 
 fn give_up(why: &str) -> OmegaReport {
@@ -2139,6 +2381,51 @@ theorem o12 (a b : Int) (h : a ≤ b ↔ b ≤ 0) (h2 : a = 5) (h3 : b = 7) : Fa
             "{:?}",
             c.errors
         );
+    }
+
+    #[test]
+    fn division_by_a_number_is_understood() {
+        // omega knows 0 ≤ y - 4·(y / 4) ≤ 3, so divisibility follows.
+        let c = check("theorem t (y : Int) (h : y % 400 = 0) : y % 4 = 0 := by\n  omega\n");
+        assert!(c.ok(), "{:?}", c.errors);
+        // And the counterexample is a real number, checked by computing %.
+        let c = check("theorem t (y : Int) (h : y % 4 = 0) : y % 400 = 0 := by\n  omega\n");
+        assert!(
+            c.errors[0].ends_with("it is false when y = 4"),
+            "{:?}",
+            c.errors
+        );
+        // Lean's `/` and `%` are Euclidean and total.
+        let c = check("#eval (-7) / 2\n#eval (-7) % 2\n#eval 7 / 0\n#eval 7 % 0\n");
+        assert_eq!(c.output, "-4\n1\n0\n7\n");
+    }
+
+    #[test]
+    fn a_real_counterexample_is_found_past_undecided_cases() {
+        let leap = "def leap (y : Int) : Int :=\n  if y % 400 = 0 then 1\n  else if y % 100 = 0 then 0\n  else if y % 4 = 0 then 1\n  else 0\n";
+        let c = check_theorems(
+            leap,
+            "theorem t (y : Int) (h : y % 4 = 0) : leap y = 1 := by\n  unfold leap\n  omega\n",
+        );
+        assert!(
+            c.errors[0].ends_with("it is false when y = 100"),
+            "{:?}",
+            c.errors
+        );
+        let c = check_theorems(
+            leap,
+            "theorem t (y : Int) (h : leap y = 1) : y % 4 = 0 := by\n  unfold leap at h\n  omega\n",
+        );
+        assert!(c.ok(), "{:?}", c.errors);
+    }
+
+    #[test]
+    fn split_resolves_the_ifs_a_hypothesis_decides() {
+        let c = check(
+            "example (a b : Int) (h1 : b = 0) : (if a = 0 then b else if b = 0 then b else a) = b := by\n  split\n  trace_state\n  · rfl\n  · rfl\n",
+        );
+        assert!(c.ok(), "{:?}", c.errors);
+        assert!(c.output.ends_with("h✝ : ¬a = 0\n⊢ b = b\n"), "{}", c.output);
     }
 
     #[test]
