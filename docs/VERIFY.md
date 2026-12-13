@@ -179,12 +179,13 @@ student sets, and the picture is redrawn. Each square is decided by the
 same evaluator as `#eval`, so the picture is exact on the window it shows,
 which runs 3 past the theorem's numbers on each side.
 
-- **Venn first, then squares.** The IDE draws both, side by side, with the
-  same four counts (A only, both, B only, neither); a region chosen in one
-  is lit in the other. Venn is the picture students have seen; the squares
-  are the one that carries on, because an overlap of boxes is what `∧` is
-  and each region can be counted. Which one leads is a question for
-  transfer data, not taste.
+- **Squares, with Venn as a toggle.** The IDE draws one picture at a time:
+  the squares, or, toggled, the Venn diagram with the same four counts
+  (A only, both, B only, neither); a region chosen stays lit across the
+  switch. Venn is the picture students have seen; the squares are the one
+  that carries on, because an overlap of boxes is what `∧` is and each
+  region can be counted. Which one leads is a question for transfer data,
+  not taste.
 - **What it shows about proofs.** Hypotheses that can never both hold
   don't overlap. With two hypotheses, ✗ marks the squares in the overlap
   where the goal is false: counterexamples. With a hypothesis and the goal,
