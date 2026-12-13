@@ -90,6 +90,10 @@ The **layer** says how a diagnostic relates to CPython, which is what makes code
 | 209 | `type.return-contradicts-signature` | p2w only |
 | 210 | `type.argument-contradicts-signature` | p2w only |
 | 211 | `type.missing-return` | p2w only |
+| 212 | `type.unit-and-number` | `TypeError` (as CPython) |
+| 213 | `type.unit-times-unit` | `TypeError` (as CPython) |
+| 214 | `type.unit-equals-number` | p2w only |
+| 215 | `type.unit-mismatch` | p2w only |
 
 ## Teaching lints (warnings, never gates)
 

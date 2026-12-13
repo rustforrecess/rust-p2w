@@ -172,6 +172,32 @@ text and `*` repeats it, so two of the three operators a student knows do work.
 | hint | That's exactly why it isn't allowed: there's more than one sensible answer, so Python makes you say which you want. |
 | fix | `full.replace("world", "")` removes it. `full[:5]` keeps the first five letters. |
 
+### `d = inches(12)` then `d < 12` (units, docs/UNITS.md step 4)
+
+A distance remembers its unit and a plain number has none. The student knows
+which unit they meant; the program doesn't, so the message asks for it and
+offers the distance's own unit to write.
+
+- **at** the `<`, **also pointing at** the line that made it a distance
+- **TypeError — `d` is a distance (line 1 assigned it inches(...)), and 12 is
+  a plain number, so it can't be compared with it: there's no saying which is
+  bigger. Say which unit 12 is, like inches(12).**
+
+| | |
+|---|---|
+| question | Is 12 millimetres or 12 inches? How would the program know? |
+| hint | A distance remembers its unit; a plain number doesn't have one. Before they can be added or compared, the number needs its unit. |
+| fix | Wrap the number in its unit, like `d < mm(200)` instead of `d < 200`. |
+
+The same rule, `type.unit-and-number`, covers `+` and `-`. A robot reading
+suggests the unit the robot reports in: `robot.distance(0) < 200` gets "like
+mm(200)". Three neighbours: `d == 12` (`type.unit-equals-number`: CPython
+quietly answers False, so the message says that), a distance with an angle
+(`type.unit-mismatch`: "distances and angles can't be added"), and `d * d`
+(`type.unit-times-unit`: an area, which isn't a unit yet). Where the checker
+can't see the types (an unannotated parameter), `units.py` raises a
+TypeError that asks the same question, identically in CPython.
+
 ---
 
 ## Two existing messages that need rewriting

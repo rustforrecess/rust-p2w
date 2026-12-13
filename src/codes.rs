@@ -198,6 +198,13 @@ pub const CODES: &[Code] = &[
     c("type.return-contradicts-signature", 209, TypeCheck, P2w),
     c("type.argument-contradicts-signature", 210, TypeCheck, P2w),
     c("type.missing-return", 211, TypeCheck, P2w),
+    // Units (docs/UNITS.md, step 4). CPython raises TypeError for these two
+    // (units.py says which unit is missing); `==` quietly answers False, and
+    // a distance compared with an angle is False too, so those are p2w's.
+    c("type.unit-and-number", 212, TypeCheck, Python("TypeError")),
+    c("type.unit-times-unit", 213, TypeCheck, Python("TypeError")),
+    c("type.unit-equals-number", 214, TypeCheck, P2w),
+    c("type.unit-mismatch", 215, TypeCheck, P2w),
     // --- lints (301-399) ---------------------------------------------------
     c("typo", 301, Lint, P2w),
     c("undefined_name", 302, Lint, P2w),

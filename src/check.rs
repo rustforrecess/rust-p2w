@@ -17,6 +17,9 @@ use crate::ast::{BinOp, Expr, ExprKind, Stmt, StmtKind};
 use crate::lint::for_each_child_block;
 use std::collections::HashMap;
 
+mod units;
+use units::Dim;
+
 /// One advisory finding: a stable key, a derivation-rendered message, and
 /// where to point.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -44,6 +47,9 @@ enum Ty {
     Set,
     Func,
     Class,
+    /// A distance, angle or duration from `units` (docs/UNITS.md, step 4),
+    /// and the unit to name in a suggestion (`inches`).
+    Unit(Dim, String),
     Dyn,
 }
 
@@ -65,6 +71,7 @@ impl Ty {
             Ty::Set => "a set",
             Ty::Func => "a function",
             Ty::Class => "a class",
+            Ty::Unit(d, _) => d.noun(),
             Ty::Dyn => "unknown",
         }
     }
@@ -120,6 +127,10 @@ pub const GATED: &[&str] = &[
     "type.argument-contradicts-signature",
     "type.comparing-text-with-number",
     "type.missing-return",
+    "type.unit-and-number",
+    "type.unit-equals-number",
+    "type.unit-mismatch",
+    "type.unit-times-unit",
 ];
 
 pub fn is_gated(code: &str) -> bool {
@@ -240,6 +251,28 @@ struct Checker {
 }
 
 impl Checker {
+    /// `units.inches(...)` / `robot.distance(...)`: a spliced module function
+    /// (hoisting splices modules in, so the name says where it came from)
+    /// that makes a distance, angle or duration.
+    fn unit_call(name: &str) -> Option<Ty> {
+        let (module, f) = name.split_once('.')?;
+        let made = units::table().func(module, f)?;
+        Some(Ty::Unit(made.dim, made.unit.clone()))
+    }
+
+    /// `robot.Tilt.FLIPPED`, spliced as `Attr(Name("robot.Tilt"), "FLIPPED")`:
+    /// a member of a unit enum.
+    fn unit_member(obj: &Expr) -> Option<Ty> {
+        let ExprKind::Name(c) = &obj.kind else {
+            return None;
+        };
+        let (module, class) = c.split_once('.')?;
+        let made = units::table().member(module, class)?;
+        Some(Ty::Unit(made.dim, made.unit))
+    }
+}
+
+impl Checker {
     /// Walk one block, threading the environment. `ret` = (declared return
     /// type, signature line, function name) when inside an annotated def.
     fn block(
@@ -279,13 +312,21 @@ impl Checker {
                             ),
                         });
                     }
-                    // Downstream trusts the ANNOTATION (one finding, no cascade).
-                    let why = format!("declared it {} here", declared.name());
+                    // Downstream trusts the ANNOTATION (one finding, no cascade),
+                    // except one the checker can't read (`d: Distance = ...`):
+                    // then a unit the value carries is kept.
+                    let (ty, why) = match (&declared, &actual) {
+                        (Ty::Dyn, Ty::Unit(..)) => (actual.clone(), describe_value(value, &actual)),
+                        _ => (
+                            declared.clone(),
+                            format!("declared it {} here", declared.name()),
+                        ),
+                    };
                     env.insert(
                         name.clone(),
                         Fact {
                             name: name.clone(),
-                            ty: declared,
+                            ty,
                             line: s.line,
                             why,
                         },
@@ -583,7 +624,8 @@ impl Checker {
                         full_span: (0, 0),
                     };
                     let step = Expr::chain_step(*op, here, p, *at, e.full_span.0);
-                    acc = self.binop_types(&step, *op, acc, right);
+                    let texts = (None, operand_text(p));
+                    acc = self.binop_types(&step, *op, acc, right, texts);
                 }
                 acc
             }
@@ -600,7 +642,7 @@ impl Checker {
                     Ty::Dict | Ty::Tuple | Ty::Set | Ty::Dyn | Ty::Class | Ty::Func => {
                         (Ty::Dyn, None)
                     }
-                    Ty::Int | Ty::Float | Ty::Bool | Ty::NoneT => {
+                    Ty::Int | Ty::Float | Ty::Bool | Ty::NoneT | Ty::Unit(..) => {
                         self.out.push(TypeFinding {
                             line: e.line,
                             span: e.span,
@@ -627,6 +669,12 @@ impl Checker {
                 }
                 (oty, None)
             }
+            ExprKind::Call(name, args) if let Some(t) = Self::unit_call(name) => {
+                for a in args {
+                    self.expr(a, env);
+                }
+                (t, None)
+            }
             ExprKind::Call(name, args) => self.call(e, name, args, env),
             ExprKind::MethodCall(obj, method, args) => {
                 if let Some(hm) = host_module(obj, env)
@@ -647,6 +695,9 @@ impl Checker {
                     && let Some(c) = hm.constant_def(attr)
                 {
                     return (host_ty(c.ty), None);
+                }
+                if let Some(t) = Self::unit_member(obj) {
+                    return (t, None);
                 }
                 self.expr(obj, env);
                 (Ty::Dyn, None)
@@ -736,7 +787,7 @@ impl Checker {
     ) -> (Ty, Option<Fact>) {
         let left = self.expr(a, env);
         let right = self.expr(b, env);
-        self.binop_types(e, op, left, right)
+        self.binop_types(e, op, left, right, (operand_text(a), operand_text(b)))
     }
 
     /// The rule behind a `Bin` and each step of a `Chain`, from the operands'
@@ -747,7 +798,11 @@ impl Checker {
         op: BinOp,
         (ta, pa): (Ty, Option<Fact>),
         (tb, pb): (Ty, Option<Fact>),
+        texts: (Option<String>, Option<String>),
     ) -> (Ty, Option<Fact>) {
+        if let Some(r) = self.unit_rule(e, op, (&ta, &pa), (&tb, &pb), texts) {
+            return r;
+        }
         match op.base() {
             BinOp::Add | BinOp::IAdd => match (&ta, &tb) {
                 (Ty::Str, Ty::Str) => (Ty::Str, None),
@@ -1205,6 +1260,171 @@ fn str_in_arithmetic_message(op: BinOp, p: &Option<Fact>, text_on_left: bool) ->
     }
 }
 
+/// An operand as the student wrote it, when it is short and plain: `12`,
+/// `-3.5`, `inches(3)`, `robot.distance(0)`, `robot.Tilt.FLIPPED`. For
+/// messages about a value that has no name.
+fn operand_text(e: &Expr) -> Option<String> {
+    match &e.kind {
+        ExprKind::Int(n) => Some(n.to_string()),
+        ExprKind::Float(f) => Some(f.to_string()),
+        ExprKind::Name(n) => Some(written(n)),
+        ExprKind::Unary(_, x) => operand_text(x).map(|t| format!("-{t}")),
+        ExprKind::Call(f, args) => {
+            let args: Option<Vec<String>> = args.iter().map(operand_text).collect();
+            Some(format!("{}({})", written(f), args?.join(", ")))
+        }
+        ExprKind::Attr(..) => dotted(e).map(|d| written(&d)),
+        _ => None,
+    }
+}
+
+/// A spliced name as the student wrote it: `units.inches` was `inches`
+/// (units are imported by name); `robot.distance` is written that way.
+fn written(name: &str) -> String {
+    name.strip_prefix("units.").unwrap_or(name).to_string()
+}
+
+/// `robot.Tilt.FLIPPED` as written, for the ledger.
+fn dotted(e: &Expr) -> Option<String> {
+    match &e.kind {
+        ExprKind::Name(n) => Some(n.clone()),
+        ExprKind::Attr(o, a) => Some(format!("{}.{a}", dotted(o)?)),
+        _ => None,
+    }
+}
+
+impl Checker {
+    /// docs/UNITS.md, step 4: a distance, angle or duration meeting a plain
+    /// number or a different kind of unit. None when neither side is a unit,
+    /// or the combination is fine and the general rules apply.
+    fn unit_rule(
+        &mut self,
+        e: &Expr,
+        op: BinOp,
+        (ta, pa): (&Ty, &Option<Fact>),
+        (tb, pb): (&Ty, &Option<Fact>),
+        (xa, xb): (Option<String>, Option<String>),
+    ) -> Option<(Ty, Option<Fact>)> {
+        let base = op.base();
+        let compare = matches!(base, BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge);
+        let equal = matches!(base, BinOp::Eq | BinOp::Ne);
+        let add = matches!(base, BinOp::Add | BinOp::Sub);
+        let result = |t: Ty| if compare || equal { Ty::Bool } else { t };
+        let who = |p: &Option<Fact>, text: &Option<String>| match (p, text) {
+            (Some(f), _) if !f.name.is_empty() => format!("`{}`", f.name),
+            (_, Some(t)) => format!("`{t}`"),
+            _ => "this".to_string(),
+        };
+        let mut push = |code: &'static str, message: String| {
+            self.out.push(TypeFinding {
+                line: e.line,
+                span: e.span,
+                code,
+                message,
+            })
+        };
+        match (ta, tb) {
+            (Ty::Unit(d1, u1), Ty::Unit(d2, _)) => {
+                if d1 != d2 && (add || compare || equal) {
+                    let doing = match base {
+                        BinOp::Add => "added",
+                        BinOp::Sub => "taken from each other",
+                        _ => "compared",
+                    };
+                    push(
+                        "type.unit-mismatch",
+                        format!(
+                            "{} is {}{} and {} is {}{}: {} and {} can't be {doing}.",
+                            who(pa, &xa),
+                            d1.noun(),
+                            prov_clause(pa),
+                            who(pb, &xb),
+                            d2.noun(),
+                            prov_clause(pb),
+                            d1.plural(),
+                            d2.plural(),
+                        ),
+                    );
+                    return Some((result(Ty::Dyn), None));
+                }
+                if matches!(base, BinOp::Mul) {
+                    push(
+                        "type.unit-times-unit",
+                        format!(
+                            "multiplying two {} would make an area, which isn't a unit here yet: multiply {} by a plain number, like {} * 2.",
+                            d1.plural(),
+                            d1.noun(),
+                            pa.as_ref()
+                                .map(|f| f.name.clone())
+                                .filter(|n| !n.is_empty())
+                                .unwrap_or("d".into()),
+                        ),
+                    );
+                    return Some((Ty::Dyn, None));
+                }
+                if add || compare || equal {
+                    return Some((result(Ty::Unit(*d1, u1.clone())), None));
+                }
+                Some((Ty::Dyn, None))
+            }
+            (Ty::Unit(d, u), n) | (n, Ty::Unit(d, u)) if n.numeric() => {
+                let unit_left = matches!(ta, Ty::Unit(..));
+                let (up, utext, np, ntext) = if unit_left {
+                    (pa, &xa, pb, &xb)
+                } else {
+                    (pb, &xb, pa, &xa)
+                };
+                let number = match (ntext, np) {
+                    (Some(t), _) => t.clone(),
+                    (None, Some(f)) if !f.name.is_empty() => format!("`{}`", f.name),
+                    _ => "that number".into(),
+                };
+                let inside = match (ntext, np) {
+                    (Some(t), _) => t.clone(),
+                    (None, Some(f)) if !f.name.is_empty() => f.name.clone(),
+                    _ => "12".into(),
+                };
+                let like = format!("{u}({inside})");
+                if add || compare {
+                    let can_t = match base {
+                        BinOp::Add => "added to it",
+                        BinOp::Sub => "taken from it",
+                        _ => "compared with it: there's no saying which is bigger",
+                    };
+                    push(
+                        "type.unit-and-number",
+                        format!(
+                            "{} is {}{}, and {number} is a plain number, so it can't be {can_t}. Say which unit {number} is, like {like}.",
+                            who(up, utext),
+                            d.noun(),
+                            prov_clause(up),
+                        ),
+                    );
+                    return Some((result(Ty::Dyn), None));
+                }
+                if equal {
+                    push(
+                        "type.unit-equals-number",
+                        format!(
+                            "{} is {}{}, so it is never equal to the plain number {number}: Python would just answer False. Say which unit {number} is, like {like}.",
+                            who(up, utext),
+                            d.noun(),
+                            prov_clause(up),
+                        ),
+                    );
+                    return Some((Ty::Bool, None));
+                }
+                if matches!(base, BinOp::Mul) && unit_left {
+                    return Some((Ty::Unit(*d, u.clone()), None));
+                }
+                Some((Ty::Dyn, None))
+            }
+            (Ty::Unit(..), _) | (_, Ty::Unit(..)) => Some((result(Ty::Dyn), None)),
+            _ => None,
+        }
+    }
+}
+
 /// A short phrase for WHY an assignment made a name its type — the ledger
 /// entry later messages cite.
 fn describe_value(value: &Expr, ty: &Ty) -> String {
@@ -1218,7 +1438,13 @@ fn describe_value(value: &Expr, ty: &Ty) -> String {
         ExprKind::Call(n, _) if n == "input" => {
             "gave it input(), and everything typed in arrives as text".into()
         }
-        ExprKind::Call(n, _) => format!("assigned it {n}(...)"),
+        ExprKind::Call(n, _) => format!("assigned it {}(...)", written(n)),
+        ExprKind::MethodCall(obj, m, _) if dotted(obj).is_some() => {
+            format!("assigned it {}.{m}(...)", dotted(obj).unwrap_or_default())
+        }
+        ExprKind::Attr(..) if dotted(value).is_some() => {
+            format!("assigned it {}", dotted(value).unwrap_or_default())
+        }
         ExprKind::List(_) => "assigned it a list".into(),
         _ => format!("made it {}", ty.name()),
     }
@@ -1233,6 +1459,67 @@ mod tests {
         let stmts = crate::parser::parse(&toks).expect("parse");
         let stmts = crate::hoist::hoist_nested_functions(stmts).expect("hoist");
         type_findings(&stmts)
+    }
+
+    /// docs/UNITS.md, step 4: the checker knows units from units.py and
+    /// robot.py, and names the missing unit in the student's terms.
+    #[test]
+    fn units_meeting_numbers_or_other_units_are_named() {
+        let one = |src: &str| {
+            let f = findings(src);
+            assert_eq!(f.len(), 1, "{src}: {f:?}");
+            (f[0].code, f[0].message.clone())
+        };
+        let (code, msg) = one("from units import inches\nd = inches(12)\nprint(d < 12)\n");
+        assert_eq!(code, "type.unit-and-number");
+        assert_eq!(
+            msg,
+            "`d` is a distance (line 2 assigned it inches(...)), and 12 is a plain number, so it \
+             can't be compared with it: there's no saying which is bigger. Say which unit 12 is, \
+             like inches(12)."
+        );
+        let (code, msg) = one("from units import inches\nprint(inches(12) == 12)\n");
+        assert_eq!(code, "type.unit-equals-number");
+        assert!(
+            msg.starts_with(
+                "`inches(12)` is a distance, so it is never equal to the plain number 12"
+            ),
+            "{msg}"
+        );
+        let (code, msg) =
+            one("from units import inches, degrees\nd = inches(3)\na = degrees(4)\nprint(d + a)\n");
+        assert_eq!(code, "type.unit-mismatch");
+        assert!(
+            msg.ends_with("distances and angles can't be added."),
+            "{msg}"
+        );
+        let (code, _) = one("from units import inches\nd = inches(3)\nprint(d * d)\n");
+        assert_eq!(code, "type.unit-times-unit");
+        // A robot reading suggests the unit the robot reports in.
+        let (code, msg) = one("import robot\nif robot.distance(0) < 200:\n    robot.stop()\n");
+        assert_eq!(code, "type.unit-and-number");
+        assert!(
+            msg.starts_with("`robot.distance(0)` is a distance"),
+            "{msg}"
+        );
+        assert!(msg.ends_with("like mm(200)."), "{msg}");
+        // An aliased import and an annotation the checker can't read keep the unit.
+        let (_, msg) = one(
+            "from units import mm as millimetres\nd: Distance = millimetres(5)\nprint(d + 1)\n",
+        );
+        assert!(msg.contains("like mm(1)"), "{msg}");
+    }
+
+    #[test]
+    fn units_used_correctly_are_silent() {
+        for src in [
+            "from units import inches, mm\nd = inches(12)\nprint(d < mm(400), d + mm(10), d * 2, d == inches(12))\n",
+            "import robot\nfrom units import mm\nif robot.distance(0) < mm(200) and robot.tilt() >= robot.Tilt.FLIPPED:\n    robot.stop()\n",
+            "import robot\nif robot.tilt_state() == robot.Tilt.FLIPPED or robot.tag_state() == robot.Tag.TAGGED:\n    robot.stop()\n",
+            "from units import seconds\nprint(float(seconds(2)) < 3)\n",
+        ] {
+            assert!(findings(src).is_empty(), "{src}: {:?}", findings(src));
+        }
     }
 
     /// A mistake inside a `+` chain points at the operator where it happens,

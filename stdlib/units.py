@@ -28,29 +28,37 @@ class Distance:
     def __repr__(self):
         return self.unit + "(" + str(self.tenths / self.per) + ")"
 
+    def _same(self, other):
+        # Another distance's amount, or a TypeError that says what's missing.
+        if not isinstance(other, Distance):
+            raise TypeError("a distance can only be added to, taken from or compared with another distance: say which unit a plain number is, like mm(12)")
+        return other.tenths
+
     def __add__(self, other):
-        return Distance(self.tenths + other.tenths, self.unit, self.per)
+        return Distance(self.tenths + self._same(other), self.unit, self.per)
 
     def __sub__(self, other):
-        return Distance(self.tenths - other.tenths, self.unit, self.per)
+        return Distance(self.tenths - self._same(other), self.unit, self.per)
 
     def __mul__(self, k):
+        if isinstance(k, Distance):
+            raise TypeError("a distance times a distance is an area, which isn't a unit here yet: multiply by a plain number, like x * 2")
         return Distance(self.tenths * k, self.unit, self.per)
 
     def __eq__(self, other):
         return isinstance(other, Distance) and self.tenths == other.tenths
 
     def __lt__(self, other):
-        return self.tenths < other.tenths
+        return self.tenths < self._same(other)
 
     def __le__(self, other):
-        return self.tenths <= other.tenths
+        return self.tenths <= self._same(other)
 
     def __gt__(self, other):
-        return self.tenths > other.tenths
+        return self.tenths > self._same(other)
 
     def __ge__(self, other):
-        return self.tenths >= other.tenths
+        return self.tenths >= self._same(other)
 
 
 def _distance(n, unit, per):
@@ -102,29 +110,37 @@ class Angle:
     def __repr__(self):
         return self.unit + "(" + str(self.deg / self.per) + ")"
 
+    def _same(self, other):
+        # Another angle's amount, or a TypeError that says what's missing.
+        if not isinstance(other, Angle):
+            raise TypeError("an angle can only be added to, taken from or compared with another angle: say which unit a plain number is, like degrees(30)")
+        return other.deg
+
     def __add__(self, other):
-        return Angle(self.deg + other.deg, self.unit, self.per)
+        return Angle(self.deg + self._same(other), self.unit, self.per)
 
     def __sub__(self, other):
-        return Angle(self.deg - other.deg, self.unit, self.per)
+        return Angle(self.deg - self._same(other), self.unit, self.per)
 
     def __mul__(self, k):
+        if isinstance(k, Angle):
+            raise TypeError("an angle times an angle is not an angle, which isn't a unit here yet: multiply by a plain number, like x * 2")
         return Angle(self.deg * k, self.unit, self.per)
 
     def __eq__(self, other):
         return isinstance(other, Angle) and self.deg == other.deg
 
     def __lt__(self, other):
-        return self.deg < other.deg
+        return self.deg < self._same(other)
 
     def __le__(self, other):
-        return self.deg <= other.deg
+        return self.deg <= self._same(other)
 
     def __gt__(self, other):
-        return self.deg > other.deg
+        return self.deg > self._same(other)
 
     def __ge__(self, other):
-        return self.deg >= other.deg
+        return self.deg >= self._same(other)
 
 
 class AngleEnum(Angle, Enum):
@@ -170,29 +186,37 @@ class Duration:
     def __repr__(self):
         return self.unit + "(" + str(self.millis / self.per) + ")"
 
+    def _same(self, other):
+        # Another duration's amount, or a TypeError that says what's missing.
+        if not isinstance(other, Duration):
+            raise TypeError("a duration can only be added to, taken from or compared with another duration: say which unit a plain number is, like ms(500)")
+        return other.millis
+
     def __add__(self, other):
-        return Duration(self.millis + other.millis, self.unit, self.per)
+        return Duration(self.millis + self._same(other), self.unit, self.per)
 
     def __sub__(self, other):
-        return Duration(self.millis - other.millis, self.unit, self.per)
+        return Duration(self.millis - self._same(other), self.unit, self.per)
 
     def __mul__(self, k):
+        if isinstance(k, Duration):
+            raise TypeError("a duration times a duration is not a duration, which isn't a unit here yet: multiply by a plain number, like x * 2")
         return Duration(self.millis * k, self.unit, self.per)
 
     def __eq__(self, other):
         return isinstance(other, Duration) and self.millis == other.millis
 
     def __lt__(self, other):
-        return self.millis < other.millis
+        return self.millis < self._same(other)
 
     def __le__(self, other):
-        return self.millis <= other.millis
+        return self.millis <= self._same(other)
 
     def __gt__(self, other):
-        return self.millis > other.millis
+        return self.millis > self._same(other)
 
     def __ge__(self, other):
-        return self.millis >= other.millis
+        return self.millis >= self._same(other)
 
 
 def _duration(n, unit, per):

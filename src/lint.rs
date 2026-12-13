@@ -2863,6 +2863,31 @@ pub fn error_scaffold(code: &str) -> Option<Scaffold> {
             fix: "Add an `else:` that returns the same kind of thing, or put a final \
                   `return ...` after the `if`.",
         },
+        "type.unit-and-number" => Scaffold {
+            question: "Is 12 millimetres or 12 inches? How would the program know?",
+            hint: "A distance remembers its unit; a plain number doesn't have one. Before \
+                   they can be added or compared, the number needs its unit.",
+            fix: "Wrap the number in its unit, like `d < mm(200)` instead of `d < 200`.",
+        },
+        "type.unit-equals-number" => Scaffold {
+            question: "Can a distance ever be the same thing as a plain number?",
+            hint: "Python doesn't stop you asking: it just answers False, every time. That's \
+                   why the check is useless as written.",
+            fix: "Say which unit the number is: `d == inches(12)`.",
+        },
+        "type.unit-mismatch" => Scaffold {
+            question: "What would 3 inches plus 4 degrees be?",
+            hint: "A distance and an angle measure different things, so there's no sum and \
+                   no bigger one. Check that each value is the kind you meant.",
+            fix: "Use two distances (or two angles); if one came from the wrong sensor or \
+                  function, change that line.",
+        },
+        "type.unit-times-unit" => Scaffold {
+            question: "What is 3 inches times 3 inches? Is that still a length?",
+            hint: "A length times a length is an area, a different kind of thing, and areas \
+                   aren't a unit here yet.",
+            fix: "Multiply by a plain number to scale: `d * 2` is twice as far.",
+        },
         "type.comparing-text-with-number" => Scaffold {
             question: "Is a word bigger than 5? What would that even mean?",
             hint: "`<` and `>` order two numbers, or two pieces of text alphabetically — \

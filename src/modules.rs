@@ -1265,11 +1265,12 @@ mod tests {
 
     #[test]
     fn mixing_kinds_fails_loudly() {
-        // mm + degrees must not silently add millimetres to degrees: it is
-        // an AttributeError in CPython and here (the checker will give the
-        // kid words, docs/UNITS.md step 4).
+        // mm + degrees must not silently add millimetres to degrees: the
+        // checker refuses it before running (docs/UNITS.md, step 4), and
+        // units.py raises a TypeError where the checker can't see.
         let src = "from units import mm, degrees\nprint(mm(5) + degrees(3))\n";
-        crate::compile_to_wat(src).expect("compiles; fails when run");
+        let e = crate::compile_to_wat(src).unwrap_err();
+        assert!(e.contains("distances and angles can't be added"), "{e}");
     }
 
     #[test]

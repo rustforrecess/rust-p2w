@@ -7199,9 +7199,9 @@ mod tests {
     fn vm_runs_the_units_module_like_cpython() {
         assert_eq!(
             vm_run(
-                "from units import mm, cm, inches, feet, Distance\n\nprint(feet(inches(12)))\nprint(inches(feet(1)))\nprint(feet(inches(18)))\nprint(inches(cm(30)))\nd = mm(250)\nprint(d, float(d))\nprint(d + cm(5))\nprint(d < cm(30), d > cm(30), d == cm(25), d == 250)\nprint(d * 2)\nprint(repr(inches(3)))\nprint(isinstance(d, Distance), isinstance(5, Distance))\ntotal = mm(0)\nfor step in [mm(100), cm(2), inches(1)]:\n    total = total + step\nprint(total)\n"
+                "from units import mm, cm, inches, feet, Distance\n\nprint(feet(inches(12)))\nprint(inches(feet(1)))\nprint(feet(inches(18)))\nprint(inches(cm(30)))\nd = mm(250)\nprint(d, float(d))\nprint(d + cm(5))\nprint(d < cm(30), d > cm(30), d == cm(25))\nprint(d * 2)\nprint(repr(inches(3)))\nprint(isinstance(d, Distance), isinstance(5, Distance))\ntotal = mm(0)\nfor step in [mm(100), cm(2), inches(1)]:\n    total = total + step\nprint(total)\n"
             ),
-            "1.0 feet\n12.0 inches\n1.5 feet\n11.811023622047244 inches\n250.0 mm 250.0\n300.0 mm\nTrue False True False\n500.0 mm\ninches(3.0)\nTrue False\n145.4 mm\n"
+            "1.0 feet\n12.0 inches\n1.5 feet\n11.811023622047244 inches\n250.0 mm 250.0\n300.0 mm\nTrue False True\n500.0 mm\ninches(3.0)\nTrue False\n145.4 mm\n"
         );
     }
 
@@ -8123,6 +8123,22 @@ mod tests {
             assert!(guard < 100_000, "ran away");
         }
         (v.output().to_string(), v.status().clone())
+    }
+
+    /// A unit meeting a plain number where the checker can't see it (an
+    /// unannotated parameter): units.py's TypeError, the same text as
+    /// CPython (docs/UNITS.md, step 4). The call-stack debugger, since the
+    /// plain stepper doesn't run classes.
+    #[test]
+    fn unit_mistakes_stop_the_debugger_with_the_unit_question() {
+        let src = "from units import inches, mm\ndef show(x, y):\n    print(x < y)\nprint(inches(12) + mm(10))\nshow(inches(3), 4)\n";
+        let want = "a distance can only be added to, taken from or compared with another distance: say which unit a plain number is, like mm(12)";
+        let (out, status) = run_vm_to_end(src);
+        assert_eq!(out, "12.393700787401574 inches\n");
+        assert!(
+            matches!(&status, Status::Error { message, .. } if message.contains(want)),
+            "{status:?}"
+        );
     }
 
     /// `raise` stops both steppers with CPython's last traceback line, after

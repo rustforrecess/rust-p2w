@@ -1,6 +1,6 @@
 # Units as casts — proposal
 
-**Status: partly built (2026-11-21).** `stdlib/units.py` ships distances (mm, cm, m, inches, feet), angles (degrees, radians) and durations (ms, seconds, minutes, hours) on every surface. Step 3 built 2026-12-10: `robot.distance()` is a distance, `robot.tilt()` an angle, `robot.Tilt` an `AngleEnum` and `robot.Tag` an `Enum`, from `stdlib/robot.py` over the host's scalars; the old int and float names are gone. Not yet: division, and the checker's kid messages (step 4). Was: PROPOSAL, not built (2026-11-08).
+**Status: partly built (2026-11-21).** `stdlib/units.py` ships distances (mm, cm, m, inches, feet), angles (degrees, radians) and durations (ms, seconds, minutes, hours) on every surface. Step 3 built 2026-12-10: `robot.distance()` is a distance, `robot.tilt()` an angle, `robot.Tilt` an `AngleEnum` and `robot.Tag` an `Enum`, from `stdlib/robot.py` over the host's scalars; the old int and float names are gone. Step 4 built 2026-12-13: the checker knows distances, angles and durations (derived from units.py and robot.py, `src/check/units.rs`) and refuses `d < 12`, `d == 12`, a distance with an angle, and `d * d`, in the student's words; where it can't see the types, units.py raises a TypeError asking the same question. Not yet: division. Was: PROPOSAL, not built (2026-11-08).
 Every "p2w today" claim below was checked by running the program on p2w and
 on CPython 3 the same day.
 
@@ -264,7 +264,12 @@ rest of the language is.
    what a program reaches, so `capabilities()` stays exact.
 4. **The checker learns the types.** `d < 12`, `inches(12) == 12` and
    `distance + angle` are flagged before running, with the provenance
-   ledger's wording ("`d` is a distance because line 3 read the sensor").
+   ledger's wording ("`d` is a distance because line 3 read the sensor"). **Built 2026-12-13**: four gated codes, `type.unit-and-number`,
+   `type.unit-equals-number`, `type.unit-mismatch` and
+   `type.unit-times-unit` (TYPE_ERROR_MESSAGES.md has the wording). The
+   table of what makes a unit is derived from the modules, so a new unit
+   function needs no checker change. The plain stepper doesn't run classes,
+   so units run in the call-stack debugger only, as before.
 5. **Erasure on the board, if measured.** One object per sensor read every
    10 ms is probably fine on a Pico 2 W; if it isn't, the native backend
    stores a statically known distance as a bare number, as Rust's newtypes
