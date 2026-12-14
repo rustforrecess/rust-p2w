@@ -1,0 +1,185 @@
+# Contracts: what a function needs, promises, and why its loops end — proposal
+
+**Status (2026-12-14): PROPOSAL, nothing built.** Facts about p2w below were
+checked by running it; facts about Lean were measured in 4.36.0 for
+docs/VERIFY.md, and the ones this proposal still needs are listed under
+"Measure first".
+
+## The proposal in one paragraph
+
+Four ordinary Python calls, from one module, `contracts`, say what a
+function needs (`requires`), what it promises (`ensures`), what stays true
+each time round a loop (`invariant`), and what shrinks until the loop ends
+(`decreases`). Each is checked while the program runs, in CPython and on
+every p2w surface, with the same error, so a student **tests** a contract
+before proving it. The Lean translator turns each into the matching part
+of a proof (docs/VERIFY.md): the hypotheses and goal of a theorem, the
+induction hypothesis, the termination measure. One vocabulary, from the
+first `assert`-like line a student writes to the proof that their code is
+right.
+
+## Why
+
+The translator already guesses termination measures (docs/VERIFY.md,
+"Totality"), and the guesses run out: a sum of two counters, a measure the
+code never mentions, loops inside loops. Proofs about loops need their
+invariant written down, and a nested loop becomes a separate function only
+if that function has a contract to be proved against. All three were
+deferred for the same missing piece: a way for the student to say what the
+code is meant to do. That is the skill to teach anyway: when a machine
+writes the code, the human writes the contract (docs/VERIFY.md, "Checking
+the theorem, not only the proof").
+
+## What a student writes
+
+```python
+from contracts import requires, ensures, invariant, decreases
+
+
+@ensures(lambda n, result: result >= 0)
+def sum_to(n: int) -> int:
+    requires(n >= 0)
+    total = 0
+    i = 0
+    while i < n:
+        invariant(total >= 0)
+        invariant(i <= n)
+        decreases(n - i)
+        total = total + i
+        i = i + 1
+    return total
+```
+
+| Call | Where | Says | Checked while running | In Lean |
+|---|---|---|---|---|
+| `requires(c)` | first lines of the body | what the caller must give | at entry | a hypothesis of every theorem about the function |
+| `ensures(lambda args..., result: c)` | a decorator on the `def` | what the function promises | at each `return` | the goal of a theorem the translator writes, for the student to prove |
+| `invariant(c)` | first lines of a loop's body | what holds each time round | each time round | the induction hypothesis of `fun_induction` on the loop's helper |
+| `decreases(e)` | first lines of a loop's body | what shrinks, never below 0 | that it is ≥ 0, and smaller than last time round | `termination_by (e).toNat`, no search |
+
+`decreases` also covers recursion, as the first line of a function that
+calls itself, and a tuple, `decreases(n - i, m - j)`, is the two-part
+order (the first shrinks, or it stays and the second shrinks) that some
+loops need.
+
+## Why `ensures` is a decorator and the others are calls
+
+Measured (2026-12-14): p2w compiles `requires(n >= 0)` as a call and
+compiles lambdas; it refuses decorators, except `@property` on a method.
+
+`requires`, `invariant` and `decreases` are about a point in the run, so a
+call at that point checks them, in CPython too, with nothing special. A
+promise about the result is different: a call at the top of the body runs
+before there is a result, and nothing in plain Python can see the value a
+function returns from inside it. A decorator can: CPython's `ensures` wraps
+the function and checks each value it returns. So `ensures` needs p2w to
+accept that one decorator, as it accepts `@property`: spelled in syntax
+CPython already parses, with a real CPython definition, which is the Tier 3
+rule (SUBSET_POLICY.md). The lambda names the parameters and the result,
+in that order, as Python's own syntax for "a condition on these values".
+
+Considered and not chosen: `ensures` as a call checked only by p2w (CPython
+would then run a program that p2w stops, breaking the oracle); a `result`
+name (Python has none, and inventing one is a new keyword in all but
+name); conditions as strings (needs `eval`, which the bright line rules
+out).
+
+## Checked while running
+
+`stdlib/contracts.py` is one file for two worlds, like `units.py`: CPython
+imports it as written, and p2w splices it (or lowers the calls in the
+front end, if speed on the board needs it; measure first). Each failure
+raises one exception kind, worded in the student's terms and naming the
+line:
+
+- `requires(n >= 0)` failing: *ContractError: `sum_to` needs n >= 0, but
+  was called with n = -3 (line 12).*
+- `ensures`: *ContractError: `sum_to` promised result >= 0, but returned
+  -1 for n = 5.*
+- `invariant(total >= 0)`: *ContractError: the loop on line 9 should keep
+  total >= 0, but on pass 4 total = -2.*
+- `decreases(n - i)`: *ContractError: the loop on line 9 should make n - i
+  smaller each time round, but it went from 3 to 3* (or *below 0*).
+
+Which exception kind is an open question: a new `ContractError`, or
+`AssertionError`, which CPython students already meet with `assert`. The
+message decides it: whichever reads right to a twelve-year-old
+(TYPE_ERROR_MESSAGES.md).
+
+Checks cost time on a board, as `assert` does. A switch to turn them off on
+the device is a later question; the browser keeps them on.
+
+## In Lean
+
+The translator (docs/VERIFY.md) reads the contracts as data; they are not
+translated as statements.
+
+- **`decreases(e)`** becomes `termination_by (e).toNat` directly; the
+  candidate search is skipped, and a refusal is about the student's own
+  measure. A tuple becomes a lexicographic measure.
+- **`requires(c)`** becomes a hypothesis `(h : c)` on every theorem the
+  translator writes about the function, and a premise of each induction
+  hypothesis (as `fun_induction` already makes them, measured).
+- **`ensures(lambda ..., result: c)`** becomes a theorem for the student
+  to prove, with `result` replaced by the function's call:
+  `theorem sum_to_ensures (n : Int) (h : n ≥ 0) : sum_to n ≥ 0`.
+- **`invariant(c)`** becomes a theorem about the loop's helper, proved by
+  `fun_induction` on it: the invariant is the induction hypothesis, which
+  is what makes a proof about a loop possible
+  (tests/lean/loops.proofs.lean does this by hand today).
+
+The theorems arrive as goals in the Prove panel, already stated; the
+student's work is the proof, and a contract that is false is refused with a
+counterexample before any proof is tried, as now.
+
+This is also what unblocks the deferred loop work: an inner loop becomes a
+separate function whose `ensures` the outer loop's proof can use, and a
+loop over a list gets its invariant written down.
+
+## Measure first
+
+Before building each part, in Lean 4.36.0, by running it:
+
+1. A lexicographic `termination_by (a, b)` with `decreasing_by`: the goal
+   Lean shows, and whether `omega` closes it.
+2. How a hypothesis from `requires` is best carried into a helper's
+   termination goal when the measure needs it (a parameter `(h : c)` on
+   the helper, or a subtype), and what each makes the goals look like.
+3. The theorem shapes above, with `fun_induction`, on the existing loop
+   corpus.
+
+And in p2w: the cost of the runtime checks on a board, and whether a
+decorator on a spliced module function keeps `capabilities()` exact.
+
+## Plan
+
+Each step's gate is a run, not a review.
+
+1. **`stdlib/contracts.py` and runtime checking** on every surface: the
+   four calls, the `ensures` decorator, the messages. Gate: CPython and
+   p2w raise the same error on the same programs (backend_diff,
+   native_run, the step debugger).
+2. **`decreases` in the translator**, replacing the search when present.
+   Gate: lean_diff and lean_prove_diff, including a loop the search can't
+   do.
+3. **`requires` and `ensures` as theorems.** Gate: lean_prove_diff on
+   generated theorems and their proofs.
+4. **`invariant` as loop theorems.** Gate: the same, on the loops corpus.
+5. **Then the deferred work:** tuples and loops inside loops (an inner loop
+   as a function with its own contract), then lists (with an index
+   obligation, as division has a divisor one).
+
+## Not in scope
+
+Contracts about objects, lists or strings until those types are in the
+Lean subset; quantifiers inside contracts (`for all i`); proving contracts
+on the board.
+
+## Prior art
+
+Ideas from published work, credited in NOTICE when built (descriptions
+only, no code read): Eiffel's design by contract (requires/ensures);
+Dafny's `requires`, `ensures`, `invariant` and `decreases` clauses; Nagini,
+which spells Python contracts as ordinary function calls; Python's
+`assert`; and the decreasing measure of termination proofs
+(docs/VERIFY.md).
