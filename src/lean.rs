@@ -60,6 +60,7 @@ pub fn to_lean(source: &str) -> Result<LeanTranslation, CompileError> {
             functions: &names,
             calls: BTreeSet::new(),
             inline: BTreeMap::new(),
+            order: Vec::new(),
             helpers: Vec::new(),
             built: BTreeMap::new(),
             divisors: Vec::new(),
@@ -349,6 +350,9 @@ struct Translator<'a> {
     /// call that carries them (`total = total + i` makes `total` mean
     /// `total + i` in the next call's arguments).
     inline: BTreeMap<String, (String, u8)>,
+    /// The names `inline` holds, in the order they first got a value: a
+    /// loop's helper takes them in that order.
+    order: Vec<String>,
     /// The loop helpers built for the function being translated, in the
     /// order to print them (a later loop's first).
     helpers: Vec<String>,
@@ -403,12 +407,20 @@ impl Translator<'_> {
             return Err("its result isn't annotated `-> int`".to_string());
         }
         let body_stmts = body;
-        let loops = body
-            .iter()
-            .filter(|s| matches!(s.kind, StmtKind::While { .. } | StmtKind::For { .. }))
-            .count();
         let mut all_loops = 0;
+        let mut nested = false;
         crate::roles::for_each_stmt(body, &mut |s| {
+            if let StmtKind::While { body: inner, .. } | StmtKind::For { body: inner, .. } = &s.kind
+            {
+                crate::roles::for_each_stmt(inner, &mut |t| {
+                    if matches!(
+                        t.kind,
+                        StmtKind::While { .. } | StmtKind::For { .. } | StmtKind::ForEach { .. }
+                    ) {
+                        nested = true;
+                    }
+                });
+            }
             if matches!(
                 s.kind,
                 StmtKind::While { .. } | StmtKind::For { .. } | StmtKind::ForEach { .. }
@@ -417,11 +429,10 @@ impl Translator<'_> {
             }
         });
         if all_loops > 0 {
-            if loops != all_loops {
+            if nested {
                 return Err(
-                    "loops (`while`, or `for` over `range`) one after another at the top of \
-                     the function are the first step; a loop inside another, or inside an `if`, \
-                     comes later"
+                    "a loop inside another loop comes in a later step: the two would call \
+                     each other, which Lean proves ends only together"
                         .to_string(),
                 );
             }
@@ -474,30 +485,21 @@ impl Translator<'_> {
     /// Lean shows let-bound copies otherwise). Before the loop only
     /// assignments; after it only a `return`.
     fn loop_def(&mut self, name: &str, params: &[String], body: &[Stmt]) -> Result<String, String> {
-        let at = body
-            .iter()
-            .position(|s| matches!(s.kind, StmtKind::While { .. } | StmtKind::For { .. }))
-            .unwrap_or(0);
-        let quiet = |s: &Stmt| {
-            matches!(s.kind, StmtKind::Pass)
-                || matches!(&s.kind, StmtKind::Expr(e) if matches!(e.kind, ExprKind::Str(_)))
-        };
+        // The whole body runs as paths, outside any loop: assignments fold
+        // in, `if`s branch, and each loop reached becomes a helper called
+        // with the values in hand.
         self.inline.clear();
+        self.order.clear();
         self.helpers.clear();
         self.built.clear();
-        let mut known: Vec<String> = params.to_vec();
-        for s in body[..at].iter().filter(|s| !quiet(s)) {
-            let (n, e) = assignment(s).ok_or(format!(
-                "line {}: before the loop, only assignments are in the first step for loops",
-                s.line
-            ))?;
-            let v = self.term(&e)?;
-            self.inline.insert(n.clone(), v);
-            if !known.contains(&n) {
-                known.push(n);
-            }
-        }
-        let call = self.enter_loop(name, &body[at], &body[at + 1..], &known)?;
+        let top = LoopStep {
+            fname: name.to_string(),
+            helper: String::new(),
+            state: params.to_vec(),
+            after: Vec::new(),
+            counter: None,
+        };
+        let call = self.loop_paths(body, 2, &top, false)?;
         self.inline.clear();
 
         let mut out = String::new();
@@ -517,7 +519,7 @@ impl Translator<'_> {
         } else {
             format!(" {}", typed(params))
         };
-        out.push_str(&format!("def {}{sig} : Int :=\n  {call}\n", ident(name)));
+        out.push_str(&format!("def {}{sig} : Int :=\n{call}\n", ident(name)));
         Ok(out)
     }
 
@@ -549,8 +551,10 @@ impl Translator<'_> {
             }
             None => {
                 let saved = std::mem::take(&mut self.inline);
+                let saved_order = std::mem::take(&mut self.order);
                 let built = self.build_loop(fname, stmt, after, &state);
                 self.inline = saved;
+                self.order = saved_order;
                 built?
             }
         };
@@ -774,6 +778,9 @@ impl Translator<'_> {
                     let (n, e) =
                         assignment(s).ok_or(format!("line {}: isn't annotated `int`", s.line))?;
                     let v = self.term(&e)?;
+                    if !self.order.contains(&n) {
+                        self.order.push(n.clone());
+                    }
                     self.inline.insert(n, v);
                 }
                 StmtKind::Return(Some(e)) => return Ok(format!("{pad}{}", self.term(e)?.0)),
@@ -802,9 +809,11 @@ impl Translator<'_> {
                         None => rest.to_vec(),
                     };
                     let saved = self.inline.clone();
+                    let saved_order = self.order.clone();
                     let mut out = String::new();
                     for (k, (c, b)) in branches.iter().enumerate() {
                         self.inline = saved.clone();
+                        self.order = saved_order.clone();
                         let c = self.prop(c)?;
                         let b = self.loop_paths(b, ind + 2, step, in_loop)?;
                         let lead = if k == 0 {
@@ -815,8 +824,10 @@ impl Translator<'_> {
                         out.push_str(&format!("{lead}if {c} then\n{b}"));
                     }
                     self.inline = saved.clone();
+                    self.order = saved_order.clone();
                     let last = self.loop_paths(&other, ind + 2, step, in_loop)?;
                     self.inline = saved;
+                    self.order = saved_order;
                     out.push_str(&format!("\n{pad}else\n{last}"));
                     return Ok(out);
                 }
@@ -830,8 +841,8 @@ impl Translator<'_> {
                 // the values in hand.
                 StmtKind::While { .. } | StmtKind::For { .. } if !in_loop => {
                     let mut known = step.state.clone();
-                    for n in self.inline.keys() {
-                        if !known.contains(n) {
+                    for n in &self.order {
+                        if self.inline.contains_key(n) && !known.contains(n) {
                             known.push(n.clone());
                         }
                     }
@@ -1380,6 +1391,27 @@ mod tests {
             t.refused[0].2.contains("a loop inside another"),
             "{:?}",
             t.refused
+        );
+    }
+
+    /// A loop inside an `if` gets its helper there; the variables keep the
+    /// order they first got a value in.
+    #[test]
+    fn a_loop_inside_an_if() {
+        let t = lean(
+            "def pick(n: int, fast: int) -> int:\n    total = 0\n    if fast > 0:\n        i = 0\n        while i < n:\n            total = total + 2\n            i = i + 1\n        return total\n    return total\n",
+        );
+        assert_eq!(t.translated, ["pick"], "{:?}", t.refused);
+        assert!(
+            t.lean
+                .contains("def pick.loop (n fast total i : Int) : Int :="),
+            "{}",
+            t.lean
+        );
+        assert!(
+            t.lean.contains("def pick (n fast : Int) : Int :=\n  if fast > 0 then\n    pick.loop n fast 0 0\n  else\n    0\n"),
+            "{}",
+            t.lean
         );
     }
 

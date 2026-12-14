@@ -72,7 +72,7 @@ state; the sequence of goal states is the proof, step by step.
 | `and`, `or`, `not` | `∧`, `∨`, `¬` | the theorem symbols, in code too: Lean also accepts `&&`, `\|\|`, `!` in an `if`, but one set is enough |
 | a call to another translated function | the same call | functions are translated in dependency order |
 | a function that calls itself | the same, then `termination_by M` and `decreasing_by all_goals omega` | `M` is the first candidate measure the checker proves; see "Totality" |
-| loops one after another: `while`, or `for` over `range` with a number as its step | a helper per loop (`f.loop`, `f.loop2`, ...) that calls itself with the next values, the first called by `f` | assignments before the first loop; see "Totality" |
+| loops, not one inside another: `while`, or `for` over `range` with a number as its step | a helper per loop (`f.loop`, `f.loop2`, ...) that calls itself with the next values | see "Totality" |
 
 Refused, each with a message saying why: floats (Lean's `Float` is not the
 real numbers, and proofs about it are hard), strings, lists, `print`,
@@ -294,8 +294,11 @@ runs at i = n, so the candidates include each gap plus one
 Lean's counterexample is about the test. Loops one after another each get
 a helper (`f.loop`, `f.loop2`, ...): the first's exit runs the code up to
 the second and calls its helper, with every variable in hand; a `break`
-path reaches the same helper. Still left out: a loop inside another or
-inside an `if`, `for` over
+path reaches the same helper. The whole function runs as paths, so a
+loop inside an `if` gets its helper there. A helper's variables are the
+parameters, then the locals in the order they first got a value. Still
+left out: a loop inside another loop (the two helpers would call each
+other, mutual recursion that Lean proves ends only together), `for` over
 anything but `range`, and a variable first given a value inside the loop
 (Python can't use it if the loop never runs).
 

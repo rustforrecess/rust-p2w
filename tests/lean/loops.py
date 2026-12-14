@@ -132,3 +132,18 @@ def break_then_count_back(n: int) -> int:
         i = i - 1
         steps = steps + 1
     return steps
+
+
+def pick(n: int, fast: int) -> int:
+    total = 0
+    if fast > 0:
+        i = 0
+        while i < n:
+            total = total + 2
+            i = i + 1
+        return total
+    j = n
+    while j > 0:
+        total = total + 1
+        j = j - 1
+    return total
