@@ -72,7 +72,7 @@ state; the sequence of goal states is the proof, step by step.
 | `and`, `or`, `not` | `∧`, `∨`, `¬` | the theorem symbols, in code too: Lean also accepts `&&`, `\|\|`, `!` in an `if`, but one set is enough |
 | a call to another translated function | the same call | functions are translated in dependency order |
 | a function that calls itself | the same, then `termination_by M` and `decreasing_by all_goals omega` | `M` is the first candidate measure the checker proves; see "Totality" |
-| one loop: `while`, or `for` over `range` with a number as its step | a helper `f.loop` that calls itself with the next values, and `f` calling it with the first ones | assignments before the loop; see "Totality" |
+| loops one after another: `while`, or `for` over `range` with a number as its step | a helper per loop (`f.loop`, `f.loop2`, ...) that calls itself with the next values, the first called by `f` | assignments before the first loop; see "Totality" |
 
 Refused, each with a message saying why: floats (Lean's `Float` is not the
 real numbers, and proofs about it are hard), strings, lists, `print`,
@@ -288,7 +288,14 @@ to stay Python's meaning: changing `i` inside the loop (range ignores it),
 changing a name in the end (range reads it once), and using `i` after the
 loop (Python leaves it at the last value, or unset). `while i <= n` still
 runs at i = n, so the candidates include each gap plus one
-(`(n - i + 1).toNat`). Still left out: more than one loop, `for` over
+(`(n - i + 1).toNat`). The loop's own test gives candidates too: `while a
+< b` closes the gap between its sides, so `while j < 3` gets
+`(3 - j).toNat`; when nothing proves, the test's gap is the one kept, so
+Lean's counterexample is about the test. Loops one after another each get
+a helper (`f.loop`, `f.loop2`, ...): the first's exit runs the code up to
+the second and calls its helper, with every variable in hand; a `break`
+path reaches the same helper. Still left out: a loop inside another or
+inside an `if`, `for` over
 anything but `range`, and a variable first given a value inside the loop
 (Python can't use it if the loop never runs).
 

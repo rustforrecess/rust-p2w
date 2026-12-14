@@ -96,3 +96,39 @@ def first_multiple(n: int, k: int) -> int:
     if found == 0:
         return -1
     return found * 10
+
+
+def two_phases(n: int) -> int:
+    total = 0
+    i = 0
+    while i < n:
+        total = total + i
+        i = i + 1
+    j = 0
+    while j < 3:
+        total = total * 2
+        j = j + 1
+    return total
+
+
+def evens_and_odds(n: int) -> int:
+    evens = 0
+    for i in range(0, n, 2):
+        evens = evens + 1
+    odds = 0
+    for k in range(1, n, 2):
+        odds = odds + 1
+    return evens * 100 + odds
+
+
+def break_then_count_back(n: int) -> int:
+    i = 0
+    while i < n:
+        if i == 5:
+            break
+        i = i + 1
+    steps = 0
+    while i > 0:
+        i = i - 1
+        steps = steps + 1
+    return steps
