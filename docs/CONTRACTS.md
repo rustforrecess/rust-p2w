@@ -2,7 +2,9 @@
 
 **Status (2026-12-14): step 1 partly built: `requires`, `invariant` and
 `implies` are checked while running, on every surface, with CPython's
-AssertionError and message; `ensures` and `decreases` are not built yet.** Facts about p2w below were
+AssertionError and message; `ensures` and `decreases` are not built yet.
+"Call-site facts" (how contracts.py becomes one file for two worlds) and
+"How sure" (levels of checking) are proposals.** Facts about p2w below were
 checked by running it; facts about Lean were measured in 4.36.0 for
 docs/VERIFY.md, and the ones this proposal still needs are listed under
 "Measure first".
@@ -185,9 +187,13 @@ Grammatical Framework (Ranta), by way of loom.
 
 ## Checked while running
 
-`stdlib/contracts.py` is one file for two worlds, like `units.py`: CPython
-imports it as written, and p2w splices it (or lowers the calls in the
-front end, if speed on the board needs it; measure first). Each failure
+Today (step 1) the check has two implementations held to one text: p2w
+consumes the `contracts` import and rewrites each contract in the front end
+(`src/contracts.rs`) into `if not (c): raise AssertionError(message)`, and
+CPython runs `stdlib/contracts.py`, which rebuilds the same message by
+reading the calling frame; `contracts_fail_with_cpythons_message` holds the
+two to the same text. "Call-site facts" below replaces this with one
+`contracts.py` that p2w compiles too, like `units.py`. Each failure
 raises one exception kind, worded in the student's terms and naming the
 line. The kind is `AssertionError` (decided 2026-12-14): what a failed
 `assert` raises in Python (and in Java), a built-in students already meet,
@@ -205,6 +211,131 @@ which contract failed:
 
 Checks cost time on a board, as `assert` does. A switch to turn them off on
 the device is a later question; the browser keeps them on.
+
+## Call-site facts: the first blue step
+
+A contract's message is about its caller: the condition's text, the
+function it is in, the line, the variables the condition reads and their
+values. `requires` can't learn any of that from its argument, which is only
+`True` or `False`. CPython finds it by reading the calling frame; p2w has no
+frames to read, and growing a way to read them would be introspection, the
+dynamic name lookup the subset rules out. But the compiler already knows
+every one of these facts at the call. So the compiler hands them over.
+
+```python
+# stdlib/contracts.py: compiled by p2w, imported by CPython
+from _site import Site, call_site
+
+
+@call_site
+def requires(condition: bool, site: Site) -> None:
+    if not condition:
+        raise AssertionError(
+            "`" + site.function + "` needs " + site.text
+            + _values(", but was called with ", site)
+            + " (line " + str(site.line) + ")."
+        )
+```
+
+| `site` field | Known | Filled in from |
+|---|---|---|
+| `function` | while compiling | the enclosing `def` |
+| `text` | while compiling | the argument's source text (p2w slices it by span; CPython uses `ast.get_source_segment`, the same bytes) |
+| `line` | while compiling | the call's line |
+| `loop_line` | while compiling | the line of the loop the call is in, 0 if none |
+| `names` | while compiling | the variables the condition reads, in source order |
+| `values` | while running | `str()` of each of those variables, at the call |
+
+**What p2w emits.** `requires(n >= 0)` in `sum_to` compiles as if written
+`if not (n >= 0): requires(False, Site("sum_to", "n >= 0", 12, 0, ["n"],
+[str(n)]))`. The test stays inline, so a contract that holds costs what its
+condition costs, as now, and values become text only when it fails.
+
+**What CPython does.** `stdlib/_site.py` is then the one CPython-only file,
+a few dozen lines: `call_site` wraps the function, and a call made without
+`site` builds it from the frame one level up (the frame reading
+contracts.py does today, moved and shrunk). p2w never compiles `_site.py`;
+`call_site` is an entry in the table of known decorators, and `Site` a
+fixed record type.
+
+**The rules**, each keeping something:
+
+- **One level.** `site` describes the direct caller, never anything further
+  up the stack.
+- **Direct calls only.** A `@call_site` function can't be passed, stored or
+  returned, because there would be no call to describe: *"`requires` reports
+  where it is called, so call it directly; it can't be passed around."*
+- **The compiler fills `site`, never the program.** A call that passes it
+  is refused.
+- **The colour doesn't spread.** A function that calls `requires` is an
+  ordinary function; nothing about its own callers changes (unlike `async`).
+- **Standard library only, at first.** `@call_site` in a student's file is
+  refused until something needs it; a teacher's checking helper is the
+  likely first.
+
+**Why it is safe.** No code runs while compiling: the compiler supplies
+facts it already has. So the three things general compile-time evaluation
+would cost all stand: what is verified is the source as written,
+`p2w check` analyses without running anything, and `capabilities()` is a
+fact about the source.
+
+In SPy's terms, `site` is **blue** (known while compiling) except `values`,
+which is **red** (known while running). This is the smallest of three
+rungs:
+
+1. **Blue facts** (this): data only, no code runs while compiling.
+2. **Blue functions**: small functions evaluated while compiling, under the
+   rule already agreed for any blue tier: they must finish, have no
+   effects, and reach no capabilities (docs/DYNAMISM.md section 2, with a
+   step budget in the `Vm`). A message's fixed text would then be built
+   while compiling, leaving only the values for run time.
+3. **General compile-time metaprogramming**, as SPy has: out, because it
+   gives up all three guarantees above.
+
+## How sure: levels of checking
+
+A contract can be checked at four levels. The student sees which one a
+function has reached, and each says exactly what it covers.
+
+| Level | What it shows | Engine |
+|---|---|---|
+| **0. Checked while running** | the contract held on the inputs the program met | the program itself (step 1) |
+| **1. Checked for every small input** | it held for every input in a stated range: *"held for all 51 inputs n from 0 to 50 (the ones that meet `requires`)"* | the step debugger's `Vm`, the same answers as both backends (0 divergences), each run under a step budget |
+| **2. Proved** | it holds for every input | the Lean translator and `p2w prove` (docs/VERIFY.md) |
+| **Logic** | the true/false structure is right: `implies`, `and`/`or`/`not`, whether flag conditions cover every case | sequent's tier 1 (Wang), outside rust-p2w |
+
+**Level 1.** Each `int` parameter ranges over a stated range (−50 to 50 by
+default, a setting); `bool` parameters over both values. Over several
+parameters the ranges shrink until the number of cases fits under a cap,
+and the result names what was covered. Only inputs that meet `requires`
+are run; `ensures`, `invariant` and `decreases` are checked on each run; a
+run that exceeds the budget is reported as not finishing. Floats, strings
+and lists wait for a way to choose their inputs that a student can follow.
+
+**Is the contract strong enough?** `ensures result >= 0` is also met by a
+function that always returns 0. Level 1 can show that: make small wrong
+versions of the function (a constant off by one, a comparison flipped, `+`
+for `-`, a constant returned) and run each over the same inputs. A version
+that gives a different answer on some input but still meets every contract
+is shown: *"your contract also accepts this version, which returns 0 for
+n = 3."* Versions that agree with the original on every input are not
+shown; they are not wrong. For a teacher, the same check answers whether a
+contract written for students is strong enough to publish.
+
+**Level 2.** The contracts are the theorem statements (see "In Lean"): the
+same line a student wrote is checked while running, then checked for every
+small input, then proved.
+
+**Logic.** Sequent's tier 1 decides propositional sequents and returns the
+falsifying row when one fails. It treats each comparison as an opaque
+atom, so it can't see that `x < 0` and `x > 0` exclude each other: it
+judges the logical structure of a contract, and integer facts go to
+level 2. Sequent's arithmetic is ground-only (it evaluates `3 < 5`, not
+`n < 5`), so it can't prove integer contracts. It stays outside rust-p2w
+(the one-dependency rule) and runs on facts p2w exports.
+
+**Where the levels are used.** Live and team editing (docs/DYNAMISM.md,
+"Editing together") uses them to decide when an edit goes live.
 
 ## In Lean
 
@@ -265,6 +396,15 @@ Each step's gate is a run, not a review.
    known decorators, the messages. Gate: CPython and
    p2w raise the same error on the same programs (backend_diff,
    native_run, the step debugger).
+   - **1b. Call-site facts**: `contracts.py` compiled by p2w, `_site.py`
+     the only CPython-only file, `src/contracts.rs` reduced to the inline
+     test and the `site` it passes. Gate: the same message test, both
+     steppers, native_run, and the file checked as one file for two worlds
+     like `units.py`.
+   - **1c. Level 1**: every small input, and the strength check. Gate: on
+     a corpus of functions with planted bugs, every bug inside the range
+     is caught, and every deliberately weak contract in a test set has a
+     wrong version shown.
 2. **`decreases` in the translator**, replacing the search when present.
    Gate: lean_diff and lean_prove_diff, including a loop the search can't
    do.
@@ -294,4 +434,8 @@ design by contract (requires/ensures);
 Dafny's `requires`, `ensures`, `invariant` and `decreases` clauses; Nagini,
 which spells Python contracts as ordinary function calls; Python's
 `assert`; and the decreasing measure of termination proofs
-(docs/VERIFY.md).
+(docs/VERIFY.md). For call-site facts: SPy's red/blue split, Rust's
+`#[track_caller]` and C++'s `std::source_location`. For the levels:
+exhaustive testing over a small scope (Jackson's small-scope hypothesis,
+Alloy), and mutation testing (DeMillo, Lipton and Sayward) turned on the
+contract instead of the tests.

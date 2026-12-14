@@ -143,6 +143,10 @@ own:
   no host calls (no sensors, no `input`, no time).
 - **The glass box shows it**: hovering a blue value shows "worked out before
   running: 360 numbers".
+- **The smallest blue step runs no code at all**: facts the compiler
+  already has (a call's source text, line, enclosing function) handed to a
+  standard-library function at its call. Contracts use it first
+  (docs/CONTRACTS.md, "Call-site facts").
 
 ## 3. Closed-world resolution
 
@@ -196,6 +200,10 @@ so "guaranteed to finish" means the same thing before and during a run):
   (`docs/COMPUTE.md` § Parallelism).
 - **Valid Python**: a snippet is a function in the restricted profile, so
   CPython runs it too.
+- **Does what its contract says**, where it has one: a snippet that fills
+  a function with a contract is checked against it on arrival, at the
+  level its reach requires (docs/CONTRACTS.md, "How sure"; "Editing
+  together" below).
 
 **Per target:**
 
@@ -248,6 +256,45 @@ function, as Smalltalk does. Programs are already callbacks (`every`,
 only what changed) it feels fully dynamic to a student and costs the
 compiled program nothing.
 
+### Editing together
+
+For pair and team editing, and live editing on a running robot, nothing is
+marked as replaceable. Editing is open everywhere; the gate is where a
+change goes live, and the contract is the gate.
+
+1. **Anyone can edit any function.** A lesson locks the lines a teacher
+   wants kept; everything else is open.
+2. **A change to a function's body goes live when the function still meets
+   its contract**, at the level its reach requires (docs/CONTRACTS.md,
+   "How sure"). A function whose calls reach a device capability (motors,
+   a speaker, the network) needs level 1, every small input; others need
+   level 0, compiling and type-checking with the contract checked while
+   running. The level comes from `capabilities()`; nobody writes it.
+3. **A function without a contract** goes live after compiling and
+   type-checking, and the IDE shows it as "nothing promised, nothing
+   checked".
+4. **A contract may become more generous without asking anyone**: needing
+   less (a weaker `requires`) or promising more (a stronger `ensures`)
+   keeps every caller's use true. Checked at the same level as a body
+   change.
+5. **Any other change to a contract or a signature changes a promise.**
+   The program is a closed world, so the compiler knows every caller; the
+   change waits until the authors of those callers have seen it and
+   agreed. Ownership comes from the call graph, not from a file listing
+   owners.
+6. **A change that fails its check doesn't go live**; the old version keeps
+   running. Swaps happen between callbacks, never during one.
+7. **Two people editing one function**: whichever version passes can go
+   live. Merging the text itself is a separate question (Shuttle).
+
+On the Pico there is no compiler to run level 1, so the check happens
+before sending, and the contract stays checked at the function's boundary
+while the board runs it.
+
+Messages name the promise: *"your version returns -1 for n = 0, but
+`speed_for` promises a result >= 0"*; *"your version needs n > 0, but
+callers of `speed_for` were promised it accepts n >= 0"*.
+
 ## How does this work? (for a student who asks)
 
 | Question | The short answer | The real thing |
@@ -258,6 +305,7 @@ compiled program nothing.
 | What does "worked out before running" mean? | If something only depends on numbers you typed in, the computer works it out while it's getting your program ready, so the robot doesn't spend time on it later. | compile-time evaluation, blue code |
 | What if that takes forever? | The computer gives itself a time allowance. If the setup takes longer, it just does that part when the program starts instead. | fuel budget |
 | Why is my mixed list slower? | Each item has to carry a label saying whether it's a number or a word, and the computer reads the label every time. Lists of one kind don't need labels. | type tags, boxing |
+| Can my teammate change my function while the robot runs? | Yes, if their version still keeps your function's promise (its contract). The computer checks it first; if it doesn't keep the promise, your version keeps running. Changing the promise itself needs your OK. | design by contract, hot code swapping, contract testing |
 | How can the robot run code my teammate sends? | It checks the code before running it: it must finish, it can only use the functions the robot offers, and it can't take longer than a set limit. Code that fails the check is turned away. | bounded snippets, load-time verification |
 | How does it know how long my code takes before running it? | It counts what your loops do: a loop over 10 items inside a loop over 10 items is about 100 steps. It works out the most your code could take. | cost bounds, resource analysis |
 | Why can't I use `eval`? | If any text could become code while running, the computer couldn't prepare anything in advance, and every program would be slow. | closed world |
@@ -272,7 +320,7 @@ compiled program nothing.
 | 4 | A step budget in the `Vm`; blue evaluation of constant-only expressions, starting with tables |
 | 5 | Closed-world resolution for constant `getattr`, `isinstance` chains, dicts of functions |
 | 6 | IDE hints: "worked out before running", "each item carries a label" |
-| 7 | Live editing, with the caching work |
+| 7 | Live editing, with the caching work; then editing together, gated by contracts (docs/CONTRACTS.md levels 0 and 1) |
 | 8 | Bounded snippets: the shared bounded profile (with blue code), a cost-bound estimate, snippets behind a WIT interface; then the Pico's on-board verifier |
 
 ## Open questions
@@ -288,6 +336,9 @@ compiled program nothing.
 5. Bounded snippets: how precise must the cost bound be (a loop-nesting
    estimate, or inferred polynomials), and on the Pico, a verifier or a
    budgeted interpreter first?
+6. Editing together: in a shared program, who is a caller's author for a
+   change to a promise: whoever last edited the calling function, or a
+   role on the team?
 
 ## Where the ideas come from
 
@@ -297,7 +348,11 @@ dispatch; C++ templates and Rust generics (monomorphization); Java's JIT
 speculation and Project Leyden as the contrast; Smalltalk's live editing;
 for bounded snippets, the published research on automatic amortized resource analysis (Hoffmann et al.) and the publicly
 known designs of eBPF's load-time verifier, Starlark, CEL, WebAssembly
-fuel, Ethereum gas and Dhall. **Ideas only: no source code or project
+fuel, Ethereum gas and Dhall; for editing together, Meyer's rule for
+redefining a routine under design by contract (need no more, promise no
+less), Erlang's hot code loading (old and new versions side by side),
+Java's HotSwap (body changes only), consumer-driven contract testing, code
+ownership files, and Fowler's published interfaces. **Ideas only: no source code or project
 documentation of these systems was read for this proposal; the designs are
 re-expressed from general knowledge and the research literature.** Entries
 go in `NOTICE`'s ideas section when anything here is built.
