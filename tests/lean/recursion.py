@@ -25,3 +25,9 @@ def count_by_sevens(n: int) -> int:
     if n < 7:
         return 0
     return 1 + count_by_sevens(n - 7)
+
+
+def tens_between(i: int, n: int) -> int:
+    if i >= n:
+        return 0
+    return 1 + tens_between(i + 10, n)

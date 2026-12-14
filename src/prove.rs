@@ -946,15 +946,30 @@ impl Checker {
         let tactics = parse_block(&dlines)?;
         // One goal per recursive call: the measure at the call's arguments
         // is smaller, under the `if` conditions on the way to it.
+        // The context lists the parameters as Lean does (measured): those
+        // every call passes unchanged come first, and only if the body uses
+        // them otherwise; then the ones the calls change, in order.
+        let fixed = |i: usize| {
+            calls
+                .iter()
+                .all(|(args, _)| args.get(i) == Some(&E::Var(params[i].clone())))
+        };
+        let mut shown: Vec<&String> = (0..params.len())
+            .filter(|&i| {
+                fixed(i) && count_var(&body_of(&self.defs, &name), &params[i]) > calls.len()
+            })
+            .map(|i| &params[i])
+            .collect();
+        shown.extend((0..params.len()).filter(|&i| !fixed(i)).map(|i| &params[i]));
         let goals: Vec<Goal> = calls
             .iter()
             .map(|(args, conds)| {
                 let map: BTreeMap<String, E> =
                     params.iter().cloned().zip(args.iter().cloned()).collect();
-                let mut ctx: Vec<Entry> = params
+                let mut ctx: Vec<Entry> = shown
                     .iter()
                     .map(|p| Entry {
-                        name: Some(p.clone()),
+                        name: Some((*p).clone()),
                         ty: Ty::Int,
                     })
                     .collect();
@@ -1525,6 +1540,28 @@ fn recursive_calls(e: &E, f: &str, conds: &mut Vec<E>, out: &mut Vec<(Vec<E>, Ve
             recursive_calls(x, f, conds, out);
             recursive_calls(y, f, conds, out);
         }
+    }
+}
+
+/// The body of a definition just registered.
+fn body_of(defs: &BTreeMap<String, Def>, name: &str) -> E {
+    defs.get(name).map(|d| d.body.clone()).unwrap_or(E::True)
+}
+
+/// How many times `v` appears in `e`.
+fn count_var(e: &E, v: &str) -> usize {
+    match e {
+        E::Var(x) => usize::from(x == v),
+        E::Num(_) | E::True | E::False => 0,
+        E::App(_, args) => args.iter().map(|a| count_var(a, v)).sum(),
+        E::Neg(x) | E::Not(x) | E::Forall(_, x) => count_var(x, v),
+        E::Arith(_, x, y)
+        | E::Cmp(_, x, y)
+        | E::And(x, y)
+        | E::Or(x, y)
+        | E::Imp(x, y)
+        | E::Iff(x, y) => count_var(x, v) + count_var(y, v),
+        E::Ite(c, x, y) => count_var(c, v) + count_var(x, v) + count_var(y, v),
     }
 }
 

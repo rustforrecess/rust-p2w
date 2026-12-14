@@ -71,7 +71,7 @@ state; the sequence of goal states is the proof, step by step.
 | `<`, `<=`, `>`, `>=`, `==`, `!=` | `<`, `≤`, `>`, `≥`, `=`, `≠` | |
 | `and`, `or`, `not` | `∧`, `∨`, `¬` | the theorem symbols, in code too: Lean also accepts `&&`, `\|\|`, `!` in an `if`, but one set is enough |
 | a call to another translated function | the same call | functions are translated in dependency order |
-| a function that calls itself | the same, then `termination_by p.toNat` and `decreasing_by all_goals omega` | `p` is the first parameter every recursive call changes; see "Totality" |
+| a function that calls itself | the same, then `termination_by M` and `decreasing_by all_goals omega` | `M` is the first candidate measure the checker proves; see "Totality" |
 
 Refused, each with a message saying why: floats (Lean's `Float` is not the
 real numbers, and proofs about it are hard), strings, lists, `print`,
@@ -238,9 +238,12 @@ So:
 
 **Recursion (BUILT 2026-12-13).** Measured in Lean 4.36.0: `Int` has no
 structural recursion, so a recursive `def` without `termination_by` is
-refused. The translator writes the measure: `termination_by n.toNat`, the
-first parameter every recursive call changes, as a count with negatives
-counting as 0; then `decreasing_by all_goals omega` (`omega` alone proves
+refused. The translator writes the measure, a count with negatives
+counting as 0: it tries each parameter the recursive calls change
+(`n.toNat`), then the gap between a changed parameter and another
+(`(n - i).toNat`, for `sum_range(i + 1, n)` counting up), and keeps the
+first the checker proves; if none proves, the first, which Lean then
+refuses with a counterexample. Then `decreasing_by all_goals omega` (`omega` alone proves
 only the first of two calls' goals, so Fibonacci fails without
 `all_goals`). Each call gives a goal, `(n - 1).toNat < n.toNat`, under the
 `if` conditions on the way to it. Whether it holds is Lean's to decide,
@@ -252,9 +255,14 @@ translator. Lean won't compute a definition accepted this way inside a
 proof (`rfl` and `decide` fail on `fact 3 = 6`; `#eval` runs it), and
 `unfold` opens one level, leaving the recursive call in the goal.
 
-Limit: the measure is always the first changed parameter. For
-`gcd(a, b)`, where the second goes down, Lean refuses; a measure the
-student names is the next step.
+The goal's context lists the parameters as Lean does (measured): those
+every call passes unchanged come first, and only if the body uses them
+otherwise; then the ones the calls change, in order.
+
+Limits: a measure outside the candidates (a sum of two parameters, say)
+isn't found, and the function is refused by Lean. `gcd(a, b)` is out of
+reach either way: `a % b` with `b` a variable is opaque to Lean's `omega`
+too. A measure the student names would cover the first.
 
 ## Plan
 

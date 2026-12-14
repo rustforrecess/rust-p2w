@@ -144,11 +144,13 @@ pub fn to_lean(source: &str) -> Result<LeanTranslation, CompileError> {
     })
 }
 
-/// The parameter whose `toNat` is the measure of a recursive function: the
-/// first that every recursive call changes (passes something other than
-/// the parameter itself), or one the body reassigns. Whether it really goes
-/// down is Lean's to decide; none at all means the calls never change.
-fn measure(name: &str, params: &[String], body: &[Stmt]) -> Option<String> {
+/// Candidate measures for a recursive function, as Lean text, in the order
+/// tried: each parameter the recursive calls change (passes something
+/// other than the parameter itself, or the body reassigns), as `p.toNat`;
+/// then the gap between a changed parameter and another, `(q - p).toNat`
+/// and `(p - q).toNat` (`sum_range(i + 1, n)` counts up to `n`). Empty
+/// when the calls change nothing.
+fn measures(name: &str, params: &[String], body: &[Stmt]) -> Vec<String> {
     let mut calls: Vec<Vec<Expr>> = Vec::new();
     crate::roles::for_each_expr(body, &mut |e| {
         if let ExprKind::Call(f, args) = &e.kind
@@ -163,13 +165,28 @@ fn measure(name: &str, params: &[String], body: &[Stmt]) -> Option<String> {
             assigned.insert(n.clone());
         }
     });
-    params.iter().enumerate().find_map(|(i, p)| {
-        let changed = assigned.contains(p)
-            || calls.iter().all(
-                |args| !matches!(args.get(i).map(|a| &a.kind), Some(ExprKind::Name(n)) if n == p),
-            );
-        changed.then(|| p.clone())
-    })
+    let changed: Vec<&String> = params
+        .iter()
+        .enumerate()
+        .filter(|(i, p)| {
+            assigned.contains(*p)
+                || calls.iter().all(|args| {
+                    !matches!(args.get(*i).map(|a| &a.kind), Some(ExprKind::Name(n)) if n == *p)
+                })
+        })
+        .map(|(_, p)| p)
+        .collect();
+    let mut out: Vec<String> = changed
+        .iter()
+        .map(|p| format!("{}.toNat", ident(p)))
+        .collect();
+    for p in &changed {
+        for q in params.iter().filter(|q| q != p) {
+            out.push(format!("({} - {}).toNat", ident(q), ident(p)));
+            out.push(format!("({} - {}).toNat", ident(p), ident(q)));
+        }
+    }
+    out
 }
 
 const HEADER: &str = "\
@@ -318,17 +335,22 @@ impl Translator<'_> {
         };
         out.push_str(&format!("def {}{sig} : Int :=\n{body}\n", ident(name)));
         if self.calls.contains(name) {
-            let m = measure(name, python_params, body_stmts).ok_or(
-                "it calls itself with the same values every time, so it could never finish",
-            )?;
             // Lean needs a measure that goes down at every recursive call
             // (it has no structural recursion on Int; measured). `toNat`
-            // counts negatives as 0, so a call that can go below the base
-            // case is refused with a counterexample (`n == 0` for n = -1).
-            out.push_str(&format!(
-                "termination_by {}.toNat\ndecreasing_by all_goals omega\n",
-                ident(&m)
-            ));
+            // counts negatives as 0. The first candidate the checker proves
+            // is used; if none, the first, and Lean refuses it with a
+            // counterexample (`n == 0` for n = -1), which is the lesson.
+            let candidates = measures(name, python_params, body_stmts);
+            let first = candidates.first().cloned().ok_or(
+                "it calls itself with the same values every time, so it could never finish",
+            )?;
+            let with =
+                |m: &str| format!("{out}termination_by {m}\ndecreasing_by all_goals omega\n");
+            let chosen = candidates
+                .iter()
+                .find(|m| crate::prove::check(&with(m)).ok())
+                .unwrap_or(&first);
+            return Ok(with(chosen));
         }
         Ok(out)
     }
@@ -709,6 +731,28 @@ mod tests {
         assert!(
             t.lean
                 .contains("steps x (n - 1) + 1\ntermination_by n.toNat"),
+            "{}",
+            t.lean
+        );
+    }
+
+    /// Counting up: no parameter goes down, but the gap to `n` does, and the
+    /// checker proves it. When nothing proves, the first candidate is kept
+    /// and Lean refuses it with a counterexample.
+    #[test]
+    fn the_measure_is_the_first_one_the_checker_proves() {
+        let t = lean(
+            "def sum_range(i: int, n: int) -> int:\n    if i >= n:\n        return 0\n    return i + sum_range(i + 1, n)\n\ndef fact_eq(n: int) -> int:\n    if n == 0:\n        return 1\n    return n * fact_eq(n - 1)\n",
+        );
+        assert!(
+            t.lean
+                .contains("i + sum_range (i + 1) n\ntermination_by (n - i).toNat"),
+            "{}",
+            t.lean
+        );
+        assert!(
+            t.lean
+                .contains("n * fact_eq (n - 1)\ntermination_by n.toNat"),
             "{}",
             t.lean
         );
