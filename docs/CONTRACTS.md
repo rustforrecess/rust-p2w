@@ -434,8 +434,10 @@ design by contract (requires/ensures);
 Dafny's `requires`, `ensures`, `invariant` and `decreases` clauses; Nagini,
 which spells Python contracts as ordinary function calls; Python's
 `assert`; and the decreasing measure of termination proofs
-(docs/VERIFY.md). For call-site facts: SPy's red/blue split, Rust's
-`#[track_caller]` and C++'s `std::source_location`. For the levels:
+(docs/VERIFY.md). For call-site facts: SPy's red/blue split, from its
+author's public write-ups only (no SPy source read for this design), and
+Rust's `#[track_caller]` and C++'s `std::source_location`, from their
+documented behaviour. For the levels:
 exhaustive testing over a small scope (Jackson's small-scope hypothesis,
 Alloy), and mutation testing (DeMillo, Lipton and Sayward) turned on the
 contract instead of the tests.
