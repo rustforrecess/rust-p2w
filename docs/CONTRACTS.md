@@ -37,9 +37,9 @@ the theorem, not only the proof").
 from contracts import requires, ensures, invariant, decreases
 
 
+@ensures(lambda n, result: result >= 0)
 def sum_to(n: int) -> int:
     requires(n >= 0)
-    ensures(lambda result: result >= 0)
     total = 0
     i = 0
     while i < n:
@@ -54,7 +54,7 @@ def sum_to(n: int) -> int:
 | Call | Where | Says | Checked while running | In Lean |
 |---|---|---|---|---|
 | `requires(c)` | first lines of the body | what the caller must give | at entry | a hypothesis of every theorem about the function |
-| `ensures(lambda result: c)` | first lines of the body | what the function promises | at each `return` | the goal of a theorem the translator writes, for the student to prove |
+| `ensures(lambda args..., result: c)` | a decorator on the `def` | what the function promises | at each `return`, against the arguments as passed | the goal of a theorem the translator writes, for the student to prove |
 | `invariant(c)` | first lines of a loop's body | what holds each time round | each time round | the induction hypothesis of `fun_induction` on the loop's helper |
 | `decreases(e)` | first lines of a loop's body | what shrinks, never below 0 | that it is ≥ 0, and smaller than last time round | `termination_by (e).toNat`, no search |
 
@@ -63,35 +63,43 @@ calls itself, and a tuple, `decreases(n - i, m - j)`, is the two-part
 order (the first shrinks, or it stays and the second shrinks) that some
 loops need.
 
-## Every contract is a call, `ensures` included
+## `ensures` is a decorator; the others are calls
 
 Measured (2026-12-14): p2w compiles `requires(n >= 0)` as a call and
 compiles lambdas; it refuses decorators, except `@property` on a method.
 
-`requires`, `invariant` and `decreases` are about a point in the run, so a
-call at that point checks them, in CPython too. A promise about the result
-needs the value the function returns. It is still a first-line call,
-`ensures(lambda result: result >= 0)`: in CPython, `contracts.py` uses the
-interpreter's return hook (`sys.setprofile`) to see the calling frame's
-return value and check it there (measured: correct for recursion, each call
-checking its own return, and a failing promise raises at the `return`);
-p2w puts the same check before each `return`. So every contract is a call
-in the first lines, no decorator enters the language, and the promise sits
-at the top of the function, where a reader and the Lean theorem want it.
+The rule a student learns: a promise about what the function **returns**
+wraps the function; anything about **a point in the run** is a call at
+that point. `requires`, `invariant` and `decreases` are calls there;
+`ensures(lambda n, result: ...)` sits on the `def`, the lambda taking the
+function's parameters in order, then the result.
 
-The lambda's other names are read when the function returns, not when it
-was called: if the body reassigns `n`, the promise sees the new `n`, in
-CPython and p2w alike (unlike Dafny's `old(n)`). The rule to teach is not
-to reassign a parameter a promise mentions; the checker can warn.
+Two ways were compared for `ensures`:
 
-Considered and not chosen: a decorator, `@ensures(...)` (a wrapper can see
-the result too, but it is the one place a contract would not be a call,
-and p2w would have to accept decorators); `ensures` checked by p2w only
-(CPython would then run a program p2w stops, breaking the oracle); a
-`result` name (a new keyword in all but name); conditions as strings
-(needs `eval`, which the bright line rules out). The return hook is
-CPython-only machinery in a CPython-only file, and it chains to any hook a
-debugger or profiler already set.
+| | Decorator `@ensures(lambda n, result: ...)` (chosen) | First-line call `ensures(lambda result: ...)` |
+|---|---|---|
+| How CPython checks it | a wrapper: call the function, check its value | the interpreter's return hook (`sys.setprofile`), which sees the frame's return value (measured: works, recursion included) |
+| The parameters it sees | as they were passed, even if the body reassigns them (Dafny's `old(n)`) | as they are at the return: a promise about `n` breaks silently if the body changes `n` |
+| CPython speed and tools | an ordinary wrapper | every call and return inside the function goes through the hook while it runs, and it shares the hook with debuggers and profilers |
+| Python practice | the idiom for wrapping a function; the form Python contract libraries (icontract, deal) use | a statement whose effect happens later, which nothing else in Python does |
+| Cost | p2w accepts decorators (below); two forms of contract; the lambda repeats the parameters | none in the language |
+
+The first two rows decide it: real promises need the arguments as passed,
+and the hook slows the very environment that is the oracle.
+
+**Decorators as a table, not a special case.** p2w accepts a decorator
+only if it is in a table of known decorators, each with a compile-time
+meaning in p2w and a real definition for CPython, so no name is resolved
+at run time (the bright line, SUBSET_POLICY.md) and every program stays
+valid Python (decorators are named there as Tier 3 syntax). `ensures` is
+the first entry. Any other decorator is refused, naming the ones p2w knows.
+The table is also where a later decorator of another kind would go, one
+that hands a function to a different target (board-only code, a GPU
+kernel, a quantum toolchain); none is planned.
+
+Considered and not chosen as well: `ensures` checked by p2w only (CPython
+would then run a program p2w stops, breaking the oracle); a `result` name
+(a new keyword in all but name); conditions as strings (needs `eval`).
 
 ## Notation: written as Python, read as logic, checked as Lean
 
@@ -207,7 +215,7 @@ translated as statements.
 - **`requires(c)`** becomes a hypothesis `(h : c)` on every theorem the
   translator writes about the function, and a premise of each induction
   hypothesis (as `fun_induction` already makes them, measured).
-- **`ensures(lambda result: c)`** becomes a theorem for the student
+- **`ensures(lambda args..., result: c)`** becomes a theorem for the student
   to prove, with `result` replaced by the function's call:
   `theorem sum_to_ensures (n : Int) (h : n ≥ 0) : sum_to n ≥ 0`.
 - **`invariant(c)`** becomes a theorem about the loop's helper, proved by
@@ -235,7 +243,8 @@ Before building each part, in Lean 4.36.0, by running it:
 3. The theorem shapes above, with `fun_induction`, on the existing loop
    corpus.
 
-And in p2w: the cost of the runtime checks on a board. And for the
+And in p2w: the cost of the runtime checks on a board, and that accepting
+the table's decorators keeps `capabilities()` exact. And for the
 messages: a printer from p2w's AST to Python that matches CPython's
 `ast.unparse` character for character (the condition's text in each
 message), held to zero differences against CPython; it is also the
@@ -246,7 +255,8 @@ Python half of the bidirectional notation.
 Each step's gate is a run, not a review.
 
 1. **`stdlib/contracts.py` and runtime checking** on every surface: the
-   five calls (`implies` included), the messages. Gate: CPython and
+   four calls and `implies`, the `ensures` decorator through the table of
+   known decorators, the messages. Gate: CPython and
    p2w raise the same error on the same programs (backend_diff,
    native_run, the step debugger).
 2. **`decreases` in the translator**, replacing the search when present.
