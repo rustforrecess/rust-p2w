@@ -71,3 +71,28 @@ def countdown_by_twos(n: int) -> int:
     for i in range(n, 0, -2):
         count = count + 1
     return count
+
+
+def average_up_to(n: int) -> int:
+    total = 0
+    i = 0
+    while i < n:
+        total = total + i
+        i = i + 1
+    if n <= 0:
+        return 0
+    avg = total // n
+    return avg
+
+
+def first_multiple(n: int, k: int) -> int:
+    i = 1
+    found = 0
+    while i <= n:
+        if i % k == 0:
+            found = i
+            break
+        i = i + 1
+    if found == 0:
+        return -1
+    return found * 10

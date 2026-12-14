@@ -146,12 +146,12 @@ pub fn to_lean(source: &str) -> Result<LeanTranslation, CompileError> {
 }
 
 /// What a loop's paths need: the helper's name, its variables in order,
-/// the value after the loop (for `break`), and a `for` loop's counter and
-/// step.
+/// the code after the loop (where `break` and the loop's end continue), and
+/// a `for` loop's counter and step.
 struct LoopStep {
     helper: String,
     state: Vec<String>,
-    result: Expr,
+    after: Vec<Stmt>,
     counter: Option<(String, i64)>,
 }
 
@@ -204,8 +204,8 @@ fn measures(name: &str, params: &[String], body: &[Stmt]) -> Vec<String> {
 }
 
 /// The measures tried, in order: each changed variable as `v.toNat`; the
-/// gap between a changed one and another, both ways; the sum of the
-/// changed ones.
+/// gap between a changed one and another, both ways; the same gap plus one
+/// (`while i <= n`); the sum of the changed ones.
 fn candidate_measures(changed: &[String], all: &[String]) -> Vec<String> {
     let mut out: Vec<String> = changed
         .iter()
@@ -215,6 +215,13 @@ fn candidate_measures(changed: &[String], all: &[String]) -> Vec<String> {
         for q in all.iter().filter(|q| *q != p) {
             out.push(format!("({} - {}).toNat", ident(q), ident(p)));
             out.push(format!("({} - {}).toNat", ident(p), ident(q)));
+        }
+    }
+    // `while i <= n` still runs at i = n, where n - i is already 0: one more.
+    for p in changed {
+        for q in all.iter().filter(|q| *q != p) {
+            out.push(format!("({} - {} + 1).toNat", ident(q), ident(p)));
+            out.push(format!("({} - {} + 1).toNat", ident(p), ident(q)));
         }
     }
     if changed.len() > 1 {
@@ -447,25 +454,9 @@ impl Translator<'_> {
                 s.line
             ))?);
         }
-        let after: Vec<&Stmt> = body[at + 1..].iter().filter(|s| !quiet(s)).collect();
-        let result = match after.as_slice() {
-            [s] => match &s.kind {
-                StmtKind::Return(Some(e)) => e.clone(),
-                _ => {
-                    return Err(format!(
-                        "line {}: after the loop, only a `return` is in the first step",
-                        s.line
-                    ));
-                }
-            },
-            [] => return Err("the function needs a `return` after the loop".to_string()),
-            [s, ..] => {
-                return Err(format!(
-                    "line {}: after the loop, only a `return` is in the first step",
-                    s.line
-                ));
-            }
-        };
+        // What runs after the loop: translated as paths too, each of which
+        // must end in a `return`.
+        let after: Vec<Stmt> = body[at + 1..].to_vec();
         let mut assigned: Vec<String> = Vec::new();
         let (lbody, test, counter) = match &body[at].kind {
             StmtKind::While { cond, body: lbody } => (lbody, Ok(cond.clone()), None),
@@ -520,7 +511,7 @@ impl Translator<'_> {
                     ));
                 }
                 let mut uses = Vec::new();
-                crate::roles::for_each_expr(std::slice::from_ref(after[0]), &mut |e| {
+                crate::roles::for_each_expr(&after, &mut |e| {
                     if let ExprKind::Name(n) = &e.kind {
                         uses.push(n.clone());
                     }
@@ -565,7 +556,7 @@ impl Translator<'_> {
         let step = LoopStep {
             helper: helper.clone(),
             state: state.clone(),
-            result: result.clone(),
+            after: after.clone(),
             counter: counter.clone(),
         };
         // The helper: test, then the body's paths; or the result.
@@ -578,9 +569,9 @@ impl Translator<'_> {
                 format!("{} {op} {}", ident(&var), wrap(e, ep, P_CMP + 1))
             }
         };
-        let paths = self.loop_paths(lbody, 4, &step)?;
+        let paths = self.loop_paths(lbody, 4, &step, true)?;
         self.inline.clear();
-        let done = self.term(&result)?.0;
+        let done = self.loop_paths(&after, 4, &step, false)?;
         // The outer function: the variables' first values.
         for (n, e) in &before {
             let v = self.term(e)?;
@@ -602,7 +593,7 @@ impl Translator<'_> {
             )
         };
         out.push_str(&format!(
-            "def {helper} {} : Int :=\n  if {test} then\n{paths}\n  else\n    {done}\n",
+            "def {helper} {} : Int :=\n  if {test} then\n{paths}\n  else\n{done}\n",
             typed(&state)
         ));
         let mut changed: Vec<String> = Vec::new();
@@ -694,6 +685,7 @@ impl Translator<'_> {
         stmts: &[Stmt],
         ind: usize,
         step: &LoopStep,
+        in_loop: bool,
     ) -> Result<String, String> {
         let pad = " ".repeat(ind);
         let mut i = 0;
@@ -708,8 +700,15 @@ impl Translator<'_> {
                     self.inline.insert(n, v);
                 }
                 StmtKind::Return(Some(e)) => return Ok(format!("{pad}{}", self.term(e)?.0)),
-                StmtKind::Break => return Ok(format!("{pad}{}", self.term(&step.result)?.0)),
-                StmtKind::Continue => return Ok(format!("{pad}{}", self.next_call(step))),
+                // `break` goes on with the code after the loop, with the
+                // values as they are at the break.
+                StmtKind::Break if in_loop => {
+                    let after = step.after.clone();
+                    return self.loop_paths(&after, ind, step, false);
+                }
+                StmtKind::Continue if in_loop => {
+                    return Ok(format!("{pad}{}", self.next_call(step)));
+                }
                 StmtKind::If {
                     cond,
                     body,
@@ -730,7 +729,7 @@ impl Translator<'_> {
                     for (k, (c, b)) in branches.iter().enumerate() {
                         self.inline = saved.clone();
                         let c = self.prop(c)?;
-                        let b = self.loop_paths(b, ind + 2, step)?;
+                        let b = self.loop_paths(b, ind + 2, step, in_loop)?;
                         let lead = if k == 0 {
                             pad.clone()
                         } else {
@@ -739,7 +738,7 @@ impl Translator<'_> {
                         out.push_str(&format!("{lead}if {c} then\n{b}"));
                     }
                     self.inline = saved.clone();
-                    let last = self.loop_paths(&other, ind + 2, step)?;
+                    let last = self.loop_paths(&other, ind + 2, step, in_loop)?;
                     self.inline = saved;
                     out.push_str(&format!("\n{pad}else\n{last}"));
                     return Ok(out);
@@ -751,8 +750,9 @@ impl Translator<'_> {
                     ));
                 }
                 other => {
+                    let place = if in_loop { "inside" } else { "after" };
                     return Err(format!(
-                        "line {}: {} inside the loop isn't in the first step",
+                        "line {}: {} {place} the loop isn't in the first step",
                         s.line,
                         describe_stmt(other)
                     ));
@@ -760,7 +760,11 @@ impl Translator<'_> {
             }
             i += 1;
         }
-        Ok(format!("{pad}{}", self.next_call(step)))
+        if in_loop {
+            Ok(format!("{pad}{}", self.next_call(step)))
+        } else {
+            Err("every way through the code after the loop needs to end in a `return`".to_string())
+        }
     }
 
     /// The helper called with the current values; a `for` loop's counter
@@ -1223,6 +1227,31 @@ mod tests {
             t.refused[0]
                 .2
                 .contains("`k` first gets a value inside the loop"),
+            "{:?}",
+            t.refused
+        );
+    }
+
+    /// The code after a loop runs as paths too, ending in `return`; `break`
+    /// goes on with it under the values at the break; `while i <= n` gets
+    /// the gap plus one.
+    #[test]
+    fn code_after_a_loop_and_break_into_it() {
+        let t = lean(
+            "def first_multiple(n: int, k: int) -> int:\n    i = 1\n    found = 0\n    while i <= n:\n        if i % k == 0:\n            found = i\n            break\n        i = i + 1\n    if found == 0:\n        return -1\n    return found * 10\n\ndef open_end(n: int) -> int:\n    i = 0\n    while i < n:\n        i = i + 1\n    if i > 3:\n        return i\n",
+        );
+        assert!(
+            t.lean.contains("    if Int.fmod i k = 0 then\n      if i = 0 then\n        -1\n      else\n        i * 10\n"),
+            "{}",
+            t.lean
+        );
+        assert!(
+            t.lean.contains("termination_by (n - i + 1).toNat"),
+            "{}",
+            t.lean
+        );
+        assert!(
+            t.refused[0].2.contains("needs to end in a `return`"),
             "{:?}",
             t.refused
         );

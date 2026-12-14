@@ -72,7 +72,7 @@ state; the sequence of goal states is the proof, step by step.
 | `and`, `or`, `not` | `∧`, `∨`, `¬` | the theorem symbols, in code too: Lean also accepts `&&`, `\|\|`, `!` in an `if`, but one set is enough |
 | a call to another translated function | the same call | functions are translated in dependency order |
 | a function that calls itself | the same, then `termination_by M` and `decreasing_by all_goals omega` | `M` is the first candidate measure the checker proves; see "Totality" |
-| one loop: `while`, or `for` over `range` with a number as its step | a helper `f.loop` that calls itself with the next values, and `f` calling it with the first ones | assignments before the loop, a `return` after it; see "Totality" |
+| one loop: `while`, or `for` over `range` with a number as its step | a helper `f.loop` that calls itself with the next values, and `f` calling it with the first ones | assignments before the loop; see "Totality" |
 
 Refused, each with a message saying why: floats (Lean's `Float` is not the
 real numbers, and proofs about it are hard), strings, lists, `print`,
@@ -279,14 +279,16 @@ loops forever. A proof about a loop is a proof about its helper, by
 Inside the loop the body runs as paths, each keeping its own meaning of
 the names, so conditions see the values as Python would at that point:
 `if`/`elif`/`else`, `continue` and the body's end call the helper again,
-`return e` gives `e`, and `break` gives what the `return` after the loop
-would. `for i in range(a, b, k)` (k a number) starts `i` at `a`, tests
+`return e` gives `e`, and `break` goes on with the code after the loop,
+under the values at the break. The code after the loop is paths too
+(assignments, `if`, each way ending in `return`). `for i in range(a, b, k)` (k a number) starts `i` at `a`, tests
 `i < b` (`i > b` for a negative step), moves `i` on by `k` at every next
 call, and tries the gap to its end first (`(n + 1 - i).toNat`). Refused,
 to stay Python's meaning: changing `i` inside the loop (range ignores it),
 changing a name in the end (range reads it once), and using `i` after the
-loop (Python leaves it at the last value, or unset). Still left out: code
-after the loop other than `return`, more than one loop, `for` over
+loop (Python leaves it at the last value, or unset). `while i <= n` still
+runs at i = n, so the candidates include each gap plus one
+(`(n - i + 1).toNat`). Still left out: more than one loop, `for` over
 anything but `range`, and a variable first given a value inside the loop
 (Python can't use it if the loop never runs).
 
