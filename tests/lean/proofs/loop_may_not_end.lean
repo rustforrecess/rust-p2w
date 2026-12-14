@@ -6,5 +6,5 @@ def reach.loop (n i : Int) : Int :=
     reach.loop n (i + 1)
   else
     i
-termination_by i.toNat
+termination_by (n - i).toNat
 decreasing_by all_goals omega

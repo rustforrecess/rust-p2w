@@ -625,8 +625,35 @@ impl Translator<'_> {
             });
         }
         candidates.extend(candidate_measures(&changed, &state));
-        let first_candidate = candidates
-            .first()
+        // When no candidate proves, Lean refuses the one kept, and its
+        // counterexample is the lesson: keep the gap between two names the
+        // loop's test compares (`while i != n` keeps `(n - i).toNat`, whose
+        // counterexample is i above n, where Python loops forever).
+        let mut tested: Vec<String> = Vec::new();
+        if let StmtKind::While { cond, .. } = &body[at].kind {
+            crate::roles::for_each_expr(
+                std::slice::from_ref(&Stmt {
+                    kind: StmtKind::Return(Some(cond.clone())),
+                    line: 0,
+                    span: (0, 0),
+                }),
+                &mut |e| {
+                    if let ExprKind::Name(n) = &e.kind {
+                        tested.push(ident(n));
+                    }
+                },
+            );
+        }
+        let gap_tested = candidates.iter().find(|m| {
+            m.starts_with('(')
+                && tested
+                    .iter()
+                    .filter(|v| m.contains(&format!("{v} -")) || m.contains(&format!("- {v})")))
+                    .count()
+                    == 2
+        });
+        let first_candidate = gap_tested
+            .or(candidates.first())
             .cloned()
             .ok_or("the loop changes nothing, so it could never finish")?;
         let with = |m: &str| format!("{out}termination_by {m}\ndecreasing_by all_goals omega\n");
