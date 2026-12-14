@@ -59,6 +59,7 @@ pub fn to_lean(source: &str) -> Result<LeanTranslation, CompileError> {
         let mut t = Translator {
             functions: &names,
             calls: BTreeSet::new(),
+            inline: BTreeMap::new(),
             divisors: Vec::new(),
         };
         match t.def(s) {
@@ -177,12 +178,20 @@ fn measures(name: &str, params: &[String], body: &[Stmt]) -> Vec<String> {
         })
         .map(|(_, p)| p)
         .collect();
+    let changed: Vec<String> = changed.into_iter().cloned().collect();
+    candidate_measures(&changed, params)
+}
+
+/// The measures tried, in order: each changed variable as `v.toNat`; the
+/// gap between a changed one and another, both ways; the sum of the
+/// changed ones.
+fn candidate_measures(changed: &[String], all: &[String]) -> Vec<String> {
     let mut out: Vec<String> = changed
         .iter()
         .map(|p| format!("{}.toNat", ident(p)))
         .collect();
-    for p in &changed {
-        for q in params.iter().filter(|q| q != p) {
+    for p in changed {
+        for q in all.iter().filter(|q| *q != p) {
             out.push(format!("({} - {}).toNat", ident(q), ident(p)));
             out.push(format!("({} - {}).toNat", ident(p), ident(q)));
         }
@@ -278,6 +287,11 @@ fn is_int(ann: Option<&Expr>) -> bool {
 struct Translator<'a> {
     functions: &'a BTreeSet<String>,
     calls: BTreeSet<String>,
+    /// Names that stand for an expression instead of themselves, as Lean
+    /// text and its binding strength: a loop's assignments, folded into the
+    /// call that carries them (`total = total + i` makes `total` mean
+    /// `total + i` in the next call's arguments).
+    inline: BTreeMap<String, (String, u8)>,
     /// Divisors, as Lean text: each must not be 0, where Python raises.
     divisors: Vec<String>,
 }
@@ -327,6 +341,28 @@ impl Translator<'_> {
             return Err("its result isn't annotated `-> int`".to_string());
         }
         let body_stmts = body;
+        let loops = body
+            .iter()
+            .filter(|s| matches!(s.kind, StmtKind::While { .. }))
+            .count();
+        let mut all_loops = 0;
+        crate::roles::for_each_stmt(body, &mut |s| {
+            if matches!(
+                s.kind,
+                StmtKind::While { .. } | StmtKind::For { .. } | StmtKind::ForEach { .. }
+            ) {
+                all_loops += 1;
+            }
+        });
+        if all_loops > 0 {
+            if loops != 1 || all_loops != 1 {
+                return Err(
+                    "one `while` loop, at the top of the function, is the first step for loops"
+                        .to_string(),
+                );
+            }
+            return self.loop_def(name, params, body);
+        }
         let body = self.block(body, 2)?;
         let mut out = String::new();
         for d in &self.divisors {
@@ -361,6 +397,152 @@ impl Translator<'_> {
             return Ok(with(chosen));
         }
         Ok(out)
+    }
+
+    /// A function with one `while` loop (docs/VERIFY.md, "Totality"): the
+    /// loop becomes a helper, `f.loop`, that calls itself with the next
+    /// values of the variables, and `f` calls it with their first values.
+    /// The assignments are folded into those calls' arguments, which keeps
+    /// the helper's termination goal free of `let` (measured: Lean shows
+    /// let-bound copies otherwise). The first step: assignments before the
+    /// loop and inside it, and only a `return` after it.
+    fn loop_def(&mut self, name: &str, params: &[String], body: &[Stmt]) -> Result<String, String> {
+        let at = body
+            .iter()
+            .position(|s| matches!(s.kind, StmtKind::While { .. }))
+            .unwrap_or(0);
+        let StmtKind::While { cond, body: lbody } = &body[at].kind else {
+            unreachable!("found above")
+        };
+        let assignment = |s: &Stmt| -> Option<(String, Expr)> {
+            match &s.kind {
+                StmtKind::Assign(n, e) => Some((n.clone(), e.clone())),
+                StmtKind::AnnAssign { name, ann, value } if is_int(Some(ann)) => {
+                    Some((name.clone(), value.clone()))
+                }
+                _ => None,
+            }
+        };
+        let quiet = |s: &Stmt| {
+            matches!(s.kind, StmtKind::Pass)
+                || matches!(&s.kind, StmtKind::Expr(e) if matches!(e.kind, ExprKind::Str(_)))
+        };
+        let mut before: Vec<(String, Expr)> = Vec::new();
+        for s in body[..at].iter().filter(|s| !quiet(s)) {
+            before.push(assignment(s).ok_or(format!(
+                "line {}: before the loop, only assignments are in the first step for loops",
+                s.line
+            ))?);
+        }
+        let mut each: Vec<(String, Expr)> = Vec::new();
+        for s in lbody.iter().filter(|s| !quiet(s)) {
+            each.push(assignment(s).ok_or(format!(
+                "line {}: inside the loop, only assignments are in the first step for loops",
+                s.line
+            ))?);
+        }
+        let after: Vec<&Stmt> = body[at + 1..].iter().filter(|s| !quiet(s)).collect();
+        let result = match after.as_slice() {
+            [s] => match &s.kind {
+                StmtKind::Return(Some(e)) => e,
+                _ => {
+                    return Err(format!(
+                        "line {}: after the loop, only a `return` is in the first step",
+                        s.line
+                    ));
+                }
+            },
+            [] => return Err("the function needs a `return` after the loop".to_string()),
+            [s, ..] => {
+                return Err(format!(
+                    "line {}: after the loop, only a `return` is in the first step",
+                    s.line
+                ));
+            }
+        };
+        // The loop's variables: the parameters, then each local in the order
+        // it first gets a value. Each must have one before the loop: Python
+        // can't use it after a loop that never ran.
+        let mut state: Vec<String> = params.to_vec();
+        for (n, _) in &before {
+            if !state.contains(n) {
+                state.push(n.clone());
+            }
+        }
+        for (n, _) in &each {
+            if !state.contains(n) {
+                return Err(format!(
+                    "`{n}` first gets a value inside the loop; give it one before the loop, \
+                     so it has one even if the loop never runs"
+                ));
+            }
+        }
+        let helper = format!("{}.loop", ident(name));
+        let args = |t: &Self| -> String {
+            state
+                .iter()
+                .map(|v| {
+                    let (text, prec) = t.inline.get(v).cloned().unwrap_or((ident(v), P_ATOM));
+                    format!(" {}", wrap(text, prec, P_ATOM))
+                })
+                .collect()
+        };
+        // The helper: test, one step, call again; or the result.
+        self.inline.clear();
+        let test = self.prop(cond)?;
+        for (n, e) in &each {
+            let v = self.term(e)?;
+            self.inline.insert(n.clone(), v);
+        }
+        let next = args(self);
+        self.inline.clear();
+        let done = self.term(result)?.0;
+        // The outer function: the variables' first values.
+        for (n, e) in &before {
+            let v = self.term(e)?;
+            self.inline.insert(n.clone(), v);
+        }
+        let first = args(self);
+        self.inline.clear();
+
+        let mut out = String::new();
+        for d in &self.divisors {
+            out.push_str(&format!(
+                "-- obligation: {d} ≠ 0 (Python raises ZeroDivisionError; Lean's Int.fdiv and Int.fmod give a value)\n"
+            ));
+        }
+        let typed = |vs: &[String]| {
+            format!(
+                "({} : Int)",
+                vs.iter().map(|v| ident(v)).collect::<Vec<_>>().join(" ")
+            )
+        };
+        out.push_str(&format!(
+            "def {helper} {} : Int :=\n  if {test} then\n    {helper}{next}\n  else\n    {done}\n",
+            typed(&state)
+        ));
+        let changed: Vec<String> = each.iter().map(|(n, _)| n.clone()).collect();
+        let candidates = candidate_measures(&changed, &state);
+        let first_candidate = candidates
+            .first()
+            .cloned()
+            .ok_or("the loop changes nothing, so it could never finish")?;
+        let with = |m: &str| format!("{out}termination_by {m}\ndecreasing_by all_goals omega\n");
+        let chosen = candidates
+            .iter()
+            .find(|m| crate::prove::check(&with(m)).ok())
+            .unwrap_or(&first_candidate);
+        let mut text = with(chosen);
+        let sig = if params.is_empty() {
+            String::new()
+        } else {
+            format!(" {}", typed(params))
+        };
+        text.push_str(&format!(
+            "\ndef {}{sig} : Int :=\n  {helper}{first}\n",
+            ident(name)
+        ));
+        Ok(text)
     }
 
     /// A block as a Lean term, indented by `ind`. Every path must return.
@@ -449,7 +631,11 @@ impl Translator<'_> {
         match &e.kind {
             ExprKind::Int(n) if *n < 0 => Ok((n.to_string(), P_NOT)),
             ExprKind::Int(n) => Ok((n.to_string(), P_ATOM)),
-            ExprKind::Name(n) => Ok((ident(n), P_ATOM)),
+            ExprKind::Name(n) => Ok(self
+                .inline
+                .get(n)
+                .cloned()
+                .unwrap_or_else(|| (ident(n), P_ATOM))),
             ExprKind::Unary(UnOp::Neg, x) => {
                 let (x, p) = self.term(x)?;
                 Ok((format!("-{}", wrap(x, p, P_ATOM)), P_NOT))
@@ -763,6 +949,40 @@ mod tests {
         assert_eq!(t.refused.len(), 1, "{:?}", t.refused);
         assert!(
             t.refused[0].2.contains("same values every time"),
+            "{:?}",
+            t.refused
+        );
+    }
+
+    /// A `while` loop becomes a helper that calls itself with the next
+    /// values (the assignments folded into its arguments), and the
+    /// function calls it with the first ones.
+    #[test]
+    fn a_while_loop_becomes_a_helper() {
+        let t = lean(
+            "def sum_to(n: int) -> int:\n    total = 0\n    i = 0\n    while i < n:\n        total = total + i\n        i = i + 1\n    return total\n",
+        );
+        assert_eq!(t.translated, ["sum_to"], "{:?}", t.refused);
+        assert!(
+            t.lean.contains(
+                "def sum_to.loop (n total i : Int) : Int :=\n  if i < n then\n    sum_to.loop n (total + i) (i + 1)\n  else\n    total\ntermination_by (n - i).toNat\ndecreasing_by all_goals omega\n\ndef sum_to (n : Int) : Int :=\n  sum_to.loop n 0 0\n"
+            ),
+            "{}",
+            t.lean
+        );
+        // Outside the first step for loops, refused with the reason.
+        let t = lean(
+            "def a(n: int) -> int:\n    i = 0\n    while i < n:\n        if i > 5:\n            return i\n        i = i + 1\n    return i\n\ndef b(n: int) -> int:\n    while n > 0:\n        k = n\n        n = n - 1\n    return n\n",
+        );
+        assert!(
+            t.refused[0].2.contains("inside the loop, only assignments"),
+            "{:?}",
+            t.refused
+        );
+        assert!(
+            t.refused[1]
+                .2
+                .contains("`k` first gets a value inside the loop"),
             "{:?}",
             t.refused
         );

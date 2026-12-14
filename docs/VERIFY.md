@@ -72,10 +72,11 @@ state; the sequence of goal states is the proof, step by step.
 | `and`, `or`, `not` | `∧`, `∨`, `¬` | the theorem symbols, in code too: Lean also accepts `&&`, `\|\|`, `!` in an `if`, but one set is enough |
 | a call to another translated function | the same call | functions are translated in dependency order |
 | a function that calls itself | the same, then `termination_by M` and `decreasing_by all_goals omega` | `M` is the first candidate measure the checker proves; see "Totality" |
+| one `while` loop | a helper `f.loop` that calls itself with the next values, and `f` calling it with the first ones | first step: assignments before and inside the loop, a `return` after it; see "Totality" |
 
 Refused, each with a message saying why: floats (Lean's `Float` is not the
 real numbers, and proofs about it are hard), strings, lists, `print`,
-globals, `while` and `for` (see "Totality" below), functions that call each
+globals, `for`, `while` beyond the first step (see "Totality" below), functions that call each
 other in a circle, and a function that calls itself with the same values
 every time. A function using any of
 them is not translated at all; there is no partial translation.
@@ -259,6 +260,24 @@ proof (`rfl` and `decide` fail on `fact 3 = 6`; `#eval` runs it), and
 The goal's context lists the parameters as Lean does (measured): those
 every call passes unchanged come first, and only if the body uses them
 otherwise; then the ones the calls change, in order.
+
+**While loops (BUILT 2026-12-14).** A function with one `while` loop at
+its top becomes two definitions: `f.loop`, whose parameters are the
+function's parameters then its locals, tests the condition and either
+calls itself with the next values or gives the result; and `f`, which
+calls it with the first values. The assignments are folded into the
+calls' arguments (`sum_to.loop n (total + i) (i + 1)`), in the order
+Python runs them, because with `let` Lean's termination goal shows
+let-bound copies (`total✝`, `total : Int := ...`, measured). The measure
+comes from the same candidates as recursion, over the variables the loop
+changes, so `while i < n: i = i + 1` gets `(n - i).toNat`, and
+`while i != n` is refused by Lean: i can start above n, where Python
+loops forever. A proof about a loop is a proof about its helper, by
+`fun_induction`: the induction hypothesis is the loop invariant
+(tests/lean/loops.proofs.lean). The first step leaves out `if`, `break`
+and `return` inside the loop, code after it other than `return`, more than
+one loop, and `for`; a variable first given a value inside the loop is
+refused (Python can't use it if the loop never runs).
 
 **Induction (BUILT 2026-12-13).** `fun_induction f n` (measured in Lean
 4.36.0): one case per branch of `f`'s `if` tree, `case1`, `case2`, ...,

@@ -60,7 +60,13 @@ def lean_arg(v: int) -> str:
 def check(file: Path) -> int:
     source = file.read_text(encoding="utf-8")
     translation = p2w("lean", str(file))
-    names = [l.split()[1] for l in translation.splitlines() if l.startswith("def ")]
+    # A loop's helper (`sum_to.loop`) has no Python counterpart; the
+    # function that calls it does.
+    names = [
+        l.split()[1]
+        for l in translation.splitlines()
+        if l.startswith("def ") and "." not in l.split()[1]
+    ]
     refused = [l for l in translation.splitlines() if l.startswith("-- not translated")]
     if not names:
         print(f"{file.name}: nothing translated")
