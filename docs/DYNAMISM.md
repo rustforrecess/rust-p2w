@@ -145,8 +145,9 @@ own:
   running: 360 numbers".
 - **The smallest blue step runs no code at all**: facts the compiler
   already has (a call's source text, line, enclosing function) handed to a
-  standard-library function at its call. Contracts use it first
-  (docs/CONTRACTS.md, "Call-site facts").
+  standard-library function at its call. The contract rewrite does this
+  (docs/CONTRACTS.md, "Call-site facts"); a general form waits for a
+  second use.
 
 ## 3. Closed-world resolution
 
