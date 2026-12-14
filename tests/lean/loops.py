@@ -26,3 +26,48 @@ def threes_between(a: int, b: int) -> int:
         a = a + 3
         count = count + 1
     return count
+
+
+def first_square_over(n: int, limit: int) -> int:
+    i = 0
+    while i < n:
+        if i * i > limit:
+            return i
+        i = i + 1
+    return -1
+
+
+def sum_skip_threes(n: int) -> int:
+    total = 0
+    i = 0
+    while i < n:
+        i = i + 1
+        if i % 3 == 0:
+            continue
+        total = total + i
+    return total
+
+
+def first_six_mod_seven(n: int) -> int:
+    i = 0
+    found = 0
+    while i < n:
+        if i % 7 == 6:
+            found = i
+            break
+        i = i + 1
+    return found
+
+
+def sum_to_inclusive(n: int) -> int:
+    total = 0
+    for i in range(1, n + 1):
+        total = total + i
+    return total
+
+
+def countdown_by_twos(n: int) -> int:
+    count = 0
+    for i in range(n, 0, -2):
+        count = count + 1
+    return count

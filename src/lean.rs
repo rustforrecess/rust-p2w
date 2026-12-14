@@ -145,6 +145,27 @@ pub fn to_lean(source: &str) -> Result<LeanTranslation, CompileError> {
     })
 }
 
+/// What a loop's paths need: the helper's name, its variables in order,
+/// the value after the loop (for `break`), and a `for` loop's counter and
+/// step.
+struct LoopStep {
+    helper: String,
+    state: Vec<String>,
+    result: Expr,
+    counter: Option<(String, i64)>,
+}
+
+/// `x = e` or `x: int = e`, as (name, value).
+fn assignment(s: &Stmt) -> Option<(String, Expr)> {
+    match &s.kind {
+        StmtKind::Assign(n, e) => Some((n.clone(), e.clone())),
+        StmtKind::AnnAssign { name, ann, value } if is_int(Some(ann)) => {
+            Some((name.clone(), value.clone()))
+        }
+        _ => None,
+    }
+}
+
 /// Candidate measures for a recursive function, as Lean text, in the order
 /// tried: each parameter some recursive call changes (passes something
 /// other than the parameter itself, or the body reassigns), as `p.toNat`;
@@ -343,7 +364,7 @@ impl Translator<'_> {
         let body_stmts = body;
         let loops = body
             .iter()
-            .filter(|s| matches!(s.kind, StmtKind::While { .. }))
+            .filter(|s| matches!(s.kind, StmtKind::While { .. } | StmtKind::For { .. }))
             .count();
         let mut all_loops = 0;
         crate::roles::for_each_stmt(body, &mut |s| {
@@ -357,7 +378,8 @@ impl Translator<'_> {
         if all_loops > 0 {
             if loops != 1 || all_loops != 1 {
                 return Err(
-                    "one `while` loop, at the top of the function, is the first step for loops"
+                    "one loop (`while`, or `for` over `range`), at the top of the function, \
+                     is the first step for loops"
                         .to_string(),
                 );
             }
@@ -399,30 +421,21 @@ impl Translator<'_> {
         Ok(out)
     }
 
-    /// A function with one `while` loop (docs/VERIFY.md, "Totality"): the
-    /// loop becomes a helper, `f.loop`, that calls itself with the next
-    /// values of the variables, and `f` calls it with their first values.
-    /// The assignments are folded into those calls' arguments, which keeps
-    /// the helper's termination goal free of `let` (measured: Lean shows
-    /// let-bound copies otherwise). The first step: assignments before the
-    /// loop and inside it, and only a `return` after it.
+    /// A function with one loop (docs/VERIFY.md, "Totality"): `while c:`,
+    /// or `for i in range(a, b, k)` with `k` a number. The loop becomes a
+    /// helper, `f.loop`, that tests the condition and runs the body as
+    /// paths: each ends in a call of itself with that path's next values
+    /// (the body's end, `continue`), or in a value (`return e`, or `break`,
+    /// which gives what the code after the loop would). `f` calls it with
+    /// the first values. Assignments are folded into the values, never
+    /// `let`, which keeps the helper's termination goal plain (measured:
+    /// Lean shows let-bound copies otherwise). Before the loop only
+    /// assignments; after it only a `return`.
     fn loop_def(&mut self, name: &str, params: &[String], body: &[Stmt]) -> Result<String, String> {
         let at = body
             .iter()
-            .position(|s| matches!(s.kind, StmtKind::While { .. }))
+            .position(|s| matches!(s.kind, StmtKind::While { .. } | StmtKind::For { .. }))
             .unwrap_or(0);
-        let StmtKind::While { cond, body: lbody } = &body[at].kind else {
-            unreachable!("found above")
-        };
-        let assignment = |s: &Stmt| -> Option<(String, Expr)> {
-            match &s.kind {
-                StmtKind::Assign(n, e) => Some((n.clone(), e.clone())),
-                StmtKind::AnnAssign { name, ann, value } if is_int(Some(ann)) => {
-                    Some((name.clone(), value.clone()))
-                }
-                _ => None,
-            }
-        };
         let quiet = |s: &Stmt| {
             matches!(s.kind, StmtKind::Pass)
                 || matches!(&s.kind, StmtKind::Expr(e) if matches!(e.kind, ExprKind::Str(_)))
@@ -434,17 +447,10 @@ impl Translator<'_> {
                 s.line
             ))?);
         }
-        let mut each: Vec<(String, Expr)> = Vec::new();
-        for s in lbody.iter().filter(|s| !quiet(s)) {
-            each.push(assignment(s).ok_or(format!(
-                "line {}: inside the loop, only assignments are in the first step for loops",
-                s.line
-            ))?);
-        }
         let after: Vec<&Stmt> = body[at + 1..].iter().filter(|s| !quiet(s)).collect();
         let result = match after.as_slice() {
             [s] => match &s.kind {
-                StmtKind::Return(Some(e)) => e,
+                StmtKind::Return(Some(e)) => e.clone(),
                 _ => {
                     return Err(format!(
                         "line {}: after the loop, only a `return` is in the first step",
@@ -460,6 +466,84 @@ impl Translator<'_> {
                 ));
             }
         };
+        let mut assigned: Vec<String> = Vec::new();
+        let (lbody, test, counter) = match &body[at].kind {
+            StmtKind::While { cond, body: lbody } => (lbody, Ok(cond.clone()), None),
+            StmtKind::For {
+                var,
+                start,
+                end,
+                step,
+                body: lbody,
+                ..
+            } => {
+                let k = match &step.kind {
+                    ExprKind::Int(n) => *n,
+                    ExprKind::Unary(UnOp::Neg, x) => match x.kind {
+                        ExprKind::Int(n) => -n,
+                        _ => 0,
+                    },
+                    _ => 0,
+                };
+                if k == 0 {
+                    return Err(format!(
+                        "line {}: the step of `range` is a number written in the code, other than 0, in the first step",
+                        body[at].line
+                    ));
+                }
+                crate::roles::for_each_stmt(lbody, &mut |st| {
+                    if let Some((n, _)) = assignment(st) {
+                        assigned.push(n);
+                    }
+                });
+                if assigned.contains(var) {
+                    return Err(format!(
+                        "`{var}` is changed inside the loop; `range` would carry on from its own next value, so leave `{var}` to the loop"
+                    ));
+                }
+                let mut ends: Vec<String> = Vec::new();
+                crate::roles::for_each_expr(
+                    std::slice::from_ref(&Stmt {
+                        kind: StmtKind::Return(Some(end.clone())),
+                        line: 0,
+                        span: (0, 0),
+                    }),
+                    &mut |e| {
+                        if let ExprKind::Name(n) = &e.kind {
+                            ends.push(n.clone());
+                        }
+                    },
+                );
+                if let Some(n) = ends.iter().find(|n| assigned.contains(n)) {
+                    return Err(format!(
+                        "`{n}` is changed inside the loop, but `range` reads its end once, before the loop starts; use another variable inside"
+                    ));
+                }
+                let mut uses = Vec::new();
+                crate::roles::for_each_expr(std::slice::from_ref(after[0]), &mut |e| {
+                    if let ExprKind::Name(n) = &e.kind {
+                        uses.push(n.clone());
+                    }
+                });
+                if uses.contains(var) {
+                    return Err(format!(
+                        "`{var}` is used after the loop; Python leaves it at the last value (or unset, if the range was empty), so keep the value you need in another variable"
+                    ));
+                }
+                before.push((var.clone(), start.clone()));
+                (
+                    lbody,
+                    Err((var.clone(), end.clone(), k)),
+                    Some((var.clone(), k)),
+                )
+            }
+            _ => unreachable!("found above"),
+        };
+        crate::roles::for_each_stmt(lbody, &mut |st| {
+            if let Some((n, _)) = assignment(st) {
+                assigned.push(n);
+            }
+        });
         // The loop's variables: the parameters, then each local in the order
         // it first gets a value. Each must have one before the loop: Python
         // can't use it after a loop that never ran.
@@ -469,7 +553,7 @@ impl Translator<'_> {
                 state.push(n.clone());
             }
         }
-        for (n, _) in &each {
+        for n in &assigned {
             if !state.contains(n) {
                 return Err(format!(
                     "`{n}` first gets a value inside the loop; give it one before the loop, \
@@ -478,31 +562,31 @@ impl Translator<'_> {
             }
         }
         let helper = format!("{}.loop", ident(name));
-        let args = |t: &Self| -> String {
-            state
-                .iter()
-                .map(|v| {
-                    let (text, prec) = t.inline.get(v).cloned().unwrap_or((ident(v), P_ATOM));
-                    format!(" {}", wrap(text, prec, P_ATOM))
-                })
-                .collect()
+        let step = LoopStep {
+            helper: helper.clone(),
+            state: state.clone(),
+            result: result.clone(),
+            counter: counter.clone(),
         };
-        // The helper: test, one step, call again; or the result.
+        // The helper: test, then the body's paths; or the result.
         self.inline.clear();
-        let test = self.prop(cond)?;
-        for (n, e) in &each {
-            let v = self.term(e)?;
-            self.inline.insert(n.clone(), v);
-        }
-        let next = args(self);
+        let test = match test {
+            Ok(cond) => self.prop(&cond)?,
+            Err((var, end, k)) => {
+                let (e, ep) = self.term(&end)?;
+                let op = if k > 0 { "<" } else { ">" };
+                format!("{} {op} {}", ident(&var), wrap(e, ep, P_CMP + 1))
+            }
+        };
+        let paths = self.loop_paths(lbody, 4, &step)?;
         self.inline.clear();
-        let done = self.term(result)?.0;
+        let done = self.term(&result)?.0;
         // The outer function: the variables' first values.
         for (n, e) in &before {
             let v = self.term(e)?;
             self.inline.insert(n.clone(), v);
         }
-        let first = args(self);
+        let first = self.state_args(&state);
         self.inline.clear();
 
         let mut out = String::new();
@@ -518,11 +602,29 @@ impl Translator<'_> {
             )
         };
         out.push_str(&format!(
-            "def {helper} {} : Int :=\n  if {test} then\n    {helper}{next}\n  else\n    {done}\n",
+            "def {helper} {} : Int :=\n  if {test} then\n{paths}\n  else\n    {done}\n",
             typed(&state)
         ));
-        let changed: Vec<String> = each.iter().map(|(n, _)| n.clone()).collect();
-        let candidates = candidate_measures(&changed, &state);
+        let mut changed: Vec<String> = Vec::new();
+        if let Some((v, _)) = &counter {
+            changed.push(v.clone());
+        }
+        for n in &assigned {
+            if !changed.contains(n) {
+                changed.push(n.clone());
+            }
+        }
+        let mut candidates = Vec::new();
+        // A `for` loop counts towards its end: that gap first.
+        if let (Some((v, k)), StmtKind::For { end, .. }) = (&counter, &body[at].kind) {
+            let (e, ep) = self.term(end)?;
+            candidates.push(if *k > 0 {
+                format!("({} - {}).toNat", wrap(e, ep, P_ADD), ident(v))
+            } else {
+                format!("({} - {}).toNat", ident(v), wrap(e, ep, P_ADD + 1))
+            });
+        }
+        candidates.extend(candidate_measures(&changed, &state));
         let first_candidate = candidates
             .first()
             .cloned()
@@ -543,6 +645,119 @@ impl Translator<'_> {
             ident(name)
         ));
         Ok(text)
+    }
+
+    /// The loop's variables as call arguments, each the expression it stands
+    /// for now.
+    fn state_args(&self, state: &[String]) -> String {
+        state
+            .iter()
+            .map(|v| {
+                let (text, prec) = self.inline.get(v).cloned().unwrap_or((ident(v), P_ATOM));
+                format!(" {}", wrap(text, prec, P_ATOM))
+            })
+            .collect()
+    }
+
+    /// One pass of a loop's body, as paths, indented by `ind`. Each path
+    /// keeps its own meaning of the names (`inline`), so a condition or a
+    /// call sees the values as Python would at that point.
+    fn loop_paths(
+        &mut self,
+        stmts: &[Stmt],
+        ind: usize,
+        step: &LoopStep,
+    ) -> Result<String, String> {
+        let pad = " ".repeat(ind);
+        let mut i = 0;
+        while let Some(s) = stmts.get(i) {
+            match &s.kind {
+                StmtKind::Pass => {}
+                StmtKind::Expr(e) if matches!(e.kind, ExprKind::Str(_)) => {}
+                StmtKind::Assign(..) | StmtKind::AnnAssign { .. } => {
+                    let (n, e) =
+                        assignment(s).ok_or(format!("line {}: isn't annotated `int`", s.line))?;
+                    let v = self.term(&e)?;
+                    self.inline.insert(n, v);
+                }
+                StmtKind::Return(Some(e)) => return Ok(format!("{pad}{}", self.term(e)?.0)),
+                StmtKind::Break => return Ok(format!("{pad}{}", self.term(&step.result)?.0)),
+                StmtKind::Continue => return Ok(format!("{pad}{}", self.next_call(step))),
+                StmtKind::If {
+                    cond,
+                    body,
+                    elifs,
+                    else_body,
+                } => {
+                    let rest = &stmts[i + 1..];
+                    let then =
+                        |b: &[Stmt]| -> Vec<Stmt> { b.iter().chain(rest).cloned().collect() };
+                    let mut branches: Vec<(&Expr, Vec<Stmt>)> = vec![(cond, then(body))];
+                    branches.extend(elifs.iter().map(|(c, b)| (c, then(b))));
+                    let other = match else_body {
+                        Some(b) => then(b),
+                        None => rest.to_vec(),
+                    };
+                    let saved = self.inline.clone();
+                    let mut out = String::new();
+                    for (k, (c, b)) in branches.iter().enumerate() {
+                        self.inline = saved.clone();
+                        let c = self.prop(c)?;
+                        let b = self.loop_paths(b, ind + 2, step)?;
+                        let lead = if k == 0 {
+                            pad.clone()
+                        } else {
+                            format!("\n{pad}else ")
+                        };
+                        out.push_str(&format!("{lead}if {c} then\n{b}"));
+                    }
+                    self.inline = saved.clone();
+                    let last = self.loop_paths(&other, ind + 2, step)?;
+                    self.inline = saved;
+                    out.push_str(&format!("\n{pad}else\n{last}"));
+                    return Ok(out);
+                }
+                StmtKind::Return(None) => {
+                    return Err(format!(
+                        "line {}: a bare `return` gives None, not a whole number",
+                        s.line
+                    ));
+                }
+                other => {
+                    return Err(format!(
+                        "line {}: {} inside the loop isn't in the first step",
+                        s.line,
+                        describe_stmt(other)
+                    ));
+                }
+            }
+            i += 1;
+        }
+        Ok(format!("{pad}{}", self.next_call(step)))
+    }
+
+    /// The helper called with the current values; a `for` loop's counter
+    /// moves on by its step.
+    fn next_call(&self, step: &LoopStep) -> String {
+        let mut t = self.inline.clone();
+        if let Some((v, k)) = &step.counter {
+            let (text, prec) = t.get(v).cloned().unwrap_or((ident(v), P_ATOM));
+            let moved = if *k > 0 {
+                format!("{} + {k}", wrap(text, prec, P_ADD))
+            } else {
+                format!("{} - {}", wrap(text, prec, P_ADD), -k)
+            };
+            t.insert(v.clone(), (moved, P_ADD));
+        }
+        let args: String = step
+            .state
+            .iter()
+            .map(|v| {
+                let (text, prec) = t.get(v).cloned().unwrap_or((ident(v), P_ATOM));
+                format!(" {}", wrap(text, prec, P_ATOM))
+            })
+            .collect();
+        format!("{}{args}", step.helper)
     }
 
     /// A block as a Lean term, indented by `ind`. Every path must return.
@@ -974,15 +1189,38 @@ mod tests {
         let t = lean(
             "def a(n: int) -> int:\n    i = 0\n    while i < n:\n        if i > 5:\n            return i\n        i = i + 1\n    return i\n\ndef b(n: int) -> int:\n    while n > 0:\n        k = n\n        n = n - 1\n    return n\n",
         );
+        // `a` has an `if` inside its loop, which is a path now; `b` gives
+        // `k` its first value inside the loop, which is refused.
+        assert_eq!(t.translated, ["a"], "{:?}", t.refused);
         assert!(
-            t.refused[0].2.contains("inside the loop, only assignments"),
+            t.refused[0]
+                .2
+                .contains("`k` first gets a value inside the loop"),
             "{:?}",
             t.refused
         );
+    }
+
+    /// Inside a loop, each path ends in the next call (the end, `continue`)
+    /// or a value (`return`, `break`); a `for` over `range` steps its
+    /// counter and measures the gap to its end.
+    #[test]
+    fn loop_bodies_are_paths_and_range_loops_count() {
+        let t = lean(
+            "def skip(n: int) -> int:\n    total = 0\n    i = 0\n    while i < n:\n        i = i + 1\n        if i % 3 == 0:\n            continue\n        total = total + i\n    return total\n\ndef upto(n: int) -> int:\n    total = 0\n    for i in range(1, n + 1):\n        total = total + i\n    return total\n\ndef bad(n: int) -> int:\n    total = 0\n    for i in range(n):\n        i = i + 1\n    return total\n",
+        );
         assert!(
-            t.refused[1]
-                .2
-                .contains("`k` first gets a value inside the loop"),
+            t.lean.contains("    if (i + 1) % 3 = 0 then\n      skip.loop n total (i + 1)\n    else\n      skip.loop n (total + (i + 1)) (i + 1)\n"),
+            "{}",
+            t.lean
+        );
+        assert!(
+            t.lean.contains("  if i < n + 1 then\n    upto.loop n (total + i) (i + 1)\n  else\n    total\ntermination_by (n + 1 - i).toNat"),
+            "{}",
+            t.lean
+        );
+        assert!(
+            t.refused[0].2.contains("`i` is changed inside the loop"),
             "{:?}",
             t.refused
         );
