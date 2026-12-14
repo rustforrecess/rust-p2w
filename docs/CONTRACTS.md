@@ -14,9 +14,10 @@ each time round a loop (`invariant`), and what shrinks until the loop ends
 every p2w surface, with the same error, so a student **tests** a contract
 before proving it. The Lean translator turns each into the matching part
 of a proof (docs/VERIFY.md): the hypotheses and goal of a theorem, the
-induction hypothesis, the termination measure. One vocabulary, from the
-first `assert`-like line a student writes to the proof that their code is
-right.
+induction hypothesis, the termination measure. A fifth, `implies(a, b)`, is
+the one logical operator Python lacks (see "Notation"). One vocabulary,
+from the first `assert`-like line a student writes to the proof that
+their code is right.
 
 ## Why
 
@@ -83,6 +84,36 @@ would then run a program that p2w stops, breaking the oracle); a `result`
 name (Python has none, and inventing one is a new keyword in all but
 name); conditions as strings (needs `eval`, which the bright line rules
 out).
+
+## Notation: written as Python, read as logic, checked as Lean
+
+The conditions are Python expressions, not Lean or first-order logic
+written in Python. Written as Lean (`∀ i, i < n → ...`), a contract could
+not run: CPython can't evaluate it, so there would be no checking while
+running, and reading it from a string would need `eval`, which the bright
+line rules out (SUBSET_POLICY.md). The logic is a view, not a second
+language: one source, three readings.
+
+- **Read as logic.** The IDE's Math view (docs/SET_NOTATION_SPEC.md in
+  acornstem-ide, "Notation views") already shows `and`/`or`/`not` as
+  `∧ ∨ ¬` and `<=` as `≤`. It shows contracts the same way:
+  `requires(n >= 0 and m > n)` reads `requires n ≥ 0 ∧ m > n`. The stored
+  text stays Python, so it still runs and still pastes into CPython.
+- **Quantifiers are `all` and `any` over a range**, which Python already
+  has and runs (measured 2026-12-14: p2w compiles both with a generator,
+  over `range` and over a list). `all(xs[i] >= 0 for i in range(n))` is
+  for all i below n, shown `∀ i < n: xs[i] ≥ 0` and translated to
+  `∀ i, 0 ≤ i ∧ i < n → ...`; `any(...)` is there exists, `∃`. Only
+  bounded ones: a quantifier over every whole number can't be checked by
+  running, so it is outside this vocabulary.
+- **Implication is `implies(a, b)`**, the one thing Python has no
+  operator for (`not a or b` hides the meaning). It is a fifth function in
+  `contracts`, runs as `not a or b`, shows as `a → b`, and translates to
+  Lean's `→`.
+
+What a student learns is the vocabulary of first-order logic (∧ ∨ ¬ → ∀ ∃)
+on their own code, the same symbols Lean prints in its goals, without a
+second syntax to write.
 
 ## Checked while running
 
@@ -156,7 +187,7 @@ decorator on a spliced module function keeps `capabilities()` exact.
 Each step's gate is a run, not a review.
 
 1. **`stdlib/contracts.py` and runtime checking** on every surface: the
-   four calls, the `ensures` decorator, the messages. Gate: CPython and
+   four calls and `implies`, the `ensures` decorator, the messages. Gate: CPython and
    p2w raise the same error on the same programs (backend_diff,
    native_run, the step debugger).
 2. **`decreases` in the translator**, replacing the search when present.
@@ -172,8 +203,8 @@ Each step's gate is a run, not a review.
 ## Not in scope
 
 Contracts about objects, lists or strings until those types are in the
-Lean subset; quantifiers inside contracts (`for all i`); proving contracts
-on the board.
+Lean subset; quantifiers over unbounded ranges (they can't be checked by
+running); proving contracts on the board.
 
 ## Prior art
 
