@@ -911,7 +911,13 @@ fn lower_every(program: &mut [Stmt]) -> Result<(), CompileError> {
     err.map_or(Ok(()), Err)
 }
 
-pub fn hoist_nested_functions(mut program: Vec<Stmt>) -> Result<Vec<Stmt>, CompileError> {
+pub fn hoist_nested_functions(
+    mut program: Vec<Stmt>,
+    source: &str,
+) -> Result<Vec<Stmt>, CompileError> {
+    // Contracts first: their import is consumed before modules are spliced
+    // (docs/CONTRACTS.md).
+    crate::contracts::lower(&mut program, source)?;
     drop_docstrings(&mut program);
     crate::modules::lower_import_aliases(&mut program)?;
     crate::modules::lower_modules(&mut program)?;
@@ -975,7 +981,7 @@ mod tests {
     fn hoist(src: &str) -> Result<Vec<Stmt>, String> {
         let toks = lexer::lex(src).unwrap();
         let stmts = parser::parse(&toks).unwrap();
-        hoist_nested_functions(stmts).map_err(|e| e.message)
+        hoist_nested_functions(stmts, src).map_err(|e| e.message)
     }
 
     /// Every top-level def, as (name, params) — and no nested defs survive.

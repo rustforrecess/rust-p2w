@@ -504,7 +504,7 @@ impl Stepper {
         // Same closure conversion the compiler runs, so nested functions (and
         // their captures) behave identically here and under Run. The pass keeps
         // statement order, so stepping is unchanged for everything else.
-        let mut program = crate::hoist::hoist_nested_functions(program)?;
+        let mut program = crate::hoist::hoist_nested_functions(program, source)?;
         crate::fnval::resolve(&mut program)?; // same first-class-function desugar Run gets
         crate::check::gate(&program)?; // Step refuses what Run refuses
         let mut s = Stepper {
@@ -2592,7 +2592,7 @@ impl Vm {
         let program = crate::parser::parse(&tokens)?;
         // Closure-convert like the compiler, so a nested function that captures
         // steps the same way it Runs (and a bad capture errors identically).
-        let mut program = crate::hoist::hoist_nested_functions(program)?;
+        let mut program = crate::hoist::hoist_nested_functions(program, source)?;
         crate::fnval::resolve(&mut program)?; // same first-class-function desugar Run gets
         crate::check::gate(&program)?; // Step refuses what Run refuses
         let attr_sets = crate::attrs::slot_layouts(&program)
@@ -8112,6 +8112,29 @@ mod tests {
         assert_eq!(vm.watch_hit().unwrap().2, "0");
         vm.run(&[]);
         assert_eq!(vm.watch_hit().unwrap().2, "1");
+    }
+
+    /// Contracts (docs/CONTRACTS.md) stop the debugger with CPython's
+    /// AssertionError and message, as they stop Run: the front end rewrote
+    /// them before either saw the program.
+    #[test]
+    fn contracts_stop_both_steppers_with_cpythons_message() {
+        let src = "from contracts import requires, invariant\n\n\ndef total(n: int) -> int:\n    requires(n >= 0)\n    t = 0\n    i = 0\n    while i < n:\n        invariant(t >= i)\n        t = t + i - 3\n        i = i + 1\n    return t\n\n\nprint(total(5))\n";
+        let want = "the loop on line 8 should keep t >= i, but t = -3, i = 1 (line 9).";
+        let mut s = Stepper::new(src).expect("parse");
+        while s.is_paused() {
+            s.step();
+        }
+        assert!(
+            matches!(s.status(), Status::Error { message, .. } if message.contains(want)),
+            "{:?}",
+            s.status()
+        );
+        let (_, status) = run_vm_to_end(src);
+        assert!(
+            matches!(&status, Status::Error { message, .. } if message.contains(want)),
+            "{status:?}"
+        );
     }
 
     fn run_vm_to_end(src: &str) -> (String, Status) {

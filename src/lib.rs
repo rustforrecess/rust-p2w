@@ -34,6 +34,7 @@ mod check;
 mod codegen;
 pub mod codes;
 mod component;
+mod contracts;
 mod crmath;
 mod debug;
 mod decimal;
@@ -99,7 +100,7 @@ pub fn compile_to_wat(source: &str) -> Result<String, String> {
 pub fn try_compile(source: &str) -> Result<String, CompileError> {
     let tokens = lexer::lex(source)?;
     let stmts = parser::parse(&tokens)?;
-    let mut stmts = hoist::hoist_nested_functions(stmts)?;
+    let mut stmts = hoist::hoist_nested_functions(stmts, source)?;
     // First-class functions (monomorphic case): resolves and desugars away
     // before either backend sees the AST, so neither needs to know it exists.
     fnval::resolve(&mut stmts)?;
@@ -190,7 +191,7 @@ pub fn capabilities(wat: &str) -> Vec<String> {
 pub fn compile_to_llvm_ir(source: &str) -> Result<String, String> {
     let tokens = lexer::lex(source).map_err(|e| e.to_string())?;
     let stmts = parser::parse(&tokens).map_err(|e| e.to_string())?;
-    let mut stmts = hoist::hoist_nested_functions(stmts).map_err(|e| e.to_string())?;
+    let mut stmts = hoist::hoist_nested_functions(stmts, source).map_err(|e| e.to_string())?;
     fnval::resolve(&mut stmts).map_err(|e| e.to_string())?;
     check::gate(&stmts).map_err(|e| e.to_string())?;
     // Run the WASM generator as a CHECKER first, discarding its output. The
@@ -336,7 +337,7 @@ pub fn type_findings(source: &str) -> Vec<TypeFinding> {
         return Vec::new();
     };
     let (stmts, _) = parser::parse_recovering(&toks);
-    let Ok(stmts) = hoist::hoist_nested_functions(stmts) else {
+    let Ok(stmts) = hoist::hoist_nested_functions(stmts, source) else {
         return Vec::new();
     };
     check::type_findings(&stmts)

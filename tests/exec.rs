@@ -1210,6 +1210,57 @@ fn index_and_key_errors() {
     );
 }
 
+/// Contracts (docs/CONTRACTS.md): a failing `requires` or `invariant` stops
+/// the program with CPython's AssertionError and message, built from the
+/// student's own text, the function or loop, the line and the values.
+/// Every expected line is what CPython 3.12 prints with stdlib/ on its path.
+#[test]
+fn contracts_fail_with_cpythons_message() {
+    for (src, want) in [
+        (
+            "from contracts import requires, invariant, implies\n\n\ndef half(n: int) -> int:\n    requires(n >= 0)\n    return n // 2\n\n\nprint(half(8))\nprint(half(-3))\n",
+            "4\n\nAssertionError: `half` needs n >= 0, but was called with n = -3 (line 5).\n",
+        ),
+        (
+            "from contracts import requires, invariant, implies\n\n\ndef span(lo: int, hi: int) -> int:\n    requires(lo <= hi and abs(lo) < 100)\n    return hi - lo\n\n\nprint(span(2, 9))\nprint(span(9,  2))\n",
+            "7\n\nAssertionError: `span` needs lo <= hi and abs(lo) < 100, but was called with lo = 9, hi = 2 (line 5).\n",
+        ),
+        (
+            "from contracts import requires, invariant, implies\n\n\ndef total(n: int) -> int:\n    t = 0\n    i = 0\n    while i < n:\n        invariant(t >= i)\n        t = t + i - 3\n        i = i + 1\n    return t\n\n\nprint(total(5))\n",
+            "\nAssertionError: the loop on line 7 should keep t >= i, but t = -3, i = 1 (line 8).\n",
+        ),
+        (
+            "from contracts import requires, invariant, implies\n\n\ndef walk(n: int) -> int:\n    s = 10\n    for k in range(n):\n        invariant(s > 0)\n        s = s - k\n    return s\n\n\nprint(walk(9))\n",
+            "\nAssertionError: the loop on line 6 should keep s > 0, but s = 0 (line 7).\n",
+        ),
+        (
+            "from contracts import requires, invariant, implies\n\n\ndef f(n: int, m: int) -> int:\n    requires(implies(n > 0, m > 0))\n    return n + m\n\n\nprint(f(-1, -5))\nprint(f(2, -5))\n",
+            "-6\n\nAssertionError: `f` needs implies(n > 0, m > 0), but was called with n = 2, m = -5 (line 5).\n",
+        ),
+        (
+            "from contracts import requires, invariant, implies\n\n\ndef g(a: int, b: int) -> int:\n    requires(all(x >= 0 for x in [a, b]))\n    return a + b\n\n\nprint(g(1, 2))\nprint(g(1, -2))\n",
+            "3\n\nAssertionError: `g` needs all(x >= 0 for x in [a, b]), but was called with a = 1, b = -2 (line 5).\n",
+        ),
+        (
+            "import contracts as c\n\n\ndef h(n: int) -> int:\n    c.requires(n != 7)\n    return n\n\n\nprint(h(3))\nprint(h(7))\n",
+            "3\n\nAssertionError: `h` needs n != 7, but was called with n = 7 (line 5).\n",
+        ),
+        (
+            "from contracts import requires as need\n\n\ndef h(n: int) -> int:\n    need(n < 10)\n    return n\n\n\nprint(h(3))\nprint(h(12))\n",
+            "3\n\nAssertionError: `h` needs n < 10, but was called with n = 12 (line 5).\n",
+        ),
+    ] {
+        assert_eq!(run_expect_error(src), want, "program:\n{src}");
+    }
+    // All of them holding: nothing to see.
+    assert_eq!(
+        run(
+            "from contracts import requires, invariant, implies\n\n\ndef ok(n: int) -> int:\n    requires(n >= 0)\n    t = 0\n    i = 0\n    while i < n:\n        invariant(t >= 0)\n        invariant(implies(i > 0, t > 0))\n        t = t + i + 1\n        i = i + 1\n    return t\n\n\nprint(ok(4), ok(0))\n"
+        ),
+        "10 0\n"
+    );
+}
+
 /// `raise`: the program stops, printing the last line of CPython's
 /// traceback, `Class: message`. CPython prints `str()` of the argument
 /// (`repr()` for KeyError) and no colon when that is empty. Every expected

@@ -1,6 +1,8 @@
 # Contracts: what a function needs, promises, and why its loops end — proposal
 
-**Status (2026-12-14): PROPOSAL, nothing built.** Facts about p2w below were
+**Status (2026-12-14): step 1 partly built: `requires`, `invariant` and
+`implies` are checked while running, on every surface, with CPython's
+AssertionError and message; `ensures` and `decreases` are not built yet.** Facts about p2w below were
 checked by running it; facts about Lean were measured in 4.36.0 for
 docs/VERIFY.md, and the ones this proposal still needs are listed under
 "Measure first".
@@ -242,6 +244,10 @@ Before building each part, in Lean 4.36.0, by running it:
    the helper, or a subtype), and what each makes the goals look like.
 3. The theorem shapes above, with `fun_induction`, on the existing loop
    corpus.
+
+Measured (2026-12-14): p2w accepts a lambda only as `name = lambda ...`, so
+`@ensures(lambda n, result: ...)` needs lambdas as arguments first (the
+parser lifts them to a `def`, as it does for an assigned lambda).
 
 And in p2w: the cost of the runtime checks on a board, and that accepting
 the table's decorators keeps `capabilities()` exact. And for the

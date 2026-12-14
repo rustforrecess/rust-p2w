@@ -1457,7 +1457,7 @@ mod tests {
     fn findings(src: &str) -> Vec<TypeFinding> {
         let toks = crate::lexer::lex(src).expect("lex");
         let stmts = crate::parser::parse(&toks).expect("parse");
-        let stmts = crate::hoist::hoist_nested_functions(stmts).expect("hoist");
+        let stmts = crate::hoist::hoist_nested_functions(stmts, src).expect("hoist");
         type_findings(&stmts)
     }
 

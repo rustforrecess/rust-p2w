@@ -540,7 +540,8 @@ mod tests {
     fn run(src: &str) -> Result<Vec<Stmt>, String> {
         let toks = lexer::lex(src).unwrap();
         let stmts = parser::parse(&toks).unwrap();
-        let mut stmts = crate::hoist::hoist_nested_functions(stmts).map_err(|e| e.to_string())?;
+        let mut stmts =
+            crate::hoist::hoist_nested_functions(stmts, src).map_err(|e| e.to_string())?;
         resolve(&mut stmts).map_err(|e| e.to_string())?;
         Ok(stmts)
     }
