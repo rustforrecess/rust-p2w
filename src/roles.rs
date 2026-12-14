@@ -1066,7 +1066,7 @@ fn collect_writes(s: &Stmt, out: &mut BTreeSet<String>) {
 // ---- data-structure role detection ----
 
 /// Visit every statement (recursing into control-flow bodies).
-fn for_each_stmt(stmts: &[Stmt], f: &mut dyn FnMut(&Stmt)) {
+pub(crate) fn for_each_stmt(stmts: &[Stmt], f: &mut dyn FnMut(&Stmt)) {
     for s in stmts {
         f(s);
         match &s.kind {
@@ -1099,7 +1099,7 @@ fn for_each_stmt(stmts: &[Stmt], f: &mut dyn FnMut(&Stmt)) {
 }
 
 /// Visit every expression in the program (through statements and sub-exprs).
-fn for_each_expr(stmts: &[Stmt], f: &mut dyn FnMut(&Expr)) {
+pub(crate) fn for_each_expr(stmts: &[Stmt], f: &mut dyn FnMut(&Expr)) {
     for_each_stmt(stmts, &mut |s| match &s.kind {
         StmtKind::Expr(e) | StmtKind::Assign(_, e) | StmtKind::Return(Some(e)) => {
             for_each_subexpr(e, f)

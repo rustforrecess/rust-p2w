@@ -1,6 +1,6 @@
 # Proving p2w functions in Lean — proposal
 
-**Status (2026-12-13): steps 1-4 BUILT — the translator (`p2w lean`), the oracle harnesses, the checker (`p2w prove`), and the IDE's Prove panel; step 5 (lessons): the `clamp`, `days_in_year` and `division` exercises drafted, each page checked in real Lean; not yet in the lesson player.** Every Lean example and every
+**Status (2026-12-13): steps 1-4 BUILT — the translator (`p2w lean`), the oracle harnesses, the checker (`p2w prove`), and the IDE's Prove panel; step 5 (lessons): `clamp`, `days_in_year`, `division` and `recursion`, each page checked in real Lean, playable as acornstem lessons (explanations still drafts); recursion with a termination measure built (see "Totality").** Every Lean example and every
 fact about Lean below was checked by running it in Lean 4.36.0; every fact
 about p2w by running p2w; every fact about Python by running CPython.
 
@@ -71,10 +71,13 @@ state; the sequence of goal states is the proof, step by step.
 | `<`, `<=`, `>`, `>=`, `==`, `!=` | `<`, `≤`, `>`, `≥`, `=`, `≠` | |
 | `and`, `or`, `not` | `∧`, `∨`, `¬` | the theorem symbols, in code too: Lean also accepts `&&`, `\|\|`, `!` in an `if`, but one set is enough |
 | a call to another translated function | the same call | functions are translated in dependency order |
+| a function that calls itself | the same, then `termination_by p.toNat` and `decreasing_by all_goals omega` | `p` is the first parameter every recursive call changes; see "Totality" |
 
 Refused, each with a message saying why: floats (Lean's `Float` is not the
 real numbers, and proofs about it are hard), strings, lists, `print`,
-globals, `while` and `for` (see "Totality" below). A function using any of
+globals, `while` and `for` (see "Totality" below), functions that call each
+other in a circle, and a function that calls itself with the same values
+every time. A function using any of
 them is not translated at all; there is no partial translation.
 
 ### Faithfulness
@@ -233,6 +236,26 @@ So:
   measure the student names;
 - a loop that may not terminate is refused, with the reason.
 
+**Recursion (BUILT 2026-12-13).** Measured in Lean 4.36.0: `Int` has no
+structural recursion, so a recursive `def` without `termination_by` is
+refused. The translator writes the measure: `termination_by n.toNat`, the
+first parameter every recursive call changes, as a count with negatives
+counting as 0; then `decreasing_by all_goals omega` (`omega` alone proves
+only the first of two calls' goals, so Fibonacci fails without
+`all_goals`). Each call gives a goal, `(n - 1).toNat < n.toNat`, under the
+`if` conditions on the way to it. Whether it holds is Lean's to decide,
+which is the lesson: with `if n <= 0:` the factorial is accepted; with
+`if n == 0:` it is refused with the counterexample n = -1, exactly where
+Python stops with RecursionError; `count_down(n - step)` is refused for
+step = 0. A function whose calls change nothing is refused by the
+translator. Lean won't compute a definition accepted this way inside a
+proof (`rfl` and `decide` fail on `fact 3 = 6`; `#eval` runs it), and
+`unfold` opens one level, leaving the recursive call in the goal.
+
+Limit: the measure is always the first changed parameter. For
+`gcd(a, b)`, where the second goes down, Lean refuses; a measure the
+student names is the next step.
+
 ## Plan
 
 Each step's gate is a run, not a review.
@@ -284,6 +307,7 @@ Each step's gate is a run, not a review.
 
    Known limits, each a case where the checker refuses something Lean
    accepts: definitions that use `let` (`unfold` and `#eval` say so);
+   `#eval` of recursion nested more than 2000 calls deep;
    `exact` and `rfl` compare the two sides as written (or compute closed
    terms), where Lean also allows definitional unfolding; goals longer than
    Lean's 120-column line are not wrapped as Lean wraps them.
@@ -302,6 +326,9 @@ Each step's gate is a run, not a review.
    year divisible by 4 has 366 days" and its counterexample, 100; only two
    answers; a 366-day year is divisible by 4 (`unfold … at h`); the
    century rule, with `split`.
+   `recursion` (exercises drafted): `fact`; run it; the goal that shows its
+   measure goes down; the `n == 0` version refused with n = -1; `rfl`
+   can't compute `fact 3 = 6` though `#eval` can; the base case proved.
    `division` (exercises drafted): `halve` and `parity` (`// 2`, `% 2`,
    so Lean's `/` and `%`) and `floor_by` (`a // b`, so `Int.fdiv`): half
    and remainder of 7 and -7; they rebuild n; the remainder is 0 or 1 for

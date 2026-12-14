@@ -63,25 +63,21 @@ pub fn to_lean(source: &str) -> Result<LeanTranslation, CompileError> {
         };
         match t.def(s) {
             Ok(text) => {
-                done.insert(name, (text, t.calls, s.line));
+                let mut calls = t.calls;
+                calls.remove(&name);
+                done.insert(name, (text, calls, s.line));
             }
             Err(reason) => refused.push((name, s.line, reason)),
         }
     }
 
-    // A function is refused if anything it calls is; recursion waits for
-    // the termination step (docs/VERIFY.md, "Totality").
+    // A function is refused if anything it calls is. Calling itself is
+    // fine: `def` wrote its measure (docs/VERIFY.md, "Totality"), and the
+    // self-edge is left out of `calls`.
     loop {
         let mut out: Vec<(String, usize, String)> = Vec::new();
         for (name, (_, calls, line)) in &done {
-            if calls.contains(name) {
-                out.push((
-                    name.clone(),
-                    *line,
-                    "it calls itself: recursion needs a termination proof, which comes in a later step"
-                        .to_string(),
-                ));
-            } else if let Some(c) = calls.iter().find(|c| !done.contains_key(*c)) {
+            if let Some(c) = calls.iter().find(|c| !done.contains_key(*c)) {
                 out.push((
                     name.clone(),
                     *line,
@@ -120,7 +116,7 @@ pub fn to_lean(source: &str) -> Result<LeanTranslation, CompileError> {
                 refused.push((
                     n.clone(),
                     line,
-                    "it is part of a cycle of functions calling each other: recursion needs a termination proof, which comes in a later step".to_string(),
+                    "it is part of a cycle of functions calling each other, which comes in a later step (a function may call itself)".to_string(),
                 ));
                 done.remove(n);
             }
@@ -148,11 +144,40 @@ pub fn to_lean(source: &str) -> Result<LeanTranslation, CompileError> {
     })
 }
 
+/// The parameter whose `toNat` is the measure of a recursive function: the
+/// first that every recursive call changes (passes something other than
+/// the parameter itself), or one the body reassigns. Whether it really goes
+/// down is Lean's to decide; none at all means the calls never change.
+fn measure(name: &str, params: &[String], body: &[Stmt]) -> Option<String> {
+    let mut calls: Vec<Vec<Expr>> = Vec::new();
+    crate::roles::for_each_expr(body, &mut |e| {
+        if let ExprKind::Call(f, args) = &e.kind
+            && f == name
+        {
+            calls.push(args.clone());
+        }
+    });
+    let mut assigned: BTreeSet<String> = BTreeSet::new();
+    crate::roles::for_each_stmt(body, &mut |s| {
+        if let StmtKind::Assign(n, _) = &s.kind {
+            assigned.insert(n.clone());
+        }
+    });
+    params.iter().enumerate().find_map(|(i, p)| {
+        let changed = assigned.contains(p)
+            || calls.iter().all(
+                |args| !matches!(args.get(i).map(|a| &a.kind), Some(ExprKind::Name(n)) if n == p),
+            );
+        changed.then(|| p.clone())
+    })
+}
+
 const HEADER: &str = "\
 -- Translated from Python by p2w (docs/VERIFY.md).
 -- Integers: p2w's are 32-bit and stop with OverflowError outside
--- -2147483648..2147483647; Lean's Int is unbounded. A proof about these
--- definitions holds for every run that finishes.
+-- -2147483648..2147483647; Lean's Int is unbounded. Recursion: Python
+-- stops with RecursionError when calls nest too deep; Lean has no limit.
+-- A proof about these definitions holds for every run that finishes.
 
 ";
 
@@ -276,6 +301,7 @@ impl Translator<'_> {
         if !is_int(return_type.as_ref()) {
             return Err("its result isn't annotated `-> int`".to_string());
         }
+        let body_stmts = body;
         let body = self.block(body, 2)?;
         let mut out = String::new();
         for d in &self.divisors {
@@ -283,6 +309,7 @@ impl Translator<'_> {
                 "-- obligation: {d} ≠ 0 (Python raises ZeroDivisionError; Lean's Int.fdiv and Int.fmod give a value)\n"
             ));
         }
+        let python_params: &[String] = params;
         let params: Vec<String> = params.iter().map(|p| ident(p)).collect();
         let sig = if params.is_empty() {
             String::new()
@@ -290,6 +317,19 @@ impl Translator<'_> {
             format!(" ({} : Int)", params.join(" "))
         };
         out.push_str(&format!("def {}{sig} : Int :=\n{body}\n", ident(name)));
+        if self.calls.contains(name) {
+            let m = measure(name, python_params, body_stmts).ok_or(
+                "it calls itself with the same values every time, so it could never finish",
+            )?;
+            // Lean needs a measure that goes down at every recursive call
+            // (it has no structural recursion on Int; measured). `toNat`
+            // counts negatives as 0, so a call that can go below the base
+            // case is refused with a counterexample (`n == 0` for n = -1).
+            out.push_str(&format!(
+                "termination_by {}.toNat\ndecreasing_by all_goals omega\n",
+                ident(&m)
+            ));
+        }
         Ok(out)
     }
 
@@ -649,10 +689,35 @@ mod tests {
         );
     }
 
+    /// docs/VERIFY.md, "Totality": a function calling itself gets a measure,
+    /// the first parameter its calls change, and Lean decides whether it
+    /// goes down (the `n == 0` version is refused there, not here).
+    #[test]
+    fn recursion_gets_a_measure() {
+        let t = lean(
+            "def fact(n: int) -> int:\n    if n <= 0:\n        return 1\n    return n * fact(n - 1)\n\ndef steps(x: int, n: int) -> int:\n    if n <= 0:\n        return x\n    return steps(x, n - 1) + 1\n",
+        );
+        assert_eq!(t.translated, ["fact", "steps"], "{:?}", t.refused);
+        assert!(
+            t.lean.contains(
+                "    n * fact (n - 1)\ntermination_by n.toNat\ndecreasing_by all_goals omega\n"
+            ),
+            "{}",
+            t.lean
+        );
+        // `x` is passed unchanged, so the measure is `n`.
+        assert!(
+            t.lean
+                .contains("steps x (n - 1) + 1\ntermination_by n.toNat"),
+            "{}",
+            t.lean
+        );
+    }
+
     #[test]
     fn what_is_outside_the_slice_is_refused_by_name() {
         let t = lean(
-            "def fact(n: int) -> int:\n    if n == 0:\n        return 1\n    return n * fact(n - 1)\n\ndef avg(a: int, b: int) -> int:\n    return (a + b) / 2\n\ndef loud(x: int) -> int:\n    print(x)\n    return x\n\ndef up(x) -> int:\n    return x\n\ndef uses(x: int) -> int:\n    return loud(x)\n\ndef maybe(x: int) -> int:\n    if x > 0:\n        return x\n",
+            "def forever(n: int) -> int:\n    return forever(n)\n\ndef avg(a: int, b: int) -> int:\n    return (a + b) / 2\n\ndef loud(x: int) -> int:\n    print(x)\n    return x\n\ndef up(x) -> int:\n    return x\n\ndef uses(x: int) -> int:\n    return loud(x)\n\ndef maybe(x: int) -> int:\n    if x > 0:\n        return x\n",
         );
         assert!(t.translated.is_empty(), "{:?}", t.translated);
         let why = |f: &str| {
@@ -662,7 +727,11 @@ mod tests {
                 .map(|(_, _, r)| r.clone())
                 .unwrap_or_default()
         };
-        assert!(why("fact").contains("calls itself"), "{}", why("fact"));
+        assert!(
+            why("forever").contains("calls itself with the same values every time"),
+            "{}",
+            why("forever")
+        );
         assert!(why("avg").contains("use `//`"), "{}", why("avg"));
         assert!(why("loud").contains("like `print(...)`"), "{}", why("loud"));
         assert!(
@@ -677,7 +746,7 @@ mod tests {
             why("maybe")
         );
         assert!(
-            t.lean.contains("-- not translated: `avg` (line 6)"),
+            t.lean.contains("-- not translated: `avg` (line 4)"),
             "{}",
             t.lean
         );

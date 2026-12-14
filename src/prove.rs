@@ -168,6 +168,12 @@ fn show(e: &E) -> (String, u32, bool) {
         E::Var(v) => (v.clone(), MAX, false),
         E::True => ("True".into(), MAX, false),
         E::False => ("False".into(), MAX, false),
+        // Lean prints `Int.toNat x` as `x.toNat`, `(n - 1).toNat`.
+        E::App(f, args) if f == "Int.toNat" && args.len() == 1 => (
+            format!("{}.toNat", paren(show(&args[0]), MAX, false)),
+            MAX,
+            false,
+        ),
         E::App(f, args) => {
             let mut s = f.clone();
             for a in args {
@@ -290,6 +296,7 @@ const SYMS: &[(&str, &str)] = &[
     ("*", "*"),
     ("/", "/"),
     ("%", "%"),
+    (".toNat", ".toNat"),
 ];
 
 fn lex(s: &str, line: usize) -> Result<Vec<Tok>, String> {
@@ -457,6 +464,11 @@ impl Parser<'_> {
                 self.i += 1;
                 let e = self.expr(0)?;
                 self.eat(")")?;
+                // `(n - 1).toNat`
+                if self.is_sym(".toNat") {
+                    self.i += 1;
+                    return Ok(E::App("Int.toNat".into(), vec![e]));
+                }
                 Ok(e)
             }
             Some(Tok::Id(s)) if s == "True" => {
@@ -466,6 +478,12 @@ impl Parser<'_> {
             Some(Tok::Id(s)) if s == "False" => {
                 self.i += 1;
                 Ok(E::False)
+            }
+            // `n.toNat` lexes as one name.
+            Some(Tok::Id(s)) if s.ends_with(".toNat") && s.len() > ".toNat".len() => {
+                self.i += 1;
+                let base = s.trim_end_matches(".toNat").to_string();
+                Ok(E::App("Int.toNat".into(), vec![E::Var(base)]))
             }
             Some(Tok::Id(s)) if !KEYWORDS.contains(&s.as_str()) => {
                 self.i += 1;
@@ -665,6 +683,8 @@ enum Tac {
     Trace,
     Bullet(Vec<(usize, Tac)>),
     All(Box<Tac>, Box<Tac>),
+    /// `all_goals t`: `t` on every goal.
+    AllGoals(Box<Tac>),
 }
 
 /// A definition `p2w lean` wrote: parameters and body.
@@ -672,6 +692,9 @@ enum Tac {
 struct Def {
     params: Vec<String>,
     body: E,
+    /// Calls itself, with a measure (`termination_by`). Lean won't compute
+    /// such a definition in `rfl` or `decide` (measured): only `#eval` runs it.
+    recursive: bool,
 }
 
 /// What the checker says about one file.
@@ -698,8 +721,13 @@ impl Checked {
     }
 }
 
+/// How deeply `#eval` follows a definition calling itself.
+const MAX_EVAL_DEPTH: u32 = 2000;
+
 struct Checker {
     defs: BTreeMap<String, Def>,
+    /// The current depth of `#eval` inside recursive definitions.
+    depth: std::cell::Cell<u32>,
     out: String,
     steps: String,
     warnings: Vec<String>,
@@ -730,6 +758,7 @@ pub fn check_theorems_at(defs: &str, theorems: &str, fixed: &BTreeMap<String, i1
 fn check_parts(parts: &[(&str, &str)], fixed: &BTreeMap<String, i128>) -> Checked {
     let mut c = Checker {
         defs: BTreeMap::new(),
+        depth: std::cell::Cell::new(0),
         out: String::new(),
         steps: String::new(),
         warnings: Vec::new(),
@@ -769,7 +798,11 @@ fn items(source: &str) -> Vec<Item> {
         if line.trim().is_empty() {
             continue;
         }
-        let starts = !line.starts_with(char::is_whitespace);
+        // `termination_by` and `decreasing_by` start at column 0 but belong
+        // to the `def` above them.
+        let starts = !line.starts_with(char::is_whitespace)
+            && !line.starts_with("termination_by")
+            && !line.starts_with("decreasing_by");
         if starts || out.is_empty() {
             out.push(Item { lines: Vec::new() });
         }
@@ -813,8 +846,30 @@ impl Checker {
 
     fn def(&mut self, item: &Item) -> Result<(), String> {
         let line = item.lines[0].0;
-        let all: String = item
+        // The definition, then `termination_by M`, then `decreasing_by` and
+        // its tactics (on that line or the indented lines after it).
+        let end = item
             .lines
+            .iter()
+            .position(|(_, l)| l.starts_with("termination_by") || l.starts_with("decreasing_by"))
+            .unwrap_or(item.lines.len());
+        let mut measure_text: Option<(usize, String)> = None;
+        let mut decreasing: Option<(usize, TacticLines)> = None;
+        for (n, l) in &item.lines[end..] {
+            if let Some(m) = l.strip_prefix("termination_by") {
+                measure_text = Some((*n, m.trim().to_string()));
+            } else if let Some(rest) = l.strip_prefix("decreasing_by") {
+                let mut lines = Vec::new();
+                if !rest.trim().is_empty() {
+                    lines.push((*n, usize::MAX / 2, rest.trim().to_string()));
+                }
+                decreasing = Some((*n, lines));
+            } else if let Some((_, lines)) = decreasing.as_mut() {
+                let indent = l.len() - l.trim_start().len();
+                lines.push((*n, indent, l.trim().to_string()));
+            }
+        }
+        let all: String = item.lines[..end]
             .iter()
             .map(|(_, l)| l.as_str())
             .collect::<Vec<_>>()
@@ -827,6 +882,7 @@ impl Checker {
                 Def {
                     params: Vec::new(),
                     body: E::Var("let".into()),
+                    recursive: false,
                 },
             );
             return Ok(());
@@ -852,7 +908,79 @@ impl Checker {
         if p.peek().is_some() {
             return Err(p.err("the end of the definition"));
         }
-        self.defs.insert(name, Def { params, body });
+        let mut calls = Vec::new();
+        recursive_calls(&body, &name, &mut Vec::new(), &mut calls);
+        let recursive = !calls.is_empty();
+        // Registered before the check, as Lean keeps a definition whose
+        // termination proof fails (later uses then fail too).
+        self.defs.insert(
+            name.clone(),
+            Def {
+                params: params.clone(),
+                body,
+                recursive,
+            },
+        );
+        if !recursive {
+            return Ok(());
+        }
+        let Some((mline, mtext)) = measure_text else {
+            return Err(format!(
+                "line {line}: `{name}` calls itself, and Lean can't see that it ends: give a measure \
+                 that goes down at each call, with `termination_by` (Int has no built-in one)"
+            ));
+        };
+        let toks = lex(&mtext, mline)?;
+        let mut mp = Parser {
+            toks: &toks,
+            i: 0,
+            line: mline,
+        };
+        let measure = mp.expr(0)?;
+        if mp.peek().is_some() {
+            return Err(mp.err("the end of the measure"));
+        }
+        let (dline, dlines) = decreasing.ok_or(format!(
+            "line {mline}: say how the measure goes down, with `decreasing_by` and tactics"
+        ))?;
+        let tactics = parse_block(&dlines)?;
+        // One goal per recursive call: the measure at the call's arguments
+        // is smaller, under the `if` conditions on the way to it.
+        let goals: Vec<Goal> = calls
+            .iter()
+            .map(|(args, conds)| {
+                let map: BTreeMap<String, E> =
+                    params.iter().cloned().zip(args.iter().cloned()).collect();
+                let mut ctx: Vec<Entry> = params
+                    .iter()
+                    .map(|p| Entry {
+                        name: Some(p.clone()),
+                        ty: Ty::Int,
+                    })
+                    .collect();
+                ctx.extend(conds.iter().map(|c| Entry {
+                    name: None,
+                    ty: Ty::Prop(c.clone()),
+                }));
+                Goal {
+                    tag: String::new(),
+                    ctx,
+                    target: E::Cmp(Cmp::Lt, b(subst(&measure, &map)), b(measure.clone())),
+                }
+            })
+            .collect();
+        let _ = writeln!(
+            self.steps,
+            "termination of {name}: the measure goes down at each call"
+        );
+        let left = self.run(&tactics, goals)?;
+        if !left.is_empty() {
+            return Err(format!(
+                "line {dline}: `{name}`'s measure isn't shown to go down; still to prove:\n{}",
+                render_goals(&left)
+            ));
+        }
+        let _ = writeln!(self.steps, "  {name} always finishes\n");
         Ok(())
     }
 
@@ -990,6 +1118,13 @@ impl Checker {
                 "line {line}: there are no goals left for `{}`",
                 tac_name(t)
             ));
+        }
+        if let Tac::AllGoals(each) = t {
+            let mut out = Vec::new();
+            for g in goals {
+                out.extend(self.tactic(line, each, vec![g])?);
+            }
+            return Ok(out);
         }
         if let Tac::All(first, then) = t {
             let g = goals.remove(0);
@@ -1158,6 +1293,15 @@ impl Checker {
             },
             Tac::Rfl => match &g.target {
                 E::Cmp(Cmp::Eq, x, y)
+                    if x != y && (self.mentions_recursive(x) || self.mentions_recursive(y)) =>
+                {
+                    Err(format!(
+                        "line {line}: `rfl` can't compute {}: Lean doesn't run a definition \
+                         that calls itself inside a proof (`#eval` shows its value)",
+                        text(&g.target)
+                    ))
+                }
+                E::Cmp(Cmp::Eq, x, y)
                     if x == y
                         || matches!(
                             (self.eval(x, line), self.eval(y, line)),
@@ -1183,11 +1327,46 @@ impl Checker {
                     ))
                 }
             }
-            Tac::Trace | Tac::Bullet(_) | Tac::All(..) => unreachable!("handled by the caller"),
+            Tac::Trace | Tac::Bullet(_) | Tac::All(..) | Tac::AllGoals(_) => {
+                unreachable!("handled by the caller")
+            }
         }
     }
 
     /// The value of a closed term, as `#eval` prints it.
+    /// Whether `e` calls a recursive definition anywhere.
+    fn mentions_recursive(&self, e: &E) -> bool {
+        let mut found = false;
+        let mut stack = vec![e];
+        while let Some(x) = stack.pop() {
+            match x {
+                E::App(f, args) => {
+                    if self.defs.get(f).is_some_and(|d| d.recursive) {
+                        found = true;
+                    }
+                    stack.extend(args);
+                }
+                E::Num(_) | E::Var(_) | E::True | E::False => {}
+                E::Neg(a) | E::Not(a) | E::Forall(_, a) => stack.push(a),
+                E::Arith(_, a, c)
+                | E::Cmp(_, a, c)
+                | E::And(a, c)
+                | E::Or(a, c)
+                | E::Imp(a, c)
+                | E::Iff(a, c) => {
+                    stack.push(a);
+                    stack.push(c);
+                }
+                E::Ite(a, c, d) => {
+                    stack.push(a);
+                    stack.push(c);
+                    stack.push(d);
+                }
+            }
+        }
+        found
+    }
+
     fn eval(&self, e: &E, line: usize) -> Result<i128, String> {
         let ev = |x: &E| self.eval(x, line);
         let over = || format!("line {line}: a number too big for this checker");
@@ -1209,6 +1388,7 @@ impl Checker {
                 }
                 .ok_or_else(over)
             }
+            E::App(f, args) if f == "Int.toNat" && args.len() == 1 => Ok(ev(&args[0])?.max(0)),
             E::App(f, args) if f == "Int.fdiv" || f == "Int.fmod" => {
                 let (a, c) = (ev(&args[0])?, ev(&args[1])?);
                 if c == 0 {
@@ -1232,7 +1412,15 @@ impl Checker {
                 for (p, a) in def.params.iter().zip(args) {
                     map.insert(p.clone(), E::Num(ev(a)?));
                 }
-                ev(&subst(&def.body, &map))
+                if self.depth.get() >= MAX_EVAL_DEPTH {
+                    return Err(format!(
+                        "line {line}: `{f}` calls itself more than {MAX_EVAL_DEPTH} levels deep, too deep for this checker"
+                    ));
+                }
+                self.depth.set(self.depth.get() + 1);
+                let v = ev(&subst(&def.body, &map));
+                self.depth.set(self.depth.get() - 1);
+                v
             }
             E::Ite(c, x, y) => {
                 if self.truth(c, line)? {
@@ -1278,6 +1466,8 @@ impl Checker {
 
 fn unfold(e: &E, f: &str, def: &Def) -> E {
     match e {
+        // One level: the body put in is not unfolded again, so a recursive
+        // definition shows its own call, as Lean's `unfold` does (measured).
         E::App(g, args) if g == f => {
             let args: Vec<E> = args.iter().map(|a| unfold(a, f, def)).collect();
             let map: BTreeMap<String, E> = def.params.iter().cloned().zip(args).collect();
@@ -1299,6 +1489,69 @@ fn unfold(e: &E, f: &str, def: &Def) -> E {
             b(unfold(y, f, def)),
         ),
         E::Forall(vs, body) => E::Forall(vs.clone(), b(unfold(body, f, def))),
+    }
+}
+
+/// Each call of `f` in `e`, with the `if` conditions on the way to it (a
+/// then-branch adds the condition, an else-branch its negation): the
+/// hypotheses Lean gives each termination goal, outermost first.
+fn recursive_calls(e: &E, f: &str, conds: &mut Vec<E>, out: &mut Vec<(Vec<E>, Vec<E>)>) {
+    match e {
+        E::Ite(c, x, y) => {
+            recursive_calls(c, f, conds, out);
+            conds.push((**c).clone());
+            recursive_calls(x, f, conds, out);
+            conds.pop();
+            conds.push(E::Not(c.clone()));
+            recursive_calls(y, f, conds, out);
+            conds.pop();
+        }
+        E::App(g, args) => {
+            if g == f {
+                out.push((args.clone(), conds.clone()));
+            }
+            for a in args {
+                recursive_calls(a, f, conds, out);
+            }
+        }
+        E::Num(_) | E::Var(_) | E::True | E::False => {}
+        E::Neg(x) | E::Not(x) | E::Forall(_, x) => recursive_calls(x, f, conds, out),
+        E::Arith(_, x, y)
+        | E::Cmp(_, x, y)
+        | E::And(x, y)
+        | E::Or(x, y)
+        | E::Imp(x, y)
+        | E::Iff(x, y) => {
+            recursive_calls(x, f, conds, out);
+            recursive_calls(y, f, conds, out);
+        }
+    }
+}
+
+/// `x.toNat` as `if x ≥ 0 then x else 0`, which it is: `omega` then splits
+/// it into its two cases like any `if`.
+fn lower_to_nat(e: &E) -> E {
+    match e {
+        E::App(f, args) if f == "Int.toNat" && args.len() == 1 => {
+            let x = lower_to_nat(&args[0]);
+            E::Ite(
+                b(E::Cmp(Cmp::Ge, b(x.clone()), b(E::Num(0)))),
+                b(x),
+                b(E::Num(0)),
+            )
+        }
+        E::App(f, args) => E::App(f.clone(), args.iter().map(lower_to_nat).collect()),
+        E::Num(_) | E::Var(_) | E::True | E::False => e.clone(),
+        E::Neg(x) => E::Neg(b(lower_to_nat(x))),
+        E::Not(x) => E::Not(b(lower_to_nat(x))),
+        E::Forall(v, x) => E::Forall(v.clone(), b(lower_to_nat(x))),
+        E::Arith(o, x, y) => E::Arith(*o, b(lower_to_nat(x)), b(lower_to_nat(y))),
+        E::Cmp(o, x, y) => E::Cmp(*o, b(lower_to_nat(x)), b(lower_to_nat(y))),
+        E::And(x, y) => E::And(b(lower_to_nat(x)), b(lower_to_nat(y))),
+        E::Or(x, y) => E::Or(b(lower_to_nat(x)), b(lower_to_nat(y))),
+        E::Imp(x, y) => E::Imp(b(lower_to_nat(x)), b(lower_to_nat(y))),
+        E::Iff(x, y) => E::Iff(b(lower_to_nat(x)), b(lower_to_nat(y))),
+        E::Ite(c, x, y) => E::Ite(b(lower_to_nat(c)), b(lower_to_nat(x)), b(lower_to_nat(y))),
     }
 }
 
@@ -1359,6 +1612,7 @@ fn tac_name(t: &Tac) -> String {
         Tac::Trace => "trace_state".into(),
         Tac::Bullet(_) => "·".into(),
         Tac::All(a, c) => format!("{} <;> {}", tac_name(a), tac_name(c)),
+        Tac::AllGoals(t) => format!("all_goals {}", tac_name(t)),
     }
 }
 
@@ -1371,6 +1625,9 @@ fn indent(s: &str) -> String {
 
 /// Tactic lines (line, indent, text) into tactics. A `·` takes the lines
 /// indented past it.
+/// Tactic lines as (line number, indent, text).
+type TacticLines = Vec<(usize, usize, String)>;
+
 fn parse_block(lines: &[(usize, usize, String)]) -> Result<Vec<(usize, Tac)>, String> {
     let mut out = Vec::new();
     let mut i = 0;
@@ -1399,6 +1656,9 @@ fn parse_tactic(t: &str, line: usize) -> Result<Tac, String> {
             b_tac(parse_tactic(a.trim(), line)?),
             b_tac(parse_tactic(c.trim(), line)?),
         ));
+    }
+    if let Some(rest) = t.strip_prefix("all_goals ") {
+        return Ok(Tac::AllGoals(b_tac(parse_tactic(rest.trim(), line)?)));
     }
     let mut words = t.split_whitespace();
     let head = words.next().unwrap_or("");
@@ -1679,15 +1939,12 @@ fn omega(g: &Goal) -> OmegaReport {
     while let E::Forall(_, body) = target {
         target = *body;
     }
-    let target = split_ites(&target);
+    let target = split_ites(&lower_to_nat(&target));
     let mut parts: Vec<Vec<Vec<Lit>>> = Vec::new();
     for e in &g.ctx {
         if let Ty::Prop(p) = &e.ty {
-            let why = e
-                .name
-                .clone()
-                .unwrap_or_else(|| "a case of `split`".to_string());
-            if let Some(d) = dnf(&split_ites(p), true, &why) {
+            let why = e.name.clone().unwrap_or_else(|| "h✝".to_string());
+            if let Some(d) = dnf(&split_ites(&lower_to_nat(p)), true, &why) {
                 parts.push(d);
             }
         }
@@ -2426,6 +2683,59 @@ theorem o12 (a b : Int) (h : a ≤ b ↔ b ≤ 0) (h2 : a = 5) (h3 : b = 7) : Fa
         );
         assert!(c.ok(), "{:?}", c.errors);
         assert!(c.output.ends_with("h✝ : ¬a = 0\n⊢ b = b\n"), "{}", c.output);
+    }
+
+    const FACT: &str = "def fact (n : Int) : Int :=\n  if n ≤ 0 then 1 else n * fact (n - 1)\ntermination_by n.toNat\ndecreasing_by all_goals omega\n";
+
+    #[test]
+    fn a_recursive_definition_needs_its_measure_to_go_down() {
+        // Accepted, and #eval runs it.
+        let c = check(&format!("{FACT}#eval fact 5\n#eval fact (-3)\n"));
+        assert!(c.ok(), "{:?}", c.errors);
+        assert_eq!(c.output, "120\n1\n");
+        assert!(c.steps.contains("fact always finishes"), "{}", c.steps);
+        // `n = 0` as the base case: refused, with the input Python loops on.
+        let c = check(&FACT.replace("n ≤ 0", "n = 0"));
+        assert!(
+            c.errors[0].ends_with("it is false when n = -1"),
+            "{:?}",
+            c.errors
+        );
+        // No measure at all.
+        let c = check("def f (n : Int) : Int :=\n  if n ≤ 0 then 1 else f (n - 1)\n");
+        assert!(
+            c.errors[0].contains("calls itself, and Lean can't see that it ends"),
+            "{:?}",
+            c.errors
+        );
+    }
+
+    #[test]
+    fn the_measure_goal_is_shown_as_lean_shows_it() {
+        let c = check(&FACT.replace(
+            "decreasing_by all_goals omega",
+            "decreasing_by\n  trace_state\n  omega",
+        ));
+        assert!(c.ok(), "{:?}", c.errors);
+        assert_eq!(
+            c.output,
+            "n : Int\nh✝ : ¬n ≤ 0\n⊢ (n - 1).toNat < n.toNat\n"
+        );
+    }
+
+    #[test]
+    fn rfl_does_not_compute_a_recursive_definition() {
+        let c = check(&format!("{FACT}theorem t : fact 3 = 6 := by\n  rfl\n"));
+        assert!(
+            c.errors[0].contains("`rfl` can't compute fact 3 = 6"),
+            "{:?}",
+            c.errors
+        );
+        // unfold opens one level, and the base case proves.
+        let c = check(&format!(
+            "{FACT}theorem t (n : Int) (h : n ≤ 0) : fact n = 1 := by\n  unfold fact\n  split\n  · rfl\n  · omega\n"
+        ));
+        assert!(c.ok(), "{:?}", c.errors);
     }
 
     #[test]
