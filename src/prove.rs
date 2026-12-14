@@ -685,6 +685,8 @@ enum Tac {
     All(Box<Tac>, Box<Tac>),
     /// `all_goals t`: `t` on every goal.
     AllGoals(Box<Tac>),
+    /// `fun_induction f x y`: induction following `f`'s own branches.
+    FunInduction(String, Vec<String>),
 }
 
 /// A definition `p2w lean` wrote: parameters and body.
@@ -1171,6 +1173,7 @@ impl Checker {
     /// One tactic on the main goal; the goals it leaves.
     fn one(&mut self, line: usize, t: &Tac, mut g: Goal) -> Result<Vec<Goal>, String> {
         match t {
+            Tac::FunInduction(f, args) => self.fun_induction(line, f, args, g),
             Tac::Intro(names) => {
                 for n in names {
                     g.target = match g.target {
@@ -1543,6 +1546,171 @@ fn recursive_calls(e: &E, f: &str, conds: &mut Vec<E>, out: &mut Vec<(Vec<E>, Ve
     }
 }
 
+/// The branches of a function body: the leaves of its `if` tree, each with
+/// the conditions on the way (a then-branch adds the condition, an
+/// else-branch its negation), in source order. `fun_induction` makes one
+/// case of each (measured).
+fn branches(e: &E, conds: &mut Vec<E>, out: &mut Vec<(Vec<E>, E)>) {
+    if let E::Ite(c, x, y) = e {
+        conds.push((**c).clone());
+        branches(x, conds, out);
+        conds.pop();
+        conds.push(E::Not(c.clone()));
+        branches(y, conds, out);
+        conds.pop();
+    } else {
+        out.push((conds.clone(), e.clone()));
+    }
+}
+
+fn mentions_any(e: &E, vars: &[String]) -> bool {
+    vars.iter().any(|v| count_var(e, v) > 0)
+}
+
+impl Checker {
+    /// `fun_induction f x y` (measured in Lean 4.36.0): one case per branch
+    /// of `f`, `case1`, `case2`, ... Each lists the theorem's hypotheses
+    /// that don't mention the variables `f`'s calls change; those
+    /// variables, renamed (`x✝` when there is one, else `a✝ b✝` after
+    /// `f`'s parameters); the branch's conditions; one hypothesis per
+    /// recursive call, numbered from the last (`ih2✝` then `ih1✝`), whose
+    /// premises are the hypotheses that mention the variables; then those
+    /// hypotheses. The goal has `f`'s call replaced by the branch's value.
+    fn fun_induction(
+        &mut self,
+        line: usize,
+        f: &str,
+        args: &[String],
+        g: Goal,
+    ) -> Result<Vec<Goal>, String> {
+        let def = self
+            .defs
+            .get(f)
+            .cloned()
+            .ok_or(format!("line {line}: there's no definition `{f}`"))?;
+        if !def.recursive {
+            return Err(format!(
+                "line {line}: `{f}` doesn't call itself; `unfold {f}` opens it"
+            ));
+        }
+        if args.len() != def.params.len() {
+            return Err(format!(
+                "line {line}: `{f}` takes {} values; give one variable for each",
+                def.params.len()
+            ));
+        }
+        for a in args {
+            let is_int_var = g
+                .ctx
+                .iter()
+                .any(|e| e.name.as_deref() == Some(a.as_str()) && e.ty == Ty::Int);
+            if !is_int_var {
+                return Err(format!(
+                    "line {line}: `fun_induction` needs the theorem's own variables; `{a}` isn't one"
+                ));
+            }
+        }
+        let mut calls = Vec::new();
+        recursive_calls(&def.body, f, &mut Vec::new(), &mut calls);
+        let fixed: Vec<bool> = (0..def.params.len())
+            .map(|i| {
+                calls
+                    .iter()
+                    .all(|(cargs, _)| cargs.get(i) == Some(&E::Var(def.params[i].clone())))
+            })
+            .collect();
+        let varying: Vec<usize> = (0..args.len()).filter(|&i| !fixed[i]).collect();
+        let vary_vars: Vec<String> = varying.iter().map(|&i| args[i].clone()).collect();
+        let new_names: Vec<String> = if varying.len() == 1 {
+            vec!["x✝".to_string()]
+        } else {
+            varying
+                .iter()
+                .map(|&i| format!("{}✝", def.params[i]))
+                .collect()
+        };
+        // The theorem's context, split: what stays on top, and the
+        // hypotheses about the changing variables, which move to the end.
+        let mut kept: Vec<Entry> = Vec::new();
+        let mut dependent: Vec<(String, E)> = Vec::new();
+        for e in &g.ctx {
+            match (&e.name, &e.ty) {
+                (Some(n), Ty::Int) if vary_vars.contains(n) => {}
+                (name, Ty::Prop(p)) if mentions_any(p, &vary_vars) => {
+                    dependent.push((name.clone().unwrap_or_else(|| "h✝".into()), p.clone()));
+                }
+                _ => kept.push(e.clone()),
+            }
+        }
+        let rename: BTreeMap<String, E> = vary_vars
+            .iter()
+            .cloned()
+            .zip(new_names.iter().map(|n| E::Var(n.clone())))
+            .collect();
+        // f's parameters as the case sees them.
+        let as_case: BTreeMap<String, E> = def
+            .params
+            .iter()
+            .enumerate()
+            .map(|(i, p)| {
+                let v = if fixed[i] {
+                    E::Var(args[i].clone())
+                } else {
+                    rename[&args[i]].clone()
+                };
+                (p.clone(), v)
+            })
+            .collect();
+        let call_here = E::App(
+            f.to_string(),
+            def.params.iter().map(|p| as_case[p].clone()).collect(),
+        );
+        let target = subst(&g.target, &rename);
+        let mut leaves = Vec::new();
+        branches(&def.body, &mut Vec::new(), &mut leaves);
+        let mut out = Vec::new();
+        for (k, (conds, leaf)) in leaves.iter().enumerate() {
+            let mut ctx = kept.clone();
+            ctx.extend(new_names.iter().map(|n| Entry {
+                name: Some(n.clone()),
+                ty: Ty::Int,
+            }));
+            ctx.extend(conds.iter().map(|c| Entry {
+                name: None,
+                ty: Ty::Prop(subst(c, &as_case)),
+            }));
+            let mut leaf_calls = Vec::new();
+            recursive_calls(leaf, f, &mut Vec::new(), &mut leaf_calls);
+            let m = leaf_calls.len();
+            for (j, (cargs, _)) in leaf_calls.iter().enumerate() {
+                // The claim at this call's arguments.
+                let at_call: BTreeMap<String, E> = varying
+                    .iter()
+                    .map(|&i| (args[i].clone(), subst(&cargs[i], &as_case)))
+                    .collect();
+                let mut ih = subst(&g.target, &at_call);
+                for (_, h) in dependent.iter().rev() {
+                    ih = E::Imp(b(subst(h, &at_call)), b(ih));
+                }
+                ctx.push(Entry {
+                    name: Some(format!("ih{}✝", m - j)),
+                    ty: Ty::Prop(ih),
+                });
+            }
+            ctx.extend(dependent.iter().map(|(n, h)| Entry {
+                name: Some(n.clone()),
+                ty: Ty::Prop(subst(h, &rename)),
+            }));
+            out.push(Goal {
+                tag: join_tag(&g.tag, &format!("case{}", k + 1)),
+                ctx,
+                target: replace(&target, &call_here, &subst(leaf, &as_case)),
+            });
+        }
+        Ok(out)
+    }
+}
+
 /// The body of a definition just registered.
 fn body_of(defs: &BTreeMap<String, Def>, name: &str) -> E {
     defs.get(name).map(|d| d.body.clone()).unwrap_or(E::True)
@@ -1650,6 +1818,7 @@ fn tac_name(t: &Tac) -> String {
         Tac::Bullet(_) => "·".into(),
         Tac::All(a, c) => format!("{} <;> {}", tac_name(a), tac_name(c)),
         Tac::AllGoals(t) => format!("all_goals {}", tac_name(t)),
+        Tac::FunInduction(f, args) => format!("fun_induction {f} {}", args.join(" ")),
     }
 }
 
@@ -1708,6 +1877,16 @@ fn parse_tactic(t: &str, line: usize) -> Result<Tac, String> {
         }
     };
     match head {
+        "fun_induction" if args.iter().any(|a| a == "with") => Err(format!(
+            "line {line}: write `fun_induction f x` and prove the cases with `·`; \
+             naming the cases with `with` isn't in the reduced set"
+        )),
+        "fun_induction" if args.len() >= 2 => {
+            Ok(Tac::FunInduction(args[0].clone(), args[1..].to_vec()))
+        }
+        "fun_induction" => Err(format!(
+            "line {line}: say which function and which variables, like `fun_induction digits n`"
+        )),
         "intro" if !args.is_empty() => Ok(Tac::Intro(args)),
         "intro" => Err(format!(
             "line {line}: name what `intro` introduces, like `intro h`"
@@ -2773,6 +2952,56 @@ theorem o12 (a b : Int) (h : a ≤ b ↔ b ≤ 0) (h2 : a = 5) (h3 : b = 7) : Fa
             "{FACT}theorem t (n : Int) (h : n ≤ 0) : fact n = 1 := by\n  unfold fact\n  split\n  · rfl\n  · omega\n"
         ));
         assert!(c.ok(), "{:?}", c.errors);
+    }
+
+    const COUNT: &str = "def count (n : Int) : Int :=\n  if n ≤ 0 then 0 else 1 + count (n - 1)\ntermination_by n.toNat\ndecreasing_by all_goals omega\n";
+
+    #[test]
+    fn fun_induction_follows_the_functions_branches() {
+        let c = check(&format!(
+            "{COUNT}theorem t (n : Int) (h : n ≥ 0) : count n = n := by\n  fun_induction count n\n  trace_state\n  all_goals omega\n"
+        ));
+        assert!(c.ok(), "{:?}", c.errors);
+        // As Lean 4.36.0 prints it: one case per branch, n renamed x✝, the
+        // hypothesis after the induction hypothesis, which needs it.
+        assert_eq!(
+            c.output,
+            "case case1\nx✝ : Int\nh✝ : x✝ ≤ 0\nh : x✝ ≥ 0\n⊢ 0 = x✝\n\n\
+             case case2\nx✝ : Int\nh✝ : ¬x✝ ≤ 0\nih1✝ : x✝ - 1 ≥ 0 → count (x✝ - 1) = x✝ - 1\nh : x✝ ≥ 0\n⊢ 1 + count (x✝ - 1) = x✝\n"
+        );
+        // Without the hypothesis the claim is false, and says where.
+        let c = check(&format!(
+            "{COUNT}theorem t (n : Int) : count n = n := by\n  fun_induction count n\n  all_goals omega\n"
+        ));
+        assert!(
+            c.errors[0].ends_with("it is false when x✝ = -1"),
+            "{:?}",
+            c.errors
+        );
+    }
+
+    #[test]
+    fn fun_induction_names_what_it_needs() {
+        let c = check(&format!(
+            "{COUNT}theorem t (n : Int) : count (n + 1) ≥ 0 := by\n  fun_induction count (n + 1)\n"
+        ));
+        assert!(!c.ok());
+        let c = check(&format!(
+            "{COUNT}theorem t (n : Int) : count n ≥ 0 := by\n  fun_induction count n with\n"
+        ));
+        assert!(
+            c.errors[0].contains("naming the cases with `with` isn't in the reduced set"),
+            "{:?}",
+            c.errors
+        );
+        let c = check(
+            "def f (n : Int) : Int :=\n  n + 1\ntheorem t (n : Int) : f n ≥ n := by\n  fun_induction f n\n",
+        );
+        assert!(
+            c.errors[0].contains("doesn't call itself; `unfold f` opens it"),
+            "{:?}",
+            c.errors
+        );
     }
 
     #[test]

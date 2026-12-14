@@ -133,7 +133,7 @@ the wrong function. Two checks:
 | Declarations | `def`, `theorem`, `example` | |
 | Statements | `(x y : Int)`, `∀`, `→`, `∧`, `∨`, `¬`, `=`, `≠`, `≤`, `<` | `↔`, `∃` |
 | Proof state | hypothesis `h : …`, goal `⊢ …`, case labels | |
-| Tactics | `intro`, `unfold`, `split`, `constructor`, `exact`, `rfl`, `omega` | `induction`, `cases`, `simp` |
+| Tactics | `intro`, `unfold`, `split`, `constructor`, `exact`, `rfl`, `omega`; `all_goals`, `fun_induction` (built 2026-12-13) | `cases`, `simp` |
 
 Students type ASCII (`->`, `<=`, `forall`), which Lean accepts, and the IDE
 shows the symbols, the projection it already uses for set notation. Screen
@@ -258,6 +258,20 @@ proof (`rfl` and `decide` fail on `fact 3 = 6`; `#eval` runs it), and
 The goal's context lists the parameters as Lean does (measured): those
 every call passes unchanged come first, and only if the body uses them
 otherwise; then the ones the calls change, in order.
+
+**Induction (BUILT 2026-12-13).** `fun_induction f n` (measured in Lean
+4.36.0): one case per branch of `f`'s `if` tree, `case1`, `case2`, ...,
+already unfolded. Each lists the theorem's hypotheses that don't mention
+the variables `f`'s calls change; those variables renamed (`x✝` when there
+is one, else after `f`'s parameters, `a✝ b✝`); the branch's conditions;
+one induction hypothesis per recursive call, numbered from the last
+(`ih2✝` is for `fib (x✝ - 1)`, `ih1✝` for `fib (x✝ - 2)`), whose premises
+are the hypotheses that mention the variables; then those hypotheses. The
+goal has `f`'s call replaced by the branch's value, so `omega` usually
+finishes. `induction n using f.induct` leaves `f` folded and needs `simp`,
+outside the reduced set. Naming the cases (`with | case1 ...`) is left out:
+bullets do the same. Products of two unknowns (`n * fact (n - 1) ≥ 1`) are
+beyond `omega`, in Lean too.
 
 Limits: a measure outside the candidates (a sum of two parameters, say)
 isn't found, and the function is refused by Lean. `gcd(a, b)` is out of
