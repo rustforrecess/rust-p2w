@@ -171,21 +171,19 @@ Grammatical Framework (Ranta), by way of loom.
 imports it as written, and p2w splices it (or lowers the calls in the
 front end, if speed on the board needs it; measure first). Each failure
 raises one exception kind, worded in the student's terms and naming the
-line:
+line. The kind is `AssertionError` (decided 2026-12-14): what a failed
+`assert` raises in Python (and in Java), a built-in students already meet,
+so CPython and p2w raise the same kind with no new name; the message says
+which contract failed:
 
-- `requires(n >= 0)` failing: *ContractError: `sum_to` needs n >= 0, but
+- `requires(n >= 0)` failing: *AssertionError: `sum_to` needs n >= 0, but
   was called with n = -3 (line 12).*
-- `ensures`: *ContractError: `sum_to` promised result >= 0, but returned
+- `ensures`: *AssertionError: `sum_to` promised result >= 0, but returned
   -1 for n = 5.*
-- `invariant(total >= 0)`: *ContractError: the loop on line 9 should keep
+- `invariant(total >= 0)`: *AssertionError: the loop on line 9 should keep
   total >= 0, but on pass 4 total = -2.*
-- `decreases(n - i)`: *ContractError: the loop on line 9 should make n - i
-  smaller each time round, but it went from 3 to 3* (or *below 0*).
-
-Which exception kind is an open question: a new `ContractError`, or
-`AssertionError`, which CPython students already meet with `assert`. The
-message decides it: whichever reads right to a twelve-year-old
-(TYPE_ERROR_MESSAGES.md).
+- `decreases(n - i)`: *AssertionError: the loop on line 9 should make
+  n - i smaller each time round, but it went from 3 to 3* (or *below 0*).
 
 Checks cost time on a board, as `assert` does. A switch to turn them off on
 the device is a later question; the browser keeps them on.
