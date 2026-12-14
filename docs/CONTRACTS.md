@@ -115,6 +115,56 @@ What a student learns is the vocabulary of first-order logic (∧ ∨ ¬ → ∀
 on their own code, the same symbols Lean prints in its goals, without a
 second syntax to write.
 
+## Bidirectional notation: typing in the logic view
+
+The Math view should be typed in as well as read: a student types
+`∀ i < n: xs[i] ≥ 0` and the editor stores
+`all(xs[i] >= 0 for i in range(n))`, then shows it back as typed. The
+stored text stays Python, for every reason above.
+
+That is only safe if the two directions are a contract. The shape comes
+from loom (`CS Club/loom`, Jason's grammar engine), which takes it from
+Grammatical Framework: one abstract syntax, several concrete syntaxes,
+and every rule a pair that works both ways. Here:
+
+- **The abstract syntax is p2w's AST**, which everything in the crate
+  already shares.
+- **The concrete syntaxes are Python, the Math view and Lean.** The
+  translator (docs/VERIFY.md) already prints the AST as Lean.
+- **Each notation rule is a pair**: weave (AST to Math text) and analyze
+  (Math text to AST), never a text substitution. Today's Math view swaps
+  spans of text (`and` to `∧`) without the AST, which is why typing into it
+  was risky.
+
+| Python, stored | Math view, read and typed |
+|---|---|
+| `a and b`, `a or b`, `not a` | `a ∧ b`, `a ∨ b`, `¬a` |
+| `implies(a, b)` | `a → b` |
+| `all(P for i in range(n))` | `∀ i < n: P` |
+| `any(P for x in xs)` | `∃ x ∈ xs: P` |
+| `x = e` | `x ← e` |
+
+Symbols are typed with Lean's own abbreviations (`\and`, `\or`, `\not`,
+`\to`, `\forall`, `\exists`), so the habit carries straight to Lean, or
+from a palette. `/\` and `^` are still never accepted as spellings.
+
+**Measured, not asserted** (loom holds its word round-trip at zero misses
+in CI, 2640 of 2640):
+
+- **A round-trip census**, gated in CI at zero misses: for every
+  expression in p2w's test programs, Python to Math view to Python gives
+  the same AST, and Math view to Python to Math view the same text.
+- **A held-out control**: student-style programs that played no part in
+  writing the rules, so the census can't simply fit its own fixture.
+- **A gloss per rule**, with a stable id, for a kid and for a teacher
+  ("∀ i < n: means for every i below n"), as loom's `explain` does: hover
+  help in the editor, and the join key a curriculum maps to standards.
+
+The pattern is borrowed, not the code: loom is a natural-language engine,
+and p2w keeps its own parser (the grammar-engine decision). That is the
+choice for now; whether code is ever shared is open. Credit in NOTICE:
+Grammatical Framework (Ranta), by way of loom.
+
 ## Checked while running
 
 `stdlib/contracts.py` is one file for two worlds, like `units.py`: CPython
@@ -196,7 +246,11 @@ Each step's gate is a run, not a review.
 3. **`requires` and `ensures` as theorems.** Gate: lean_prove_diff on
    generated theorems and their proofs.
 4. **`invariant` as loop theorems.** Gate: the same, on the loops corpus.
-5. **Then the deferred work:** tuples and loops inside loops (an inner loop
+5. **The bidirectional Math view** (acornstem-ide): the rule pairs, Lean's
+   abbreviations, the glosses. Gate: the round-trip census at zero misses
+   and the held-out control, then the browser suite typing in one view and
+   reading the other.
+6. **Then the deferred work:** tuples and loops inside loops (an inner loop
    as a function with its own contract), then lists (with an index
    obligation, as division has a divisor one).
 
@@ -209,7 +263,9 @@ running); proving contracts on the board.
 ## Prior art
 
 Ideas from published work, credited in NOTICE when built (descriptions
-only, no code read): Eiffel's design by contract (requires/ensures);
+only, no code read): Grammatical Framework's abstract and concrete
+syntaxes with rules that work both ways (Ranta), by way of loom; Eiffel's
+design by contract (requires/ensures);
 Dafny's `requires`, `ensures`, `invariant` and `decreases` clauses; Nagini,
 which spells Python contracts as ordinary function calls; Python's
 `assert`; and the decreasing measure of termination proofs
