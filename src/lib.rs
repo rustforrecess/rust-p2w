@@ -41,6 +41,7 @@ mod decimal;
 mod emit;
 mod enums;
 mod error;
+pub mod every_input;
 mod evidence;
 mod floatfmt;
 mod fnval;

@@ -4,8 +4,9 @@
 `implies` are checked while running, on every surface, with CPython's
 AssertionError and message; `ensures` and `decreases` are not built yet.
 Each message is written once, in contracts.py, which p2w compiles except
-its CPython-only section ("Call-site facts", built 2026-12-14). "How sure"
-(levels of checking) is a proposal.** Facts about p2w below were
+its CPython-only section ("Call-site facts", built 2026-12-14). Level 1
+of "How sure" is built without the strength check, which needs
+`ensures`.** Facts about p2w below were
 checked by running it; facts about Lean were measured in 4.36.0 for
 docs/VERIFY.md, and the ones this proposal still needs are listed under
 "Measure first".
@@ -287,13 +288,35 @@ function has reached, and each says exactly what it covers.
 | **2. Proved** | it holds for every input | the Lean translator and `p2w prove` (docs/VERIFY.md) |
 | **Logic** | the true/false structure is right: `implies`, `and`/`or`/`not`, whether flag conditions cover every case | sequent's tier 1 (Wang), outside rust-p2w |
 
-**Level 1.** Each `int` parameter ranges over a stated range (−50 to 50 by
-default, a setting); `bool` parameters over both values. Over several
+**Level 1** (built: `src/every_input.rs`, `p2w every-input FILE`). Each
+`int` parameter ranges over a stated range (−50 to 50 by default);
+`bool` parameters over both values. Over several
 parameters the ranges shrink until the number of cases fits under a cap,
 and the result names what was covered. Only inputs that meet `requires`
 are run; `ensures`, `invariant` and `decreases` are checked on each run; a
 run that exceeds the budget is reported as not finishing. Floats, strings
 and lists wait for a way to choose their inputs that a student can follow.
+
+How it runs: for each function, one program, the student's file with its
+top-level statements other than definitions, imports and assignments
+blanked out (so line numbers stay the student's), then a loop that calls
+the function on each input whose leading `requires` lines hold. A
+`requires` that fails deeper in, on a call the function makes, is a
+failure found, not an input skipped. Each case runs in the step
+debugger's `Vm` with a budget of 100,000 statements. Its output on a
+sample file (the same functions are in its tests):
+
+- *`half`: no error for any n from -50 to 50 that meets `requires` (51 of
+  101 inputs).*
+- *`total` fails for n = 2: AssertionError: the loop on line 13 should keep
+  t >= i, but t = -3, i = 1 (line 14).* (CPython gives the same text for
+  `total(2)`.)
+- *`spin` didn't finish within 100000 steps for n = -50.*
+- *`first`: not checked, because `xs` isn't marked `int` or `bool` (level 1
+  tries only those).*
+
+Until `ensures` is built, level 1 finds broken `requires` and `invariant`
+lines, errors and loops that don't end, but not wrong answers.
 
 **Is the contract strong enough?** `ensures result >= 0` is also met by a
 function that always returns 0. Level 1 can show that: make small wrong
@@ -384,7 +407,8 @@ Each step's gate is a run, not a review.
      `src/contracts.rs` reduced to the inline test and the call it makes on
      failure. Gate: the same message test, both steppers, native_run, and
      the drop-list test.
-   - **1c. Level 1**: every small input, and the strength check. Gate: on
+   - **1c. Level 1**: every small input (built), and the strength check
+     (after `ensures`). Gate: on
      a corpus of functions with planted bugs, every bug inside the range
      is caught, and every deliberately weak contract in a test set has a
      wrong version shown.

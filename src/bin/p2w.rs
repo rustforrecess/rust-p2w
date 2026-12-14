@@ -126,6 +126,27 @@ fn main() {
             }
             std::process::exit(if c.ok() { 0 } else { 1 });
         }
+        "every-input" => {
+            let source = match read_source(rest) {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("p2w: {e}");
+                    std::process::exit(2);
+                }
+            };
+            match rust_p2w::every_input::check(&source) {
+                Ok(reports) => {
+                    for r in &reports {
+                        println!("{}", r.text());
+                    }
+                    std::process::exit(if reports.iter().all(|r| r.ok()) { 0 } else { 1 });
+                }
+                Err(e) => {
+                    eprintln!("p2w: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
         "concepts" => {
             let source = match read_source(rest) {
                 Ok(s) => s,
@@ -226,6 +247,9 @@ USAGE:
                             exit 0 = compiles, 1 = errors, 2 = bad invocation
                             --profile mojo  adds the Mojo-bridge findings
     p2w concepts [FILE]     concept evidence only, as JSON
+    p2w every-input [FILE]  run each int/bool function on every small input
+                            (docs/CONTRACTS.md, level 1); one line each,
+                            exit 1 if any breaks a contract, errors or hangs
     p2w lean [FILE]         its int functions as Lean 4 definitions
                             (docs/VERIFY.md); the rest listed with reasons
     p2w prove [FILE]        check a reduced-Lean file's theorems; prints what
