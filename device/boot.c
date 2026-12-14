@@ -307,11 +307,30 @@ int p2w_host_read_temperature(void) {
     return p2w_float(27.0 - (volts - 0.706) / 0.001721);
 }
 
-/* The runtime's generic release path references this for every program. No
- * file can be open on a board: open() itself has no definition here, so a
- * program that calls it fails at link time. */
+/* No file can be open on a board: open() itself has no definition here, so a
+ * program that calls it fails at link time. The runtime still references the
+ * other four: close from its generic release path, readline/read/write from
+ * its generic method dispatch, which any program reaches with a method call
+ * the compiler can't resolve (units.py's `self._same(other)`, for one). They
+ * are unreachable without an open file; the ESP32-S3 layer stubs the same. */
 void p2w_host_file_close(int handle) {
     (void)handle;
+}
+
+int p2w_host_file_readline(int handle) {
+    (void)handle;
+    return 0;
+}
+
+int p2w_host_file_read(int handle) {
+    (void)handle;
+    return 0;
+}
+
+void p2w_host_file_write(int handle, const unsigned char *text, int len) {
+    (void)handle;
+    (void)text;
+    (void)len;
 }
 
 /* every(ms, handler): timers kept here; after main returns the scheduler runs
