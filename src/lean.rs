@@ -145,11 +145,12 @@ pub fn to_lean(source: &str) -> Result<LeanTranslation, CompileError> {
 }
 
 /// Candidate measures for a recursive function, as Lean text, in the order
-/// tried: each parameter the recursive calls change (passes something
+/// tried: each parameter some recursive call changes (passes something
 /// other than the parameter itself, or the body reassigns), as `p.toNat`;
 /// then the gap between a changed parameter and another, `(q - p).toNat`
-/// and `(p - q).toNat` (`sum_range(i + 1, n)` counts up to `n`). Empty
-/// when the calls change nothing.
+/// and `(p - q).toNat` (`sum_range(i + 1, n)` counts up to `n`); then the
+/// sum of the changed ones, `x.toNat + y.toNat` (`drain` takes one from
+/// either pile). Empty only when no call changes anything.
 fn measures(name: &str, params: &[String], body: &[Stmt]) -> Vec<String> {
     let mut calls: Vec<Vec<Expr>> = Vec::new();
     crate::roles::for_each_expr(body, &mut |e| {
@@ -170,7 +171,7 @@ fn measures(name: &str, params: &[String], body: &[Stmt]) -> Vec<String> {
         .enumerate()
         .filter(|(i, p)| {
             assigned.contains(*p)
-                || calls.iter().all(|args| {
+                || calls.iter().any(|args| {
                     !matches!(args.get(*i).map(|a| &a.kind), Some(ExprKind::Name(n)) if n == *p)
                 })
         })
@@ -185,6 +186,13 @@ fn measures(name: &str, params: &[String], body: &[Stmt]) -> Vec<String> {
             out.push(format!("({} - {}).toNat", ident(q), ident(p)));
             out.push(format!("({} - {}).toNat", ident(p), ident(q)));
         }
+    }
+    if changed.len() > 1 {
+        let sum: Vec<String> = changed
+            .iter()
+            .map(|p| format!("{}.toNat", ident(p)))
+            .collect();
+        out.push(sum.join(" + "));
     }
     out
 }
@@ -739,6 +747,27 @@ mod tests {
     /// Counting up: no parameter goes down, but the gap to `n` does, and the
     /// checker proves it. When nothing proves, the first candidate is kept
     /// and Lean refuses it with a counterexample.
+    /// Two piles, one taken from at a time: neither parameter changes in
+    /// every call, so the measure is their sum. Only calls that change
+    /// nothing at all are refused as never finishing.
+    #[test]
+    fn a_measure_can_be_the_sum_of_the_changing_parameters() {
+        let t = lean(
+            "def drain(x: int, y: int) -> int:\n    if x <= 0 and y <= 0:\n        return 0\n    if x > 0:\n        return 1 + drain(x - 1, y)\n    return 1 + drain(x, y - 1)\n\ndef stuck(x: int, y: int) -> int:\n    if x <= 0:\n        return y\n    return stuck(x, y)\n",
+        );
+        assert!(
+            t.lean.contains("termination_by x.toNat + y.toNat"),
+            "{}",
+            t.lean
+        );
+        assert_eq!(t.refused.len(), 1, "{:?}", t.refused);
+        assert!(
+            t.refused[0].2.contains("same values every time"),
+            "{:?}",
+            t.refused
+        );
+    }
+
     #[test]
     fn the_measure_is_the_first_one_the_checker_proves() {
         let t = lean(

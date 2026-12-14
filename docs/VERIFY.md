@@ -241,8 +241,9 @@ structural recursion, so a recursive `def` without `termination_by` is
 refused. The translator writes the measure, a count with negatives
 counting as 0: it tries each parameter the recursive calls change
 (`n.toNat`), then the gap between a changed parameter and another
-(`(n - i).toNat`, for `sum_range(i + 1, n)` counting up), and keeps the
-first the checker proves; if none proves, the first, which Lean then
+(`(n - i).toNat`, for `sum_range(i + 1, n)` counting up), then the sum of
+the changing ones (`x.toNat + y.toNat`, for `drain`, which takes from one
+pile or the other), and keeps the first the checker proves; if none proves, the first, which Lean then
 refuses with a counterexample. Then `decreasing_by all_goals omega` (`omega` alone proves
 only the first of two calls' goals, so Fibonacci fails without
 `all_goals`). Each call gives a goal, `(n - 1).toNat < n.toNat`, under the
@@ -273,8 +274,10 @@ outside the reduced set. Naming the cases (`with | case1 ...`) is left out:
 bullets do the same. Products of two unknowns (`n * fact (n - 1) ≥ 1`) are
 beyond `omega`, in Lean too.
 
-Limits: a measure outside the candidates (a sum of two parameters, say)
-isn't found, and the function is refused by Lean. `gcd(a, b)` is out of
+Limits: a measure outside the candidates (x goes down, or x stays and y
+goes down: a lexicographic order) isn't found, and Lean refuses the
+function. A function is refused as never finishing only when no call
+changes any parameter. `gcd(a, b)` is out of
 reach either way: `a % b` with `b` a variable is opaque to Lean's `omega`
 too. A measure the student names would cover the first.
 

@@ -31,3 +31,11 @@ def tens_between(i: int, n: int) -> int:
     if i >= n:
         return 0
     return 1 + tens_between(i + 10, n)
+
+
+def two_piles(x: int, y: int) -> int:
+    if x <= 0 and y <= 0:
+        return 0
+    if x > 0:
+        return 1 + two_piles(x - 10, y)
+    return 1 + two_piles(x, y - 10)
