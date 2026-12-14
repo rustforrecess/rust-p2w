@@ -64,7 +64,7 @@ fn source_of(module: &str) -> Option<&'static str> {
 }
 
 /// The names a module defines at top level, in source order.
-fn top_level_names(stmts: &[Stmt]) -> Vec<String> {
+pub(crate) fn top_level_names(stmts: &[Stmt]) -> Vec<String> {
     let mut out = Vec::new();
     for s in stmts {
         let n = match &s.kind {
@@ -83,7 +83,7 @@ fn top_level_names(stmts: &[Stmt]) -> Vec<String> {
 
 /// Rename every reference in `stmts` (definitions, names, calls, class
 /// bases, class-name attribute bases) through `map`.
-fn rename(stmts: &mut [Stmt], map: &BTreeMap<String, String>) {
+pub(crate) fn rename(stmts: &mut [Stmt], map: &BTreeMap<String, String>) {
     for s in stmts.iter_mut() {
         match &mut s.kind {
             StmtKind::Def { name, .. }
@@ -459,7 +459,7 @@ pub fn lower_modules(program: &mut Vec<Stmt>) -> Result<(), CompileError> {
 /// what keeps `capabilities()` exact: robot.py's `tilt()` calls the host's
 /// `_tilt_deg`, and a program that never asks for the tilt must not import
 /// it.
-fn prune_unreached(spliced: &mut Vec<Stmt>, program: &[Stmt]) {
+pub(crate) fn prune_unreached(spliced: &mut Vec<Stmt>, program: &[Stmt]) {
     fn defined(s: &Stmt) -> Option<&str> {
         match &s.kind {
             StmtKind::Def { name, .. } | StmtKind::ClassDef { name, .. } => Some(name),

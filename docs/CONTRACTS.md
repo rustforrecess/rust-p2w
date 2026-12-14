@@ -3,8 +3,9 @@
 **Status (2026-12-14): step 1 partly built: `requires`, `invariant` and
 `implies` are checked while running, on every surface, with CPython's
 AssertionError and message; `ensures` and `decreases` are not built yet.
-"Call-site facts" (how contracts.py becomes one file for two worlds) and
-"How sure" (levels of checking) are proposals.** Facts about p2w below were
+Each message is written once, in contracts.py, which p2w compiles except
+its CPython-only section ("Call-site facts", built 2026-12-14). "How sure"
+(levels of checking) is a proposal.** Facts about p2w below were
 checked by running it; facts about Lean were measured in 4.36.0 for
 docs/VERIFY.md, and the ones this proposal still needs are listed under
 "Measure first".
@@ -187,13 +188,11 @@ Grammatical Framework (Ranta), by way of loom.
 
 ## Checked while running
 
-Today (step 1) the check has two implementations held to one text: p2w
-consumes the `contracts` import and rewrites each contract in the front end
-(`src/contracts.rs`) into `if not (c): raise AssertionError(message)`, and
-CPython runs `stdlib/contracts.py`, which rebuilds the same message by
-reading the calling frame; `contracts_fail_with_cpythons_message` holds the
-two to the same text. "Call-site facts" below replaces this with one
-`contracts.py` that p2w compiles too, like `units.py`. Each failure
+p2w consumes the `contracts` import and rewrites each contract in the
+front end (`src/contracts.rs`) into a test and, when it fails, a call of
+the message function in `stdlib/contracts.py`; CPython runs the same file
+(see "Call-site facts" below), and `contracts_fail_with_cpythons_message`
+checks that both give the same text. Each failure
 raises one exception kind, worded in the student's terms and naming the
 line. The kind is `AssertionError` (decided 2026-12-14): what a failed
 `assert` raises in Python (and in Java), a built-in students already meet,
@@ -271,10 +270,10 @@ blue tier keeps the rule already agreed for one: what runs while compiling
 must finish, have no effects, and reach no capabilities
 (docs/DYNAMISM.md section 2).
 
-**Measure first.** p2w parses a module's whole file before dropping
-stand-ins, so the CPython-only functions must parse in p2w: nested `def`s,
-imports inside a function, `sys._getframe(...)`, `f_code.co_positions()`.
-Check that before writing the file.
+**Measured (2026-12-14).** p2w parses the whole file before dropping
+the CPython-only functions, and they do parse: nested `def`s, imports
+inside a function, `sys._getframe(...)`, set comprehensions.
+`the_cpython_only_list_matches_the_file` keeps it so.
 
 ## How sure: levels of checking
 

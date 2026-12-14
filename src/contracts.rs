@@ -3,18 +3,21 @@
 //! anything else in the front end runs, so every surface (WASM, native,
 //! the step debugger) checks them the same way.
 //!
-//! `requires(c)` and `invariant(c)` become `if not (c): raise
-//! AssertionError(...)`, the message built from the student's own text of
-//! the condition (sliced from the source, as CPython's
-//! `ast.get_source_segment` gives it), the function or loop, the line, and
-//! each variable's value. `implies(a, b)` becomes a call of a spliced
-//! helper that evaluates both arguments, as CPython's function call does.
+//! `requires(c)` becomes `if not (c): contracts.requires_failed(function,
+//! text, line, names, values)`, and `invariant(c)` the same with
+//! `invariant_failed` and the loop's line: every fact is known here (the
+//! text is the student's own, sliced from the source as CPython's
+//! `ast.get_source_segment` gives it), and only the values, `str()` of each
+//! variable, are worked out while running, when the check fails.
+//! `implies(a, b)` becomes a call of the module's `implies`.
 //!
-//! `stdlib/contracts.py` is CPython's side and is never spliced: the
-//! import is consumed here. It recovers the same facts from the calling
-//! frame and builds the same messages.
+//! The messages are written once, in `stdlib/contracts.py`, which is then
+//! spliced in like any Python-written module, minus its CPython-only
+//! section (`CPYTHON_ONLY`): CPython runs `requires` and `invariant`
+//! themselves, which read the calling frame and call the same `_failed`
+//! functions.
 
-use crate::ast::{BinOp, Expr, ExprKind, Stmt, StmtKind, UnOp};
+use crate::ast::{Expr, ExprKind, Stmt, StmtKind, UnOp};
 use crate::error::{CompileError, ErrorKind};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -35,8 +38,18 @@ const NAMES: &[(&str, Kind)] = &[
     ("implies", Kind::Implies),
 ];
 
-/// The helper `implies(a, b)` becomes: a name no program can write.
-const IMPLIES: &str = "contracts.implies";
+const SOURCE: &str = include_str!("../stdlib/contracts.py");
+
+/// The functions of `stdlib/contracts.py` that only CPython runs: p2w has
+/// rewritten every contract before the file is spliced, so it drops them.
+/// `the_cpython_only_list_matches_the_file` keeps this in step.
+pub(crate) const CPYTHON_ONLY: &[&str] = &["requires", "invariant", "_site", "_names", "_read"];
+
+/// The module's names once spliced: `contracts.implies`, a name no
+/// program can write.
+fn spliced(name: &str) -> String {
+    format!("contracts.{name}")
+}
 
 fn kind_of(name: &str) -> Option<Kind> {
     NAMES.iter().find(|(n, _)| *n == name).map(|(_, k)| *k)
@@ -62,7 +75,6 @@ struct Cx<'a> {
     /// Names bound to the module itself (`import contracts as c`).
     modules: BTreeSet<String>,
     source: &'a str,
-    used_implies: bool,
 }
 
 /// Rewrite the contracts in `program` (docs/CONTRACTS.md). A program that
@@ -113,43 +125,39 @@ pub fn lower(program: &mut Vec<Stmt>, source: &str) -> Result<(), CompileError> 
         local,
         modules,
         source,
-        used_implies: false,
     };
     cx.block(program, None, None)?;
-    if cx.used_implies {
-        program.insert(0, implies_def());
-    }
+    splice(program)
+}
+
+/// `stdlib/contracts.py` without its CPython-only section, every name
+/// renamed `contracts.<name>`, and only what the program reaches.
+fn splice(program: &mut Vec<Stmt>) -> Result<(), CompileError> {
+    let mut stmts = p2w_side()?;
+    let map = crate::modules::top_level_names(&stmts)
+        .into_iter()
+        .map(|n| {
+            let to = spliced(&n);
+            (n, to)
+        })
+        .collect();
+    crate::modules::rename(&mut stmts, &map);
+    crate::modules::prune_unreached(&mut stmts, program);
+    stmts.append(program);
+    *program = stmts;
     Ok(())
 }
 
-/// `def contracts.implies(a, b): return not a or b`: both arguments are
-/// evaluated before the call, as in CPython.
-fn implies_def() -> Stmt {
-    let name = |n: &str| mk(ExprKind::Name(n.to_string()), 0);
-    let value = mk(
-        ExprKind::Bin(
-            BinOp::Or,
-            Box::new(mk(ExprKind::Unary(UnOp::Not, Box::new(name("a"))), 0)),
-            Box::new(name("b")),
-        ),
-        0,
+/// The file as p2w compiles it: parsed whole, then the CPython-only
+/// functions and the docstrings dropped.
+fn p2w_side() -> Result<Vec<Stmt>, CompileError> {
+    let tokens = crate::lexer::lex(SOURCE)?;
+    let mut stmts = crate::parser::parse(&tokens)?;
+    stmts.retain(
+        |s| !matches!(&s.kind, StmtKind::Def { name, .. } if CPYTHON_ONLY.contains(&name.as_str())),
     );
-    Stmt {
-        kind: StmtKind::Def {
-            name: IMPLIES.to_string(),
-            params: vec!["a".to_string(), "b".to_string()],
-            param_types: vec![None, None],
-            defaults: Vec::new(),
-            return_type: None,
-            body: vec![Stmt {
-                kind: StmtKind::Return(Some(value)),
-                line: 0,
-                span: (0, 0),
-            }],
-        },
-        line: 0,
-        span: (0, 0),
-    }
+    crate::hoist::drop_docstrings(&mut stmts);
+    Ok(stmts)
 }
 
 impl Cx<'_> {
@@ -251,8 +259,7 @@ impl Cx<'_> {
                     "`implies` takes two conditions, like implies(a, b)".into(),
                 ));
             }
-            self.used_implies = true;
-            e.kind = ExprKind::Call(IMPLIES.to_string(), args);
+            e.kind = ExprKind::Call(spliced("implies"), args);
         }
         Ok(())
     }
@@ -295,15 +302,17 @@ impl Cx<'_> {
         self.rewrite_expr(&mut cond, line)?;
         let text = self.text(&cond);
         let names = names_in(&cond);
-        let head = match (kind, func, loop_line) {
-            (Kind::Requires, Some(f), _) => format!("`{f}` needs {text}"),
+        let str_lit = |s: String| mk(ExprKind::Str(s), line);
+        let int_lit = |n: usize| mk(ExprKind::Int(n as i64), line);
+        let (failed, first) = match (kind, func, loop_line) {
+            (Kind::Requires, Some(f), _) => ("requires_failed", str_lit(f.to_string())),
             (Kind::Requires, None, _) => {
                 return Err(err(
                     line,
                     "`requires` belongs in a function's first lines".into(),
                 ));
             }
-            (Kind::Invariant, _, Some(l)) => format!("the loop on line {l} should keep {text}"),
+            (Kind::Invariant, _, Some(l)) => ("invariant_failed", int_lit(l)),
             (Kind::Invariant, _, None) => {
                 return Err(err(
                     line,
@@ -312,38 +321,34 @@ impl Cx<'_> {
             }
             _ => unreachable!("handled above"),
         };
-        let joiner = if kind == Kind::Requires {
-            ", but was called with "
-        } else {
-            ", but "
-        };
-        let str_lit = |s: String| mk(ExprKind::Str(s), line);
-        let mut message = str_lit(head);
-        let add = |a: Expr, b: Expr| mk(ExprKind::Bin(BinOp::Add, Box::new(a), Box::new(b)), line);
-        for (i, n) in names.iter().enumerate() {
-            let lead = if i == 0 {
-                joiner.to_string()
-            } else {
-                ", ".to_string()
-            };
-            message = add(message, str_lit(format!("{lead}{n} = ")));
-            message = add(
-                message,
+        let name_list = names.iter().map(|n| str_lit(n.clone())).collect();
+        let value_list = names
+            .iter()
+            .map(|n| {
                 mk(
                     ExprKind::Call("str".into(), vec![mk(ExprKind::Name(n.clone()), line)]),
                     line,
-                ),
-            );
-        }
-        message = add(message, str_lit(format!(" (line {line}).")));
+                )
+            })
+            .collect();
+        let call = mk(
+            ExprKind::Call(
+                spliced(failed),
+                vec![
+                    first,
+                    str_lit(text),
+                    int_lit(line),
+                    mk(ExprKind::List(name_list), line),
+                    mk(ExprKind::List(value_list), line),
+                ],
+            ),
+            line,
+        );
         Ok(Stmt {
             kind: StmtKind::If {
                 cond: mk(ExprKind::Unary(UnOp::Not, Box::new(cond)), line),
                 body: vec![Stmt {
-                    kind: StmtKind::Raise {
-                        class: "AssertionError".into(),
-                        message,
-                    },
+                    kind: StmtKind::Expr(call),
                     line,
                     span: (0, 0),
                 }],
@@ -462,6 +467,33 @@ mod tests {
             .contains("`implies` takes two conditions")
         );
         assert!(refusal("from contracts import assume\n").contains("there's no `assume`"));
+    }
+
+    /// stdlib/contracts.py parses in p2w (the CPython-only section too,
+    /// since the whole file is parsed before it is dropped), CPYTHON_ONLY
+    /// names exactly the functions under the file's "CPython only" heading,
+    /// and the contract calls themselves are among them.
+    #[test]
+    fn the_cpython_only_list_matches_the_file() {
+        use crate::ast::StmtKind;
+        let marker = "# CPython only";
+        let at = super::SOURCE
+            .find(marker)
+            .expect("the CPython-only heading");
+        let marker_line = super::SOURCE[..at].lines().count() + 1;
+        let tokens = crate::lexer::lex(super::SOURCE).unwrap();
+        let stmts = crate::parser::parse(&tokens).unwrap();
+        let below: Vec<&str> = stmts
+            .iter()
+            .filter_map(|s| match &s.kind {
+                StmtKind::Def { name, .. } if s.line > marker_line => Some(name.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(below, super::CPYTHON_ONLY);
+        assert!(super::CPYTHON_ONLY.contains(&"requires"));
+        assert!(super::CPYTHON_ONLY.contains(&"invariant"));
+        assert!(super::p2w_side().is_ok());
     }
 
     #[test]

@@ -1,29 +1,97 @@
 """Contracts (docs/CONTRACTS.md): what a function needs, what stays true
 round a loop, and `implies`.
 
-This is CPython's side only. p2w never splices this file: it consumes the
-import and rewrites each contract into a check (src/contracts.rs), so this
-file may use what p2w doesn't compile. The two must raise the same
-AssertionError with the same message; here the message is rebuilt from
-the calling frame: the call's own source text (ast.get_source_segment,
-the same bytes p2w slices), the function's name or the loop's line, and
-each variable the condition reads, in the order they first appear.
+One file, two worlds, like units.py. Each message is written once, in the
+`..._failed` functions, which both p2w and CPython run. A contract's facts
+(the function, the condition's text, the line, the variables it reads) are
+known while compiling, so p2w's front end (src/contracts.rs) turns
+`requires(n >= 0)` into `if not (n >= 0): requires_failed(...)` with those
+facts written in, and the values turned into text only when it fails.
+CPython runs `requires` itself, which finds the same facts by reading the
+calling frame. The functions under "CPython only" are dropped by p2w, as
+robot.py's stand-ins are; a test keeps that list in step with this file.
 """
 
-import ast
-import linecache
-import sys
+
+def requires_failed(
+    function: str, text: str, line: int, names: list[str], values: list[str]
+) -> None:
+    raise AssertionError(
+        "`"
+        + function
+        + "` needs "
+        + text
+        + _values(", but was called with ", names, values)
+        + " (line "
+        + str(line)
+        + ")."
+    )
 
 
-def _site(depth):
-    """(frame, the contract's ast.Call node, the source, the loop's line or
-    None) for the contract being run `depth` frames up."""
-    frame = sys._getframe(depth + 1)
+def invariant_failed(
+    loop_line: int, text: str, line: int, names: list[str], values: list[str]
+) -> None:
+    raise AssertionError(
+        "the loop on line "
+        + str(loop_line)
+        + " should keep "
+        + text
+        + _values(", but ", names, values)
+        + " (line "
+        + str(line)
+        + ")."
+    )
+
+
+def _values(joiner: str, names: list[str], values: list[str]) -> str:
+    out = ""
+    for i in range(len(names)):
+        lead = joiner if i == 0 else ", "
+        out = out + lead + names[i] + " = " + values[i]
+    return out
+
+
+def implies(a, b):
+    """a -> b: true unless a holds and b doesn't."""
+    return (not a) or b
+
+
+# CPython only -------------------------------------------------------------
+# p2w drops these (CPYTHON_ONLY in src/contracts.rs): it has rewritten every
+# contract into a test and a call of the functions above before this file
+# is spliced, so nothing calls them there.
+
+
+def requires(condition):
+    """What a function needs from its caller, checked at its first lines."""
+    if not condition:
+        frame, call, text, _ = _site()
+        names = _names(call)
+        values = _read(frame, names)
+        requires_failed(frame.f_code.co_name, text, frame.f_lineno, names, values)
+
+
+def invariant(condition):
+    """What stays true each time round a loop, checked each time round."""
+    if not condition:
+        frame, call, text, loop = _site()
+        names = _names(call)
+        values = _read(frame, names)
+        invariant_failed(loop, text, frame.f_lineno, names, values)
+
+
+def _site():
+    """(frame, the condition's ast node, its source text, the loop's line)
+    for the contract call two frames up: the caller of requires/invariant."""
+    import ast
+    import linecache
+    import sys
+
+    frame = sys._getframe(2)
     code = frame.f_code
     position = list(code.co_positions())[frame.f_lasti // 2]
     source = "".join(linecache.getlines(code.co_filename))
     tree = ast.parse(source)
-    loops = []
 
     def visit(node, loop):
         if isinstance(node, ast.Call):
@@ -40,15 +108,20 @@ def _site(depth):
         return None
 
     found = visit(tree, None)
-    if found is None:
-        return frame, None, source, None
+    if found is None or not found[0].args:
+        return frame, None, "?", None
     call, loop = found
-    return frame, call, source, loop
+    arg = call.args[0]
+    return frame, arg, ast.get_source_segment(source, arg), loop
 
 
 def _names(node):
     """The variables `node` reads, each once, in source order: not the ones a
     comprehension binds, and not the names of functions called."""
+    import ast
+
+    if node is None:
+        return []
     bound = set()
     for n in ast.walk(node):
         if isinstance(n, ast.comprehension):
@@ -62,44 +135,12 @@ def _names(node):
         if isinstance(n, ast.Name) and n.id not in bound and id(n) not in called
     )
     out = []
-    for _, _, name in found:
-        if name not in out:
-            out.append(name)
+    for entry in found:
+        if entry[2] not in out:
+            out.append(entry[2])
     return out
 
 
-def _fail(head, joiner, frame, arg, line):
-    names = _names(arg) if arg is not None else []
-    parts = [head]
-    for i, n in enumerate(names):
-        value = frame.f_locals.get(n, frame.f_globals.get(n))
-        parts.append((joiner if i == 0 else ", ") + n + " = " + str(value))
-    parts.append(" (line " + str(line) + ").")
-    raise AssertionError("".join(parts))
-
-
-def requires(condition):
-    """What a function needs from its caller, checked at its first lines."""
-    if condition:
-        return
-    frame, call, source, _ = _site(1)
-    arg = call.args[0] if call is not None and call.args else None
-    text = ast.get_source_segment(source, arg) if arg is not None else "?"
-    head = "`" + frame.f_code.co_name + "` needs " + text
-    _fail(head, ", but was called with ", frame, arg, frame.f_lineno)
-
-
-def invariant(condition):
-    """What stays true each time round a loop, checked each time round."""
-    if condition:
-        return
-    frame, call, source, loop = _site(1)
-    arg = call.args[0] if call is not None and call.args else None
-    text = ast.get_source_segment(source, arg) if arg is not None else "?"
-    head = "the loop on line " + str(loop) + " should keep " + text
-    _fail(head, ", but ", frame, arg, frame.f_lineno)
-
-
-def implies(a, b):
-    """a → b: true unless a holds and b doesn't."""
-    return (not a) or b
+def _read(frame, names):
+    """Each variable's value as text, the way p2w's `str` gives it."""
+    return [str(frame.f_locals.get(n, frame.f_globals.get(n))) for n in names]

@@ -39,10 +39,12 @@ CPython (`PYTHONPATH=stdlib python …`) like any probe. A module that is also
 a host table (`robot.py`) declares the table's names as CPython stand-ins;
 p2w takes those from the host and splices only the rest, and
 `robot_py_declares_exactly_the_host_table` fails if the two drift.
-`contracts.py` is the one CPython-only file: p2w never compiles it, because
-`src/contracts.rs` consumes the import and rewrites each contract into a
-check in the front end; the two must raise the same AssertionError text
-(docs/CONTRACTS.md, checked by `contracts_fail_with_cpythons_message`).
+`contracts.py` has one CPython-only section: `src/contracts.rs` rewrites
+each contract into a test and a call of the file's `..._failed` function
+(the message, written once), then splices the file minus the functions in
+`CPYTHON_ONLY`, which read the calling frame for CPython. Those must still
+parse in p2w; `the_cpython_only_list_matches_the_file` checks the list and
+the parse (docs/CONTRACTS.md, "Call-site facts").
 
 ## Generated documents — regenerate, never hand-edit
 
