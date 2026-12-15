@@ -4931,8 +4931,9 @@ fn float_text(x: f64, kind: u8, prec: i32) -> Value {
 
 // --- math + random ----------------------------------------------------------
 //
-// The same pinned `libm` the WASM backend compiled to WAT (src/math_wat.rs),
-// so the two targets agree to the LAST BIT; xorshift64* below must stay
+// Transcendentals are the CORE-MATH port the WASM backend compiled to WAT
+// (src/math_wat.rs), so the two targets agree to the LAST BIT; the `libm`
+// crate supplies only exact operations. xorshift64* below must stay
 // bit-identical to the WAT `$rnd_next` and the Stepper's `rnd_next` — a
 // divergence is a language fork.
 

@@ -7345,7 +7345,7 @@ struct Gen {
     from_random: std::collections::HashSet<String>,
     uses_random: bool,
     /// Fractional-capable `**` or math.exp/log/log2/log10/pow anywhere:
-    /// splice the vendored libm WAT (src/math_wat.rs) into the module.
+    /// splice the vendored math WAT (src/math_wat.rs) into the module.
     uses_math: bool,
     uses_floormod: bool,
     /// Set when `input()` is used, so the `env.read_char` import and the

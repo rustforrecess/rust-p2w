@@ -325,8 +325,10 @@ fn backends_agree_or_the_differences_are_written_down() {
          - **WASM-GC** — `compile_to_wat`. The browser IDE path. No linear \
          memory; the engine owns memory.\n\
          - **Linear memory** — `compile_to_llvm_ir` + `runtime/`. The Pico \
-         target, and what the component/jco path runs. Reference counted, and \
-         it links `libm`.\n\n\
+         target, and what the component/jco path runs. Reference counted. \
+         No C math library: transcendentals are the CORE-MATH port both \
+         backends share, and the Rust `libm` crate supplies only the exact \
+         operations (sqrt, fma, floor, ceil, trunc, rint, fabs).\n\n\
          Error WORDING is not compared — the two have always phrased things \
          differently. A row appears only when a program **works on one and not \
          the other**, or produces a **different value**.\n\n\

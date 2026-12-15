@@ -7,7 +7,7 @@ Regenerate with `P2W_DIFF=1 P2W_BLESS=1 cargo test --test backend_diff`. It is o
 ## The two
 
 - **WASM-GC** — `compile_to_wat`. The browser IDE path. No linear memory; the engine owns memory.
-- **Linear memory** — `compile_to_llvm_ir` + `runtime/`. The Pico target, and what the component/jco path runs. Reference counted, and it links `libm`.
+- **Linear memory** — `compile_to_llvm_ir` + `runtime/`. The Pico target, and what the component/jco path runs. Reference counted. No C math library: transcendentals are the CORE-MATH port both backends share, and the Rust `libm` crate supplies only the exact operations (sqrt, fma, floor, ceil, trunc, rint, fabs).
 
 Error WORDING is not compared — the two have always phrased things differently. A row appears only when a program **works on one and not the other**, or produces a **different value**.
 

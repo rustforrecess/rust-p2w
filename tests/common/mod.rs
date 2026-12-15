@@ -646,9 +646,10 @@ pub fn groups() -> Vec<Group> {
         },
         Group {
             title: "Trigonometry",
-            note: "sin/cos/tan/asin/acos/atan/atan2/hypot/tanh through the same \
-                   vendored libm as exp/log (bit-identical on WASM and \
-                   native); radians/degrees are CPython's own one multiply \
+            note: "sin/cos/tan/asin/acos/atan/atan2/hypot/tanh, correctly \
+                   rounded, from the same CORE-MATH port as exp/log \
+                   (bit-identical on WASM, native and the Stepper); \
+                   radians/degrees are CPython's own one multiply \
                    by pi/180. Robots need these for heading and distance to \
                    x/y, the bearing to a target, and latitude/longitude to \
                    metres. `from math import pi` binds a float where the \

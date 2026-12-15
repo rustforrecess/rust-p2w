@@ -290,10 +290,11 @@ semantics and leak-freedom are oracle-gated). Differences:
   shadows the module, like CPython.
   **Known gap:** outside a function's domain (`math.asin(2.0)`,
   `math.log(-1.0)`, `math.sqrt(-1.0)`) CPython raises `ValueError: math
-  domain error`; p2w returns `nan`. The transcendentals come from the same
-  pinned libm on WASM and native (bit-identical); the debugger uses Rust's
-  std maths, which can differ in the last digit on some inputs, as two
-  CPythons on different platforms can.
+  domain error`; p2w returns `nan`. The transcendentals are correctly
+  rounded and come from one source, the CORE-MATH port
+  (src/crmath_core.rs), on WASM, native and in the debugger, so all three
+  agree to the last bit. CPython uses its platform's maths library, so a
+  last digit can differ from a given computer's CPython.
 - **Nested functions and closures** work on both backends and in the debugger.
   A nested `def` is **lifted to module level**, and any variable it captures
   from the enclosing function becomes a leading parameter passed at each call

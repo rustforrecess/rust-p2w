@@ -87,7 +87,7 @@ pub struct Module {
     pub elem_declares: Vec<String>,
     pub funcs: Vec<Func>,
     /// Pre-rendered WAT spliced in verbatim before the closing paren —
-    /// the vendored libm math (memory + global + functions + data) when
+    /// the vendored CORE-MATH port (memory + global + functions + data) when
     /// a program uses it. Text-format fields may appear in any order.
     pub raw: Vec<String>,
 }

@@ -5213,9 +5213,9 @@ fn host_handler_args(
 ///
 /// Transcendentals ported from CORE-MATH (src/crmath.rs) are correctly
 /// rounded, the same bits the compiled backends compute from the same
-/// source, wherever the Stepper runs. The rest still use std's f64 methods:
-/// in the browser, wasm32 std routes those to the libm crate, as the
-/// compiled module does; on a native host, to the platform libm.
+/// source, wherever the Stepper runs. The rest (sqrt, fabs, floor, ceil,
+/// trunc) are std's f64 methods: exact operations with one right answer, so
+/// the same everywhere too.
 fn math_call(func: &str, args: &[Value]) -> Result<Value, String> {
     // math.pow is the one two-argument function; always float (CPython).
     if matches!(func, "pow" | "atan2" | "hypot") {

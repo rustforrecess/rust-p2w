@@ -234,7 +234,7 @@ A method's last parameters may have defaults, as in CPython: `Sensor('ir')` fill
 
 ## Trigonometry
 
-sin/cos/tan/asin/acos/atan/atan2/hypot/tanh through the same vendored libm as exp/log (bit-identical on WASM and native); radians/degrees are CPython's own one multiply by pi/180. Robots need these for heading and distance to x/y, the bearing to a target, and latitude/longitude to metres. `from math import pi` binds a float where the import runs, as in CPython. Known gap: outside a function's domain (asin(2.0), log(-1.0)) CPython raises ValueError; p2w returns nan.
+sin/cos/tan/asin/acos/atan/atan2/hypot/tanh, correctly rounded, from the same CORE-MATH port as exp/log (bit-identical on WASM, native and the Stepper); radians/degrees are CPython's own one multiply by pi/180. Robots need these for heading and distance to x/y, the bearing to a target, and latitude/longitude to metres. `from math import pi` binds a float where the import runs, as in CPython. Known gap: outside a function's domain (asin(2.0), log(-1.0)) CPython raises ValueError; p2w returns nan.
 
 | program | where | result |
 |---|---|---|
