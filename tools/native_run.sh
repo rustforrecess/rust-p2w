@@ -29,6 +29,20 @@ LIB=$(cargo metadata --manifest-path runtime/Cargo.toml --format-version 1 --no-
   | sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p')/release/p2w_rt.lib
 [ -f "$LIB" ] || { echo "FAIL: staticlib not found at $LIB"; exit 1; }
 
+# The emitter, built once and run directly: one build for the whole run, so
+# every case uses the same compiler (a per-case `cargo run` costs ~3 s of
+# cargo and would pick up any source edited mid-run).
+echo "building the emitter…"
+cargo build -q --example emit_ll >/dev/null 2>&1 || {
+  echo "FAIL: emitter build"; exit 1; }
+EMIT=$(cargo metadata --format-version 1 --no-deps \
+  | sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p')/debug/examples/emit_ll
+[ -f "$EMIT" ] || [ -f "$EMIT.exe" ] || { echo "FAIL: emitter not found at $EMIT"; exit 1; }
+
+# Cases run JOBS at a time (each writes only $OUT/<its name>.*); their
+# reports are printed in the order the cases are listed, after all finish.
+JOBS=${JOBS:-6}
+
 # Byte sink for p2w_print + a leak readout: at process exit, print the live
 # heap-object count to stderr so the harness can gate on RC correctness.
 #
@@ -120,16 +134,18 @@ EOF
 sed 's/void p2w_putc(unsigned char c) { putchar(c); }/void p2w_putc(unsigned char c) { putchar(c); fflush(stdout); }/' \
   "$OUT/putc.c" > "$OUT/putc_flush.c"
 grep -q 'fflush(stdout); }' "$OUT/putc_flush.c" || { echo "FAIL: couldn't make the flushing shim"; exit 1; }
+for shim in putc putc_flush; do
+  clang -c "$OUT/$shim.c" -o "$OUT/$shim.o" 2>"$OUT/$shim.err" || {
+    echo "FAIL: compiling $shim.c"; cat "$OUT/$shim.err"; exit 1; }
+done
 
 # A case: name | source | expected-stdout.  Use \n in source for newlines.
-run_case() {
+_run_case() {
   local name="$1" src="$2" want="$3"
-  printf '%b' "$src" | cargo run -q --example emit_ll > "$OUT/$name.ll" 2>"$OUT/$name.err" || {
+  printf '%b' "$src" | "$EMIT" > "$OUT/$name.ll" 2>"$OUT/$name.err" || {
     echo "FAIL [$name]: emit"; cat "$OUT/$name.err"; return 1; }
-  clang -Wno-override-module -c "$OUT/$name.ll" -o "$OUT/$name.o" 2>"$OUT/$name.err" || {
-    echo "FAIL [$name]: clang compile"; cat "$OUT/$name.err"; return 1; }
-  clang -Wno-override-module "$OUT/$name.o" "$OUT/putc.c" "$LIB" -o "$OUT/$name.exe" \
-    2>"$OUT/$name.err" || { echo "FAIL [$name]: link"; cat "$OUT/$name.err"; return 1; }
+  clang -Wno-override-module "$OUT/$name.ll" "$OUT/putc.o" "$LIB" -o "$OUT/$name.exe" \
+    2>"$OUT/$name.err" || { echo "FAIL [$name]: build"; cat "$OUT/$name.err"; return 1; }
   # strip CR: the Windows CRT writes \n as \r\n in text mode. A runtime trap
   # spin-loops (device behavior), so cap each run — a hang is a bug, not a pass.
   local got; got=$(timeout 10 "$OUT/$name.exe" 2>"$OUT/$name.live" | tr -d '\r')
@@ -156,11 +172,11 @@ run_case() {
 # the run must time out, and everything printed, the message included, must
 # match. It links the flushing shim, so nothing printed is lost in the buffer
 # when the run is stopped. No leak check: a halted program frees nothing.
-run_case_trap() {
+_run_case_trap() {
   local name="$1" src="$2" want="$3"
-  printf '%b' "$src" | cargo run -q --example emit_ll > "$OUT/$name.ll" 2>"$OUT/$name.err" || {
+  printf '%b' "$src" | "$EMIT" > "$OUT/$name.ll" 2>"$OUT/$name.err" || {
     echo "FAIL [$name]: emit"; cat "$OUT/$name.err"; return 1; }
-  clang -Wno-override-module "$OUT/$name.ll" "$OUT/putc_flush.c" "$LIB" -o "$OUT/$name.exe" \
+  clang -Wno-override-module "$OUT/$name.ll" "$OUT/putc_flush.o" "$LIB" -o "$OUT/$name.exe" \
     2>"$OUT/$name.err" || { echo "FAIL [$name]: build"; cat "$OUT/$name.err"; return 1; }
   timeout 5 "$OUT/$name.exe" > "$OUT/$name.out" 2>/dev/null
   local code=$?
@@ -178,11 +194,11 @@ run_case_trap() {
 # Like run_case, but cd's into $OUT before running the exe, so a relative
 # open("name") resolves against $OUT — where fixture files for the file-
 # capability cases below are staged — rather than the crate root.
-run_case_file() {
+_run_case_file() {
   local name="$1" src="$2" want="$3"
-  printf '%b' "$src" | cargo run -q --example emit_ll > "$OUT/$name.ll" 2>"$OUT/$name.err" || {
+  printf '%b' "$src" | "$EMIT" > "$OUT/$name.ll" 2>"$OUT/$name.err" || {
     echo "FAIL [$name]: emit"; cat "$OUT/$name.err"; return 1; }
-  clang -Wno-override-module "$OUT/$name.ll" "$OUT/putc.c" "$LIB" -o "$OUT/$name.exe" \
+  clang -Wno-override-module "$OUT/$name.ll" "$OUT/putc.o" "$LIB" -o "$OUT/$name.exe" \
     2>"$OUT/$name.err" || { echo "FAIL [$name]: build"; cat "$OUT/$name.err"; return 1; }
   local got; got=$(cd "$OUT" && timeout 10 "./$name.exe" 2>"$name.live" | tr -d '\r')
   if [ $? -eq 124 ]; then
@@ -202,11 +218,11 @@ run_case_file() {
 
 # Like run_case, but with a 4th argument piped to the program's stdin
 # (for input() cases; p2w_getc reads it via getchar).
-run_case_in() {
+_run_case_in() {
   local name="$1" src="$2" want="$3" give="$4"
-  printf '%b' "$src" | cargo run -q --example emit_ll > "$OUT/$name.ll" 2>"$OUT/$name.err" || {
+  printf '%b' "$src" | "$EMIT" > "$OUT/$name.ll" 2>"$OUT/$name.err" || {
     echo "FAIL [$name]: emit"; cat "$OUT/$name.err"; return 1; }
-  clang -Wno-override-module "$OUT/$name.ll" "$OUT/putc.c" "$LIB" -o "$OUT/$name.exe" \
+  clang -Wno-override-module "$OUT/$name.ll" "$OUT/putc.o" "$LIB" -o "$OUT/$name.exe" \
     2>"$OUT/$name.err" || { echo "FAIL [$name]: build"; cat "$OUT/$name.err"; return 1; }
   local got; got=$(printf '%b' "$give" | timeout 10 "$OUT/$name.exe" 2>"$OUT/$name.live" | tr -d '\r')
   if [ $? -eq 124 ]; then
@@ -228,6 +244,41 @@ run_case_in() {
 # default. Set GATE_LEAKS=0 to only check output (e.g. when diagnosing).
 GATE_LEAKS=${GATE_LEAKS:-1}
 fails=0
+
+# Launch a case in the background, at most JOBS at once. Its report goes to
+# $OUT/<name>.result and its exit status to $OUT/<name>.status; `finish`
+# prints them in launch order. Names are file names, so a repeated name is
+# a failure of its own rather than two cases writing the same files.
+rm -f "$OUT"/*.result "$OUT"/*.status
+ORDER=()
+declare -A SEEN
+launch() {
+  local name="$2"
+  if [ -n "${SEEN[$name]:-}" ]; then
+    echo "FAIL [$name]: two cases share this name" > "$OUT/$name.dup"
+    ORDER+=("$name.dup")
+    return 0
+  fi
+  SEEN[$name]=1
+  ORDER+=("$name")
+  while [ "$(jobs -rp | wc -l)" -ge "$JOBS" ]; do wait -n; done
+  ( "$@" > "$OUT/$name.result" 2>&1; echo $? > "$OUT/$name.status" ) &
+}
+run_case() { launch _run_case "$@"; }
+run_case_trap() { launch _run_case_trap "$@"; }
+run_case_file() { launch _run_case_file "$@"; }
+run_case_in() { launch _run_case_in "$@"; }
+finish() {
+  wait
+  local n
+  for n in "${ORDER[@]}"; do
+    case "$n" in
+      *.dup) cat "$OUT/$n"; fails=$((fails+1)); continue ;;
+    esac
+    cat "$OUT/$n.result"
+    [ "$(cat "$OUT/$n.status" 2>/dev/null)" = "0" ] || fails=$((fails+1))
+  done
+}
 run_case ints      'print(6 * 7)\nprint(10 - 3)\n'                              '42\n7'        || fails=$((fails+1))
 run_case floats    'print(7 / 2)\nprint(2 ** 10)\nprint(1.5 + 2)\n'            '3.5\n1024\n3.5' || fails=$((fails+1))
 run_case nativearith 'print(2 + 3 * 4)\nprint((10 - 3) * 2)\nprint(1 - 5)\n'    '14\n14\n-4'    || fails=$((fails+1))
@@ -843,6 +894,7 @@ for ecase in tests/numpy/errors/*.py; do
   run_case_trap "$ename" "$(cat "$ecase")" "$(cat "${ecase%.py}.out")" || fails=$((fails+1))
 done
 
+finish
 echo "---"
 if [ "$fails" -eq 0 ]; then
   echo "all native-run cases passed"
