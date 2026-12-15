@@ -390,9 +390,9 @@ fn check_function(
             })
             .collect()
     };
-    // Spliced modules keep their own files' line numbers, so a line number
-    // alone could be one of theirs: the driver is where its case variables
-    // are in scope.
+    // The driver is where its case variables are in scope. (Spliced modules
+    // keep their own files' line numbers; the Vm doesn't pause in them, and
+    // this test doesn't depend on that.)
     let in_driver = |vm: &Vm| {
         vm.variables_at(0)
             .unwrap_or_default()

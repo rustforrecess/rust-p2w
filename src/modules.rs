@@ -59,6 +59,27 @@ pub(crate) fn display_name(name: &str) -> &str {
     name.rsplit('.').next().unwrap_or(name)
 }
 
+/// Is `name` one the front end gave to spliced library code: a
+/// Python-written module's (`units.mm`), the contracts module's
+/// (`contracts.requires_failed`), or a prelude built-in's (`builtins.slice`)?
+/// No program can write a dotted name, so none of these is the student's.
+pub(crate) fn is_library_name(name: &str) -> bool {
+    name.split_once('.').is_some_and(|(head, _)| {
+        head == "contracts" || head == "builtins" || MODULES.iter().any(|(m, _)| *m == head)
+    })
+}
+
+/// A top-level statement that defines spliced library code.
+pub(crate) fn is_library_stmt(s: &Stmt) -> bool {
+    match &s.kind {
+        StmtKind::Def { name, .. }
+        | StmtKind::ClassDef { name, .. }
+        | StmtKind::Assign(name, _)
+        | StmtKind::AnnAssign { name, .. } => is_library_name(name),
+        _ => false,
+    }
+}
+
 fn source_of(module: &str) -> Option<&'static str> {
     MODULES.iter().find(|(n, _)| *n == module).map(|(_, s)| *s)
 }

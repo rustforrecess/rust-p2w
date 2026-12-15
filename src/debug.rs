@@ -521,7 +521,31 @@ impl Stepper {
             watch_hit: None,
         };
         s.prime();
+        s.skip_library();
         Ok(s)
+    }
+
+    /// Run spliced library definitions (`units.py`'s, `contracts.py`'s) at
+    /// the top level without pausing: their line numbers are the library
+    /// file's, not the student's. Calls already run as one step here.
+    fn skip_library(&mut self) {
+        while self.is_paused()
+            && self
+                .pending
+                .as_ref()
+                .is_some_and(crate::modules::is_library_stmt)
+        {
+            let stmt = self.pending.take().expect("a pending statement");
+            if let Err(message) = self.exec(&stmt) {
+                // The line would be the library file's: name none.
+                self.status = Status::Error {
+                    line: None,
+                    message,
+                };
+                return;
+            }
+            self.prime();
+        }
     }
 
     /// Set the break-on-change watchpoints (expression sources). Unparseable
@@ -667,6 +691,7 @@ impl Stepper {
             return;
         }
         self.prime();
+        self.skip_library();
     }
 
     /// Run until the program finishes, errors, or is about to execute a line in
@@ -2625,7 +2650,52 @@ impl Vm {
             rnd: rnd_seed(42),
         };
         vm.settle();
+        vm.skip_library();
         Ok(vm)
+    }
+
+    /// Is the Vm about to run library code: a statement of a spliced module
+    /// (`units.py`, `contracts.py`, ...) at the top level, or anything inside
+    /// one of their functions or methods? Its line numbers are the library
+    /// file's, not the student's, so the Vm never pauses there.
+    fn in_library(&self) -> bool {
+        let Some(f) = self.frames.last() else {
+            return false;
+        };
+        if crate::modules::is_library_name(&f.func)
+            || f.class_ctx
+                .as_deref()
+                .is_some_and(crate::modules::is_library_name)
+        {
+            return true;
+        }
+        matches!(f.work.last(), Some(Task::Next(stmts, idx))
+            if stmts.get(*idx).is_some_and(crate::modules::is_library_stmt))
+    }
+
+    /// Run library code through to the next student statement, as one step.
+    fn skip_library(&mut self) {
+        while self.is_paused() && self.in_library() {
+            self.exec_current_statement();
+            self.settle();
+        }
+    }
+
+    /// The line to blame for an error: the innermost frame that is the
+    /// student's own, so an error raised inside library code (a contract's
+    /// AssertionError, a unit's TypeError) points at the student's call.
+    fn student_line(&self) -> Option<usize> {
+        self.frames
+            .iter()
+            .rev()
+            .find(|f| {
+                !crate::modules::is_library_name(&f.func)
+                    && !f
+                        .class_ctx
+                        .as_deref()
+                        .is_some_and(crate::modules::is_library_name)
+            })
+            .map(|f| f.line)
     }
 
     /// Provide input lines for `input()` during debugging (one per line), so a
@@ -2711,6 +2781,7 @@ impl Vm {
         self.last_return = None;
         self.exec_current_statement();
         self.settle();
+        self.skip_library();
         self.check_watchpoints();
     }
 
@@ -2819,7 +2890,7 @@ impl Vm {
                 return;
             }
             if let Err(msg) = self.pump_one() {
-                let line = self.frames.last().map(|f| f.line);
+                let line = self.student_line();
                 self.status = Status::Error { line, message: msg };
                 return;
             }
@@ -2838,7 +2909,7 @@ impl Vm {
         frame.work.push(Task::Next(stmts, idx + 1));
         if let Err(msg) = self.expand_stmt(&stmt) {
             self.status = Status::Error {
-                line: Some(stmt.line),
+                line: self.student_line().or(Some(stmt.line)),
                 message: msg,
             };
         }
@@ -8133,6 +8204,56 @@ mod tests {
         let (_, status) = run_vm_to_end(src);
         assert!(
             matches!(&status, Status::Error { message, .. } if message.contains(want)),
+            "{status:?}"
+        );
+    }
+
+    /// Spliced library code (units.py, contracts.py) keeps its own file's
+    /// line numbers, so neither stepper may pause in it: every pause is on
+    /// one of the student's lines, and an error raised inside library code
+    /// blames the student's line.
+    #[test]
+    fn steppers_never_pause_in_library_code() {
+        fn stepper_lines(src: &str) -> (Vec<usize>, Status) {
+            let mut s = Stepper::new(src).expect("parse");
+            let mut lines = Vec::new();
+            while let Some(l) = s.current_line() {
+                lines.push(l);
+                s.step();
+            }
+            (lines, s.status().clone())
+        }
+        fn vm_lines(src: &str) -> (Vec<usize>, Status) {
+            let mut v = Vm::new(src).expect("parse");
+            let mut lines = Vec::new();
+            while let Some(l) = v.current_line() {
+                lines.push(l);
+                v.step();
+            }
+            (lines, v.status().clone())
+        }
+        let units = "from units import mm\n\n\nd = mm(5)\nprint(d)\n";
+        assert_eq!(vm_lines(units), (vec![4, 5], Status::Finished));
+        // The Stepper doesn't run classes, and units.py defines some: it
+        // refuses, without pointing at a line of units.py.
+        assert!(
+            matches!(stepper_lines(units), (lines, Status::Error { line: None, message })
+                if lines.is_empty() && message.contains("classes")),
+        );
+
+        let contracts = "from contracts import requires\n\n\ndef half(n: int) -> int:\n    requires(n >= 0)\n    return n // 2\n\n\nprint(half(4))\nprint(half(-3))\n";
+        let (lines, status) = vm_lines(contracts);
+        // Line 5 twice on the failing call: the contract's test, then the
+        // call that reports it, both on the student's `requires` line.
+        assert_eq!(lines, vec![4, 9, 5, 6, 10, 5, 5]);
+        assert!(
+            matches!(&status, Status::Error { line: Some(5), message } if message.contains("`half` needs n >= 0")),
+            "{status:?}"
+        );
+        let (lines, status) = stepper_lines(contracts);
+        assert_eq!(lines, vec![4, 9, 10]);
+        assert!(
+            matches!(&status, Status::Error { line: Some(10), message } if message.contains("`half` needs n >= 0")),
             "{status:?}"
         );
     }
