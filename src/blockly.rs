@@ -526,6 +526,13 @@ impl Builder {
                     next,
                 ))
             }
+            StmtKind::Def { name, .. } if name.starts_with(crate::parser::DECORATOR_MARK) => {
+                Err(format!(
+                    "line {}: `@{}` (a decorator) has no block yet (edit it in the text pane)",
+                    s.line,
+                    &name[crate::parser::DECORATOR_MARK.len()..]
+                ))
+            }
             StmtKind::Def {
                 name,
                 params,

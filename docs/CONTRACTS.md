@@ -1,12 +1,11 @@
 # Contracts: what a function needs, promises, and why its loops end — proposal
 
-**Status (2026-12-14): step 1 partly built: `requires`, `invariant` and
-`implies` are checked while running, on every surface, with CPython's
-AssertionError and message; `ensures` and `decreases` are not built yet.
-Each message is written once, in contracts.py, which p2w compiles except
-its CPython-only section ("Call-site facts", built 2026-12-14). Level 1
-of "How sure" is built without the strength check, which needs
-`ensures`.** Facts about p2w below were
+**Status (2026-12-14): step 1 built except `decreases`: `requires`,
+`ensures`, `invariant` and `implies` are checked while running, on every
+surface, with CPython's AssertionError and message. Each message is
+written once, in contracts.py, which p2w compiles except its CPython-only
+section ("Call-site facts"). Level 1 of "How sure" is built; its strength
+check is not.** Facts about p2w below were
 checked by running it; facts about Lean were measured in 4.36.0 for
 docs/VERIFY.md, and the ones this proposal still needs are listed under
 "Measure first".
@@ -71,8 +70,29 @@ loops need.
 
 ## `ensures` is a decorator; the others are calls
 
-Measured (2026-12-14): p2w compiles `requires(n >= 0)` as a call and
-compiles lambdas; it refuses decorators, except `@property` on a method.
+Built (2026-12-14). Before it, p2w refused every decorator except
+`@property` on a method, and accepted a lambda only as `name = lambda ...`.
+Now the parser also accepts `@name(lambda ...)` and `@module.name(lambda
+...)` on the line above a `def` (outside a class): the lambda becomes a
+function the front end can read, and `src/contracts.rs` resolves the name
+against the table below, refusing any it doesn't know: *"`@cache` isn't a
+decorator p2w knows: it knows `@ensures`, from contracts, and `@property`
+on a method."*
+
+How `ensures` runs: p2w keeps each argument as passed at the function's
+entry and turns every `return e` into: work out `e`, check each promise
+(the nearest the `def` first), call `contracts.ensures_failed` if one
+fails, return. A function returning `None` that can end without a
+`return` gets one. CPython runs `contracts.ensures`, a wrapper in the
+CPython-only section; the wrapper itself is in `stdlib/_contracts_wrap.py`,
+because it needs `*args`, which p2w doesn't parse, and is imported only
+inside `ensures`, so p2w never reads it. Measured: the same text on both,
+for arguments the body reassigns, renamed lambda parameters, stacked
+promises, recursion, `contracts.ensures`, `implies` inside, and a `None`
+result:
+
+- *AssertionError: `tri` promised result == n * (n + 1) // 2, but returned
+  11 for n = 4 (line 4).* The line is the promise's.
 
 The rule a student learns: a promise about what the function **returns**
 wraps the function; anything about **a point in the run** is a call at
@@ -315,8 +335,9 @@ sample file (the same functions are in its tests):
 - *`first`: not checked, because `xs` isn't marked `int` or `bool` (level 1
   tries only those).*
 
-Until `ensures` is built, level 1 finds broken `requires` and `invariant`
-lines, errors and loops that don't end, but not wrong answers.
+With `ensures`, level 1 also finds wrong answers: *`bump` fails for
+n = 8: AssertionError: `bump` promised result >= n, but returned 7 for
+n = 8 (line 4).*
 
 **Is the contract strong enough?** `ensures result >= 0` is also met by a
 function that always returns 0. Level 1 can show that: make small wrong
@@ -381,10 +402,6 @@ Before building each part, in Lean 4.36.0, by running it:
    the helper, or a subtype), and what each makes the goals look like.
 3. The theorem shapes above, with `fun_induction`, on the existing loop
    corpus.
-
-Measured (2026-12-14): p2w accepts a lambda only as `name = lambda ...`, so
-`@ensures(lambda n, result: ...)` needs lambdas as arguments first (the
-parser lifts them to a `def`, as it does for an assigned lambda).
 
 And in p2w: the cost of the runtime checks on a board, and that accepting
 the table's decorators keeps `capabilities()` exact. And for the

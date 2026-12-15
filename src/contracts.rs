@@ -43,7 +43,14 @@ const SOURCE: &str = include_str!("../stdlib/contracts.py");
 /// The functions of `stdlib/contracts.py` that only CPython runs: p2w has
 /// rewritten every contract before the file is spliced, so it drops them.
 /// `the_cpython_only_list_matches_the_file` keeps this in step.
-pub(crate) const CPYTHON_ONLY: &[&str] = &["requires", "invariant", "_site", "_names", "_read"];
+pub(crate) const CPYTHON_ONLY: &[&str] = &[
+    "requires",
+    "invariant",
+    "ensures",
+    "_site",
+    "_names",
+    "_read",
+];
 
 /// The module's names once spliced: `contracts.implies`, a name no
 /// program can write.
@@ -118,16 +125,245 @@ pub fn lower(program: &mut Vec<Stmt>, source: &str) -> Result<(), CompileError> 
         keep.push(s);
     }
     *program = keep;
-    if local.is_empty() && modules.is_empty() {
-        return Ok(());
-    }
     let mut cx = Cx {
         local,
         modules,
         source,
     };
+    // Decorators first, even without the import: one p2w doesn't know is
+    // refused here, naming the ones it does.
+    cx.decorators(program)?;
+    if cx.local.is_empty() && cx.modules.is_empty() {
+        return Ok(());
+    }
     cx.block(program, None, None)?;
     splice(program)
+}
+
+/// The name a decorated function's arguments are kept under (as passed,
+/// for `ensures`) and its result: names no program can write.
+fn kept(name: &str) -> String {
+    format!("ensures.{name}")
+}
+
+/// Replace each `return` in `block` (not inside a nested `def` or class)
+/// with the statements `make` gives for its value.
+fn rewrite_returns(block: &mut Vec<Stmt>, make: &dyn Fn(Option<Expr>, usize) -> Vec<Stmt>) {
+    let mut out = Vec::with_capacity(block.len());
+    for mut s in std::mem::take(block) {
+        match &mut s.kind {
+            StmtKind::Return(v) => {
+                out.extend(make(v.take(), s.line));
+                continue;
+            }
+            StmtKind::Def { .. } | StmtKind::ClassDef { .. } => {}
+            _ => crate::hoist::child_blocks_mut(&mut s, &mut |b| rewrite_returns(b, make)),
+        }
+        out.push(s);
+    }
+    *block = out;
+}
+
+/// One `@ensures(lambda ...)` above a function: its line, the student's
+/// text of the condition, and the condition with the lambda's parameters
+/// renamed to the kept arguments and result.
+struct Promise {
+    line: usize,
+    text: String,
+    cond: Expr,
+}
+
+impl Cx<'_> {
+    /// The decorators in `stmts` and every block inside: each must be
+    /// `ensures` from `contracts`, and becomes checks in the function below
+    /// it.
+    fn decorators(&self, stmts: &mut Vec<Stmt>) -> Result<(), CompileError> {
+        let mut out = Vec::with_capacity(stmts.len());
+        let mut waiting: Vec<Stmt> = Vec::new();
+        for mut s in std::mem::take(stmts) {
+            if let StmtKind::Def { name, .. } = &s.kind
+                && let Some(d) = name.strip_prefix(crate::parser::DECORATOR_MARK)
+            {
+                self.known_decorator(d, s.line)?;
+                waiting.push(s);
+                continue;
+            }
+            let mut result = Ok(());
+            crate::hoist::child_blocks_mut(&mut s, &mut |b| {
+                if result.is_ok() {
+                    result = self.decorators(b);
+                }
+            });
+            result?;
+            if !waiting.is_empty() {
+                self.ensure(&mut s, std::mem::take(&mut waiting))?;
+            }
+            out.push(s);
+        }
+        *stmts = out;
+        Ok(())
+    }
+
+    /// `@d`: refused unless it names `ensures` through this file's imports.
+    fn known_decorator(&self, d: &str, line: usize) -> Result<(), CompileError> {
+        let ensures = match d.split_once('.') {
+            None => self.local.get(d) == Some(&Kind::Ensures),
+            Some((m, item)) => self.modules.contains(m) && item == "ensures",
+        };
+        if ensures {
+            return Ok(());
+        }
+        let message = if d == "ensures" || d.ends_with(".ensures") {
+            "`ensures` comes from contracts: add `from contracts import ensures` at the top".into()
+        } else {
+            format!(
+                "`@{d}` isn't a decorator p2w knows: it knows `@ensures`, from contracts, \
+                 and `@property` on a method"
+            )
+        };
+        Err(CompileError::at(line, message).with_kind(ErrorKind::NotSupported))
+    }
+
+    /// Add the promises' checks to `def`: keep each argument as passed, and
+    /// at every `return`, check each promise (the one nearest the `def`
+    /// first, as CPython's wrappers do) against those and the result.
+    fn ensure(&self, def: &mut Stmt, marks: Vec<Stmt>) -> Result<(), CompileError> {
+        let StmtKind::Def {
+            name,
+            params,
+            body,
+            return_type,
+            ..
+        } = &mut def.kind
+        else {
+            unreachable!("the parser puts a decorator's lambda just above a def")
+        };
+        let mut promises = Vec::new();
+        for m in marks.into_iter().rev() {
+            let StmtKind::Def {
+                params: lambda_params,
+                body: lambda_body,
+                ..
+            } = m.kind
+            else {
+                unreachable!("a decorator's lambda is a def")
+            };
+            if lambda_params.len() != params.len() + 1 {
+                let wanted: Vec<&str> = params
+                    .iter()
+                    .map(String::as_str)
+                    .chain(["result"])
+                    .collect();
+                return Err(err(
+                    m.line,
+                    format!(
+                        "the promise's lambda takes `{name}`'s parameters and then its result: \
+                         @ensures(lambda {}: ...)",
+                        wanted.join(", ")
+                    ),
+                ));
+            }
+            let Some(StmtKind::Return(Some(mut cond))) =
+                lambda_body.into_iter().next().map(|s| s.kind)
+            else {
+                unreachable!("a lambda's body is one return")
+            };
+            let text = self.text(&cond);
+            let mut map: BTreeMap<String, String> = lambda_params
+                .iter()
+                .zip(params.iter())
+                .map(|(l, p)| (l.clone(), kept(p)))
+                .collect();
+            map.insert(
+                lambda_params.last().cloned().unwrap_or_default(),
+                kept("result"),
+            );
+            crate::modules::rename_expr(&mut cond, &map);
+            promises.push(Promise {
+                line: m.line,
+                text,
+                cond,
+            });
+        }
+
+        let is_none = |t: &Option<Expr>| match t {
+            None => true,
+            Some(e) => {
+                matches!(e.kind, ExprKind::NoneLit)
+                    || matches!(&e.kind, ExprKind::Name(n) if n == "None")
+            }
+        };
+        if is_none(return_type)
+            && !matches!(body.last().map(|s| &s.kind), Some(StmtKind::Return(_)))
+        {
+            let line = body.last().map(|s| s.line).unwrap_or(def.line);
+            body.push(Stmt {
+                kind: StmtKind::Return(None),
+                line,
+                span: (0, 0),
+            });
+        }
+
+        let function = name.clone();
+        let param_names = params.clone();
+        let make = |value: Option<Expr>, line: usize| -> Vec<Stmt> {
+            let stmt = |kind| Stmt {
+                kind,
+                line,
+                span: (0, 0),
+            };
+            let at = |kind| mk(kind, line);
+            let value = value.unwrap_or_else(|| at(ExprKind::NoneLit));
+            let shown = |n: &str| {
+                at(ExprKind::Call(
+                    "str".into(),
+                    vec![at(ExprKind::Name(kept(n)))],
+                ))
+            };
+            let mut out = vec![stmt(StmtKind::Assign(kept("result"), value))];
+            for p in &promises {
+                let report = at(ExprKind::Call(
+                    spliced("ensures_failed"),
+                    vec![
+                        at(ExprKind::Str(function.clone())),
+                        at(ExprKind::Str(p.text.clone())),
+                        at(ExprKind::Int(p.line as i64)),
+                        shown("result"),
+                        at(ExprKind::List(
+                            param_names
+                                .iter()
+                                .map(|n| at(ExprKind::Str(n.clone())))
+                                .collect(),
+                        )),
+                        at(ExprKind::List(
+                            param_names.iter().map(|n| shown(n)).collect(),
+                        )),
+                    ],
+                ));
+                out.push(stmt(StmtKind::If {
+                    cond: at(ExprKind::Unary(UnOp::Not, Box::new(p.cond.clone()))),
+                    body: vec![stmt(StmtKind::Expr(report))],
+                    elifs: Vec::new(),
+                    else_body: None,
+                }));
+            }
+            out.push(stmt(StmtKind::Return(Some(at(ExprKind::Name(kept(
+                "result",
+            )))))));
+            out
+        };
+        rewrite_returns(body, &make);
+        let entry: Vec<Stmt> = params
+            .iter()
+            .map(|p| Stmt {
+                kind: StmtKind::Assign(kept(p), mk(ExprKind::Name(p.clone()), def.line)),
+                line: def.line,
+                span: (0, 0),
+            })
+            .collect();
+        body.splice(0..0, entry);
+        Ok(())
+    }
 }
 
 /// `stdlib/contracts.py` without its CPython-only section, every name
@@ -467,6 +703,35 @@ mod tests {
             .contains("`implies` takes two conditions")
         );
         assert!(refusal("from contracts import assume\n").contains("there's no `assume`"));
+    }
+
+    #[test]
+    fn decorators_p2w_doesnt_know_are_refused() {
+        let def = "def f(n: int) -> int:\n    return n\n";
+        assert!(
+            refusal(&format!("@cache(lambda n, r: r)\n{def}"))
+                .contains("`@cache` isn't a decorator p2w knows: it knows `@ensures`")
+        );
+        assert!(
+            refusal(&format!("@ensures(lambda n, result: result > 0)\n{def}"))
+                .contains("`ensures` comes from contracts: add `from contracts import ensures`")
+        );
+        assert!(
+            refusal(&format!(
+                "from contracts import ensures\n\n\n@ensures(lambda result: result > 0)\n{def}"
+            ))
+            .contains(
+                "takes `f`'s parameters and then its result: @ensures(lambda n, result: ...)"
+            )
+        );
+        assert!(
+            refusal(
+                "from contracts import ensures\n\n\n@ensures(lambda n, result: result > 0)\nx = 1\n"
+            )
+            .contains("`@ensures` goes on the line just above a `def`")
+        );
+        // Plain decorators keep the parser's own refusal.
+        assert!(refusal(&format!("@cache\n{def}")).contains("decorators"));
     }
 
     /// stdlib/contracts.py parses in p2w (the CPython-only section too,

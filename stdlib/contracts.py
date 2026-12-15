@@ -43,6 +43,28 @@ def invariant_failed(
     )
 
 
+def ensures_failed(
+    function: str,
+    text: str,
+    line: int,
+    result: str,
+    names: list[str],
+    values: list[str],
+) -> None:
+    raise AssertionError(
+        "`"
+        + function
+        + "` promised "
+        + text
+        + ", but returned "
+        + result
+        + _values(" for ", names, values)
+        + " (line "
+        + str(line)
+        + ")."
+    )
+
+
 def _values(joiner: str, names: list[str], values: list[str]) -> str:
     out = ""
     for i in range(len(names)):
@@ -78,6 +100,18 @@ def invariant(condition):
         names = _names(call)
         values = _read(frame, names)
         invariant_failed(loop, text, frame.f_lineno, names, values)
+
+
+def ensures(promise):
+    """What a function promises about its result, as a decorator:
+    @ensures(lambda n, result: result >= 0)."""
+
+    def decorate(function):
+        from _contracts_wrap import wrap
+
+        return wrap(promise, function)
+
+    return decorate
 
 
 def _site():

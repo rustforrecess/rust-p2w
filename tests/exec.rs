@@ -1249,6 +1249,40 @@ fn contracts_fail_with_cpythons_message() {
             "from contracts import requires as need\n\n\ndef h(n: int) -> int:\n    need(n < 10)\n    return n\n\n\nprint(h(3))\nprint(h(12))\n",
             "3\n\nAssertionError: `h` needs n < 10, but was called with n = 12 (line 5).\n",
         ),
+        // `ensures`: checked at each return, against the arguments as
+        // passed (`tri` changes `n`), nearest promise first when stacked.
+        (
+            "from contracts import requires, ensures, invariant\n\n\n@ensures(lambda n, result: result * 2 == n)\ndef half(n: int) -> int:\n    return n // 2\n\n\nprint(half(8))\nprint(half(9))\n",
+            "4\n\nAssertionError: `half` promised result * 2 == n, but returned 4 for n = 9 (line 4).\n",
+        ),
+        (
+            "from contracts import requires, ensures, invariant\n\n\n@ensures(lambda n, result: result == n * (n + 1) // 2)\ndef tri(n: int) -> int:\n    t = 0\n    while n > 0:\n        t = t + n\n        n = n - 1\n    return t + 1\n\n\nprint(tri(4))\n",
+            "\nAssertionError: `tri` promised result == n * (n + 1) // 2, but returned 11 for n = 4 (line 4).\n",
+        ),
+        (
+            "from contracts import requires, ensures, invariant\n\n\n@ensures(lambda a, b, r: r >= a and r >= b)\ndef big(x: int, y: int) -> int:\n    if x > y:\n        return x\n    return x\n\n\nprint(big(5, 2))\nprint(big(2, 5))\n",
+            "5\n\nAssertionError: `big` promised r >= a and r >= b, but returned 2 for x = 2, y = 5 (line 4).\n",
+        ),
+        (
+            "from contracts import requires, ensures, invariant\n\n\n@ensures(lambda n, result: result >= 0)\n@ensures(lambda n, result: result <= n)\ndef f(n: int) -> int:\n    return n - 10\n\n\nprint(f(20))\nprint(f(3))\n",
+            "10\n\nAssertionError: `f` promised result >= 0, but returned -7 for n = 3 (line 4).\n",
+        ),
+        (
+            "from contracts import requires, ensures, invariant\n\n\n@ensures(lambda n, result: result > 0)\ndef fact(n: int) -> int:\n    if n <= 1:\n        return 0\n    return n * fact(n - 1)\n\n\nprint(fact(3))\n",
+            "\nAssertionError: `fact` promised result > 0, but returned 0 for n = 1 (line 4).\n",
+        ),
+        (
+            "import contracts\n\n\n@contracts.ensures(lambda s, result: len(result) > len(s))\ndef shout(s: str) -> str:\n    return s.upper()\n\n\nprint(shout('hi'))\n",
+            "\nAssertionError: `shout` promised len(result) > len(s), but returned HI for s = hi (line 4).\n",
+        ),
+        (
+            "from contracts import ensures, implies\n\n\n@ensures(lambda n, result: implies(n > 0, result > 0))\ndef g(n: int) -> int:\n    return n - 1\n\n\nprint(g(5))\nprint(g(1))\n",
+            "4\n\nAssertionError: `g` promised implies(n > 0, result > 0), but returned 0 for n = 1 (line 4).\n",
+        ),
+        (
+            "from contracts import ensures\n\n\n@ensures(lambda xs, result: len(xs) > 0)\ndef clear(xs: list[int]) -> None:\n    while len(xs) > 0:\n        xs.pop()\n\n\nclear([1, 2])\n",
+            "\nAssertionError: `clear` promised len(xs) > 0, but returned None for xs = [] (line 4).\n",
+        ),
     ] {
         assert_eq!(run_expect_error(src), want, "program:\n{src}");
     }
@@ -1258,6 +1292,12 @@ fn contracts_fail_with_cpythons_message() {
             "from contracts import requires, invariant, implies\n\n\ndef ok(n: int) -> int:\n    requires(n >= 0)\n    t = 0\n    i = 0\n    while i < n:\n        invariant(t >= 0)\n        invariant(implies(i > 0, t > 0))\n        t = t + i + 1\n        i = i + 1\n    return t\n\n\nprint(ok(4), ok(0))\n"
         ),
         "10 0\n"
+    );
+    assert_eq!(
+        run(
+            "from contracts import ensures\n\n\n@ensures(lambda n, result: result >= 0)\ndef half(n: int) -> int:\n    return n // 2\n\n\nprint(half(9), half(0))\n"
+        ),
+        "4 0\n"
     );
 }
 

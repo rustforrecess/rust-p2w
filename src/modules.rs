@@ -140,7 +140,7 @@ pub(crate) fn rename(stmts: &mut [Stmt], map: &BTreeMap<String, String>) {
     }
 }
 
-fn rename_expr(e: &mut Expr, map: &BTreeMap<String, String>) {
+pub(crate) fn rename_expr(e: &mut Expr, map: &BTreeMap<String, String>) {
     crate::fnval::each_child_expr_mut(e, &mut |c| rename_expr(c, map));
     match &mut e.kind {
         ExprKind::Name(n) | ExprKind::Call(n, _) => {

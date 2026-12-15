@@ -108,6 +108,13 @@ struct Parser<'a> {
 /// class body, so it never reaches anything else.
 const PROPERTY_MARK: &str = "@property ";
 
+/// The name the parser gives a decorator's lambda: `@ensures(lambda n,
+/// result: ...)` above a `def` becomes a `def` named `@decorator ensures`
+/// holding the lambda, placed just before the decorated `def`. No program
+/// can write the name; `contracts.rs` resolves it against the table of known
+/// decorators and refuses any it doesn't know.
+pub(crate) const DECORATOR_MARK: &str = "@decorator ";
+
 impl<'a> Parser<'a> {
     fn peek(&self) -> &Tok {
         &self.toks[self.pos].tok
@@ -385,6 +392,9 @@ impl<'a> Parser<'a> {
                     self.toks.get(self.pos + 2).map(|t| &t.tok),
                     Some(Tok::Newline)
                 );
+            if !is_property && !self.in_class && self.decorator_with_lambda() {
+                return self.decorator(line);
+            }
             if is_property && self.in_class {
                 self.advance(); // @
                 self.advance(); // property
@@ -406,8 +416,9 @@ impl<'a> Parser<'a> {
                     "`@property` only goes on a method, inside a class"
                 } else {
                     "decorators (an `@name` line above a `def`) aren't supported yet, \
-                     except `@property` on a method: call the function yourself instead, \
-                     like `g = d(g)` after the `def`"
+                     except `@property` on a method and `@ensures(lambda ...)` from \
+                     contracts: call the function yourself instead, like `g = d(g)` after \
+                     the `def`"
                 },
             )
             .with_kind(crate::error::ErrorKind::NotSupported));
@@ -1984,10 +1995,76 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// At `@`: is this `@name(lambda ...` or `@module.name(lambda ...`?
+    fn decorator_with_lambda(&self) -> bool {
+        let tok = |i: usize| self.toks.get(self.pos + i).map(|t| &t.tok);
+        let mut i = 1;
+        if !matches!(tok(i), Some(Tok::Name(_))) {
+            return false;
+        }
+        i += 1;
+        while matches!(tok(i), Some(Tok::Dot)) && matches!(tok(i + 1), Some(Tok::Name(_))) {
+            i += 2;
+        }
+        matches!(tok(i), Some(Tok::LParen))
+            && matches!(tok(i + 1), Some(Tok::Name(n)) if n == "lambda")
+    }
+
+    /// `@name(lambda params: expr)` on its own line above a `def` (or above
+    /// another such decorator): the lambda becomes a `def` named
+    /// `DECORATOR_MARK + name`, returned now, with the decorated `def`
+    /// queued after it.
+    fn decorator(&mut self, line: usize) -> Result<Stmt> {
+        self.advance(); // @
+        let Tok::Name(first) = self.peek().clone() else {
+            unreachable!("checked by decorator_with_lambda")
+        };
+        self.advance();
+        let mut name = first;
+        while matches!(self.peek(), Tok::Dot) {
+            self.advance();
+            let Tok::Name(part) = self.peek().clone() else {
+                unreachable!("checked by decorator_with_lambda")
+            };
+            self.advance();
+            name = format!("{name}.{part}");
+        }
+        self.expect(&Tok::LParen, "'('")?;
+        let (params, defaults, body) = self.lambda_parts(line)?;
+        self.expect(
+            &Tok::RParen,
+            "')' after the lambda: a decorator here takes one lambda, like @ensures(lambda n, result: result >= 0)",
+        )?;
+        self.expect(&Tok::Newline, "a new line after the decorator")?;
+        if !(self.is_keyword("def") || matches!(self.peek(), Tok::At)) {
+            return Err(CompileError::at(
+                line,
+                format!("`@{name}` goes on the line just above a `def`"),
+            ));
+        }
+        let next = self.statement()?;
+        self.pending.insert(0, next);
+        Ok(Self::lambda_as_def(
+            format!("{DECORATOR_MARK}{name}"),
+            params,
+            defaults,
+            body,
+            line,
+        ))
+    }
+
     /// `name = lambda [params]: expr` — parse from the `lambda` keyword and
     /// build the equivalent `def` (untyped params, optional defaults, a
     /// single-expression `return` body).
     fn lambda_def(&mut self, name: String, line: usize) -> Result<Stmt> {
+        let (params, defaults, body_expr) = self.lambda_parts(line)?;
+        self.expect(&Tok::Newline, "a new line")?;
+        Ok(Self::lambda_as_def(name, params, defaults, body_expr, line))
+    }
+
+    /// `lambda [params]: expr`, from the `lambda` keyword through the
+    /// expression.
+    fn lambda_parts(&mut self, line: usize) -> Result<(Vec<String>, Vec<Expr>, Expr)> {
         self.advance(); // the `lambda` keyword
         let mut params = Vec::new();
         let mut defaults = Vec::new();
@@ -2016,9 +2093,18 @@ impl<'a> Parser<'a> {
         }
         self.expect(&Tok::Colon, "':' after the lambda parameters")?;
         let body_expr = self.expr(0)?;
-        self.expect(&Tok::Newline, "a new line")?;
+        Ok((params, defaults, body_expr))
+    }
+
+    fn lambda_as_def(
+        name: String,
+        params: Vec<String>,
+        defaults: Vec<Expr>,
+        body_expr: Expr,
+        line: usize,
+    ) -> Stmt {
         let n = params.len();
-        Ok(Stmt {
+        Stmt {
             kind: StmtKind::Def {
                 name,
                 params,
@@ -2033,7 +2119,7 @@ impl<'a> Parser<'a> {
             },
             line,
             span: (0, 0),
-        })
+        }
     }
 
     /// Parse an atom, then stamp its full source span — but only if the inner

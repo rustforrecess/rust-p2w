@@ -45,9 +45,15 @@ pub struct LeanTranslation {
 pub fn to_lean(source: &str) -> Result<LeanTranslation, CompileError> {
     let tokens = crate::lexer::lex(source)?;
     let program = crate::parser::parse(&tokens)?;
+    // A decorator's lambda (`@ensures(...)`) is the parser's mark, not a
+    // function: contracts become theorems in a later step
+    // (docs/CONTRACTS.md, "In Lean").
     let defs: Vec<&Stmt> = program
         .iter()
-        .filter(|s| matches!(s.kind, StmtKind::Def { .. }))
+        .filter(|s| {
+            matches!(&s.kind, StmtKind::Def { name, .. }
+                if !name.starts_with(crate::parser::DECORATOR_MARK))
+        })
         .collect();
     let names: BTreeSet<String> = defs.iter().map(|s| def_name(s).to_string()).collect();
 

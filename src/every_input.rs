@@ -134,6 +134,7 @@ pub fn check(source: &str) -> Result<Vec<FunctionReport>, CompileError> {
             body,
             ..
         } = &s.kind
+            && !name.starts_with(crate::parser::DECORATOR_MARK)
         {
             out.push(check_function(
                 source,
@@ -487,6 +488,17 @@ mod tests {
         assert_eq!(
             r.text(),
             "`total` fails for n = 2: AssertionError: the loop on line 8 should keep t >= i, but t = -3, i = 1 (line 9)."
+        );
+    }
+
+    #[test]
+    fn a_wrong_answer_is_found_through_ensures() {
+        let r = one(
+            "from contracts import ensures\n\n\n@ensures(lambda n, result: result >= n)\ndef bump(n: int) -> int:\n    if n > 7:\n        return n - 1\n    return n + 1\n",
+        );
+        assert_eq!(
+            r.text(),
+            "`bump` fails for n = 8: AssertionError: `bump` promised result >= n, but returned 7 for n = 8 (line 4)."
         );
     }
 

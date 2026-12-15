@@ -8208,6 +8208,27 @@ mod tests {
         );
     }
 
+    #[test]
+    fn ensures_stops_both_steppers_with_cpythons_message() {
+        let src = "from contracts import ensures\n\n\n@ensures(lambda n, result: result * 2 == n)\ndef half(n: int) -> int:\n    return n // 2\n\n\nprint(half(8))\nprint(half(9))\n";
+        let want = "`half` promised result * 2 == n, but returned 4 for n = 9 (line 4).";
+        let mut s = Stepper::new(src).expect("parse");
+        while s.is_paused() {
+            s.step();
+        }
+        assert!(
+            matches!(s.status(), Status::Error { message, .. } if message.contains(want)),
+            "{:?}",
+            s.status()
+        );
+        let (out, status) = run_vm_to_end(src);
+        assert_eq!(out, "4\n");
+        assert!(
+            matches!(&status, Status::Error { message, .. } if message.contains(want)),
+            "{status:?}"
+        );
+    }
+
     /// Spliced library code (units.py, contracts.py) keeps its own file's
     /// line numbers, so neither stepper may pause in it: every pause is on
     /// one of the student's lines, and an error raised inside library code

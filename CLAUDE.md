@@ -44,7 +44,9 @@ each contract into a test and a call of the file's `..._failed` function
 (the message, written once), then splices the file minus the functions in
 `CPYTHON_ONLY`, which read the calling frame for CPython. Those must still
 parse in p2w; `the_cpython_only_list_matches_the_file` checks the list and
-the parse (docs/CONTRACTS.md, "Call-site facts").
+the parse (docs/CONTRACTS.md, "Call-site facts"). `_contracts_wrap.py` is
+the one stdlib file p2w never reads: `ensures`'s CPython wrapper, which
+needs `*args`.
 
 ## Generated documents — regenerate, never hand-edit
 
