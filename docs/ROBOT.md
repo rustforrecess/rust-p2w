@@ -10,7 +10,7 @@ where they still fit.
 
 ## What it is for
 
-One 150 g robot design for a whole class, under $80, programmed in p2w. The
+One 150 g robot design for a whole class, under $90, programmed in p2w. The
 first games are sumo with judo-style scoring, tag, and human/code handover.
 Every program runs in the browser simulator and on a Raspberry Pi Pico 2 W
 unchanged: **both targets or neither**, as for the rest of the language.
