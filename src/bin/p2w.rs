@@ -138,6 +138,9 @@ fn main() {
                 Ok(reports) => {
                     for r in &reports {
                         println!("{}", r.text());
+                        if let Some(s) = r.strength_text() {
+                            println!("  {s}");
+                        }
                     }
                     std::process::exit(if reports.iter().all(|r| r.ok()) { 0 } else { 1 });
                 }
@@ -249,7 +252,9 @@ USAGE:
     p2w concepts [FILE]     concept evidence only, as JSON
     p2w every-input [FILE]  run each int/bool function on every small input
                             (docs/CONTRACTS.md, level 1); one line each,
-                            exit 1 if any breaks a contract, errors or hangs
+                            exit 1 if any breaks a contract, errors or hangs;
+                            with `ensures`, also says whether a wrong version
+                            gets past the contract (advice, never exit 1)
     p2w lean [FILE]         its int functions as Lean 4 definitions
                             (docs/VERIFY.md); the rest listed with reasons
     p2w prove [FILE]        check a reduced-Lean file's theorems; prints what

@@ -4,8 +4,8 @@
 `ensures`, `invariant` and `implies` are checked while running, on every
 surface, with CPython's AssertionError and message. Each message is
 written once, in contracts.py, which p2w compiles except its CPython-only
-section ("Call-site facts"). Level 1 of "How sure" is built; its strength
-check is not.** Facts about p2w below were
+section ("Call-site facts"). Level 1 of "How sure" is built, with its
+strength check.** Facts about p2w below were
 checked by running it; facts about Lean were measured in 4.36.0 for
 docs/VERIFY.md, and the ones this proposal still needs are listed under
 "Measure first".
@@ -339,15 +339,30 @@ With `ensures`, level 1 also finds wrong answers: *`bump` fails for
 n = 8: AssertionError: `bump` promised result >= n, but returned 7 for
 n = 8 (line 4).*
 
-**Is the contract strong enough?** `ensures result >= 0` is also met by a
-function that always returns 0. Level 1 can show that: make small wrong
-versions of the function (a constant off by one, a comparison flipped, `+`
-for `-`, a constant returned) and run each over the same inputs. A version
-that gives a different answer on some input but still meets every contract
-is shown: *"your contract also accepts this version, which returns 0 for
-n = 3."* Versions that agree with the original on every input are not
-shown; they are not wrong. For a teacher, the same check answers whether a
-contract written for students is strong enough to publish.
+**Is the contract strong enough?** (built, `Strength` in
+`src/every_input.rs`) `ensures result >= 0` is also met by a function that
+always returns 0. For a function that passes, has an `ensures`, and returns
+an `int` or a `bool`, level 1 makes small wrong versions and runs each over
+the same inputs, simplest first: the code replaced by `return 0`,
+`return 1` or one parameter; every answer one too big or too small; then
+each number off by one, each comparison changed (`<` and `<=`, `==` and
+`!=`), each `+` and `-` swapped, one at a time. Contract lines are never
+changed. A version that gives a different answer somewhere but breaks no
+contract is shown, at the smallest input it gets wrong:
+
+- *`bigger` keeps its promise, but so does a wrong version: with 1 added to
+  every answer, bigger(0, 0) gives 1 instead of 0. Can you promise more?*
+  (its promise: `result >= a and result >= b`)
+- *`biggest`: 6 wrong versions tried, and the contract caught every one.*
+  (the same, `and (result == a or result == b)`)
+
+A version with the same answer everywhere is the same function written
+another way, and one that crashes wasn't caught by the contract; neither is
+counted. It is advice: the exit status doesn't change. And it never says a
+contract is complete, only that none of the versions it tried got past.
+For a teacher, the same check helps answer whether a contract written for
+students is strong enough to publish. Limits: 40 versions and 5 million
+statements per function.
 
 **Level 2.** The contracts are the theorem statements (see "In Lean"): the
 same line a student wrote is checked while running, then checked for every
@@ -424,8 +439,8 @@ Each step's gate is a run, not a review.
      `src/contracts.rs` reduced to the inline test and the call it makes on
      failure. Gate: the same message test, both steppers, native_run, and
      the drop-list test.
-   - **1c. Level 1**: every small input (built), and the strength check
-     (after `ensures`). Gate: on
+   - **1c. Level 1**: every small input, and the strength check
+     (both built). Gate: on
      a corpus of functions with planted bugs, every bug inside the range
      is caught, and every deliberately weak contract in a test set has a
      wrong version shown.

@@ -113,7 +113,7 @@ have their own manifests, and CI checks the runtime separately.
 ```bash
 cargo test                    # 548; the 189 exec tests run real WASM under wasmtime
 cargo test --features run     # adds the fuel runner's tests
-bash tools/native_run.sh      # ~200 cases through clang + the real runtime; >10 min
+bash tools/native_run.sh      # ~390 cases through clang + the real runtime, JOBS=6 at a time; ~9 min
 ```
 
 **`tools/native_run.sh` is the authority for the native backend.** Unit tests

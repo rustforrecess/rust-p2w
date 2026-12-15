@@ -12,6 +12,9 @@
 //! debugger's `Vm`, which gives the same answers as both backends, one
 //! statement per step; a case that takes more than `STEP_BUDGET` steps is
 //! reported as not finishing.
+//!
+//! A function that passes and has an `ensures` then has its contract
+//! tested: see [`Strength`].
 
 use crate::ast::{Expr, ExprKind, Stmt, StmtKind};
 use crate::debug::{Status, Vm};
@@ -26,6 +29,8 @@ pub const STEP_BUDGET: u64 = 100_000;
 
 const CASE: &str = "_p2w_case_";
 const PRE: &str = "_p2w_pre";
+const RESULT: &str = "_p2w_result";
+const DONE: &str = "_p2w_done";
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Outcome {
@@ -54,6 +59,10 @@ pub struct FunctionReport {
     /// What was tried, in words: `n from -50 to 50`.
     pub covered: String,
     pub outcome: Outcome,
+    /// Whether a wrong version gets past the contract: only for a function
+    /// that passed, promises something with `ensures`, and returns an `int`
+    /// or a `bool`.
+    pub strength: Option<Strength>,
 }
 
 impl FunctionReport {
@@ -98,6 +107,31 @@ impl FunctionReport {
         }
     }
 
+    /// What the strength check found, one line, if there is anything to say.
+    pub fn strength_text(&self) -> Option<String> {
+        let f = &self.function;
+        Some(match self.strength.as_ref()? {
+            Strength::Weak {
+                change,
+                inputs,
+                right,
+                wrong,
+            } => {
+                let args: Vec<&str> = inputs.iter().map(|(_, v)| v.as_str()).collect();
+                format!(
+                    "`{f}` keeps its promise, but so does a wrong version: with {change}, \
+                     {f}({}) gives {wrong} instead of {right}. Can you promise more?",
+                    args.join(", ")
+                )
+            }
+            Strength::NoneFound { tried } => format!(
+                "`{f}`: {tried} wrong {} tried, and the contract caught {}.",
+                plural(*tried as u64, "version", "versions"),
+                if *tried == 1 { "it" } else { "every one" }
+            ),
+        })
+    }
+
     pub fn ok(&self) -> bool {
         matches!(
             self.outcome,
@@ -124,28 +158,26 @@ pub fn check(source: &str) -> Result<Vec<FunctionReport>, CompileError> {
     let tokens = crate::lexer::lex(source)?;
     let program = crate::parser::parse(&tokens)?;
     let kept = setup_lines(source, &program);
-    let requires_names = requires_names(&program);
+    let names = contract_names(&program);
     let mut out = Vec::new();
+    let mut promised = false;
     for s in &program {
-        if let StmtKind::Def {
-            name,
-            params,
-            param_types,
-            body,
-            ..
-        } = &s.kind
-            && !name.starts_with(crate::parser::DECORATOR_MARK)
-        {
-            out.push(check_function(
-                source,
-                &kept,
-                name,
-                params,
-                param_types,
-                body,
-                &requires_names,
-            ));
+        let StmtKind::Def { name, .. } = &s.kind else {
+            continue;
+        };
+        // The program compiled, so a decorator on a function is `ensures`.
+        if name.starts_with(crate::parser::DECORATOR_MARK) {
+            promised = true;
+            continue;
         }
+        out.push(check_function(
+            source,
+            &program,
+            &kept,
+            s,
+            std::mem::take(&mut promised),
+            &names,
+        )?);
     }
     Ok(out)
 }
@@ -179,16 +211,16 @@ fn setup_lines(source: &str, program: &[Stmt]) -> Vec<String> {
     lines
 }
 
-/// What `requires` is called in this file: local names bound to it by
-/// `from contracts import requires [as r]`, and `m.requires` for each
-/// `import contracts [as m]`.
-struct RequiresNames {
-    local: Vec<String>,
+/// What the contracts are called in this file: local names, each with the
+/// contract it is, from `from contracts import requires [as r]`, and the
+/// module's own from `import contracts [as m]`.
+struct ContractNames {
+    local: Vec<(String, String)>,
     modules: Vec<String>,
 }
 
-fn requires_names(program: &[Stmt]) -> RequiresNames {
-    let mut names = RequiresNames {
+fn contract_names(program: &[Stmt]) -> ContractNames {
+    let mut names = ContractNames {
         local: Vec::new(),
         modules: Vec::new(),
     };
@@ -200,9 +232,9 @@ fn requires_names(program: &[Stmt]) -> RequiresNames {
                     None => (n.as_str(), None),
                 };
                 match path.split_once(':') {
-                    Some(("contracts", "requires")) => {
-                        names.local.push(alias.unwrap_or("requires").to_string())
-                    }
+                    Some(("contracts", item)) => names
+                        .local
+                        .push((alias.unwrap_or(item).to_string(), item.to_string())),
                     None if path == "contracts" => {
                         names.modules.push(alias.unwrap_or("contracts").to_string())
                     }
@@ -216,13 +248,17 @@ fn requires_names(program: &[Stmt]) -> RequiresNames {
 
 /// The conditions of a function's leading `requires` lines (after its
 /// docstring), as the student wrote them.
-fn leading_requires(body: &[Stmt], names: &RequiresNames, source: &str) -> Vec<String> {
+fn leading_requires(body: &[Stmt], names: &ContractNames, source: &str) -> Vec<String> {
     let mut out = Vec::new();
     for s in body {
         let StmtKind::Expr(e) = &s.kind else { break };
         let arg = match &e.kind {
             ExprKind::Str(_) if out.is_empty() => continue,
-            ExprKind::Call(n, args) if names.local.contains(n) => args.first(),
+            ExprKind::Call(n, args)
+                if names.local.iter().any(|(l, c)| l == n && c == "requires") =>
+            {
+                args.first()
+            }
             ExprKind::MethodCall(obj, m, args) if m == "requires" => match &obj.kind {
                 ExprKind::Name(o) if names.modules.contains(o) => args.first(),
                 _ => break,
@@ -260,33 +296,66 @@ fn range_for(ints: u32, bools: u32) -> i64 {
     (0..=RANGE).rev().find(|&r| fits(r)).unwrap_or(0)
 }
 
+/// One input's answer, for comparing versions of a function.
+struct Answer {
+    inputs: Vec<(String, String)>,
+    result: String,
+}
+
+struct Run {
+    outcome: Outcome,
+    /// Each input's answer, in order, when the plan asks for answers.
+    answers: Vec<Answer>,
+    steps: u64,
+}
+
+/// How to run a function on every small input: worked out once, then run
+/// for the function itself and for each wrong version of it.
+struct Plan {
+    name: String,
+    params: Vec<String>,
+    kinds: Vec<Param>,
+    range: i64,
+    conditions: Vec<String>,
+    tried: u64,
+    /// Keep each answer (the function returns an `int` or a `bool`).
+    answers: bool,
+}
+
 fn check_function(
     source: &str,
+    program: &[Stmt],
     kept: &[String],
-    name: &str,
-    params: &[String],
-    param_types: &[Option<Expr>],
-    body: &[Stmt],
-    names: &RequiresNames,
-) -> FunctionReport {
-    let report = |covered: String, outcome| FunctionReport {
-        function: name.to_string(),
-        covered,
-        outcome,
+    def: &Stmt,
+    promised: bool,
+    names: &ContractNames,
+) -> Result<FunctionReport, CompileError> {
+    let StmtKind::Def {
+        name,
+        params,
+        param_types,
+        return_type,
+        body,
+        ..
+    } = &def.kind
+    else {
+        unreachable!("only functions are checked")
     };
     let mut kinds = Vec::new();
     for (p, t) in params.iter().zip(param_types) {
         match param_kind(t) {
             Some(k) => kinds.push(k),
             None => {
-                return report(
-                    String::new(),
-                    Outcome::NotChecked {
+                return Ok(FunctionReport {
+                    function: name.clone(),
+                    covered: String::new(),
+                    outcome: Outcome::NotChecked {
                         reason: format!(
                             "because `{p}` isn't marked `int` or `bool` (level 1 tries only those)"
                         ),
                     },
-                );
+                    strength: None,
+                });
             }
         }
     }
@@ -313,132 +382,427 @@ fn check_function(
             Param::Bool => 2,
         })
         .product();
-    let conditions = leading_requires(body, names, source);
+    let returns = param_kind(return_type).filter(|_| promised);
+    let plan = Plan {
+        name: name.clone(),
+        params: params.clone(),
+        kinds,
+        range: r,
+        conditions: leading_requires(body, names, source),
+        tried,
+        answers: returns.is_some(),
+    };
+    let run = plan.run(kept, u64::MAX);
+    let strength = match (returns, &run.outcome) {
+        (Some(returns), Outcome::Passed { .. }) => strength(
+            source,
+            program,
+            &plan,
+            versions(source, def, &plan.kinds, returns, names)?,
+            &run.answers,
+        ),
+        _ => None,
+    };
+    Ok(FunctionReport {
+        function: name.clone(),
+        covered,
+        outcome: run.outcome,
+        strength,
+    })
+}
 
-    // The generated program: the kept setup, then the precondition and the
-    // driver loop.
-    let mut lines: Vec<String> = kept.to_vec();
-    lines.push(String::new());
-    if !conditions.is_empty() {
-        let sig = params
+impl Plan {
+    /// Run the function as `kept` defines it, on every input, for at most
+    /// `budget` statements in all.
+    fn run(&self, kept: &[String], budget: u64) -> Run {
+        let Plan {
+            name,
+            params,
+            kinds,
+            range: r,
+            conditions,
+            tried,
+            ..
+        } = self;
+        let (r, tried) = (*r, *tried);
+        // The generated program: the kept setup, then the precondition and
+        // the driver loop.
+        let mut lines: Vec<String> = kept.to_vec();
+        lines.push(String::new());
+        if !conditions.is_empty() {
+            let sig = params
+                .iter()
+                .zip(kinds)
+                .map(|(p, k)| format!("{p}: {}", if *k == Param::Int { "int" } else { "bool" }))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let all = conditions
+                .iter()
+                .map(|c| format!("({c})"))
+                .collect::<Vec<_>>()
+                .join(" and ");
+            lines.push(format!("def {PRE}({sig}) -> bool:"));
+            lines.push(format!("    return {all}"));
+            lines.push(String::new());
+        }
+        let mut indent = String::new();
+        if params.is_empty() {
+            // A loop all the same, so every driver has a case variable in
+            // scope.
+            lines.push(format!("for {CASE}once in range(1):"));
+            indent.push_str("    ");
+        }
+        for (p, k) in params.iter().zip(kinds) {
+            let over = match k {
+                Param::Int => format!("range({}, {})", -r, r + 1),
+                Param::Bool => "[False, True]".to_string(),
+            };
+            lines.push(format!("{indent}for {CASE}{p} in {over}:"));
+            indent.push_str("    ");
+        }
+        let args = params
             .iter()
-            .zip(&kinds)
-            .map(|(p, k)| format!("{p}: {}", if *k == Param::Int { "int" } else { "bool" }))
+            .map(|p| format!("{CASE}{p}"))
             .collect::<Vec<_>>()
             .join(", ");
-        let all = conditions
-            .iter()
-            .map(|c| format!("({c})"))
-            .collect::<Vec<_>>()
-            .join(" and ");
-        lines.push(format!("def {PRE}({sig}) -> bool:"));
-        lines.push(format!("    return {all}"));
-        lines.push(String::new());
-    }
-    let mut indent = String::new();
-    if params.is_empty() {
-        // A loop all the same, so every driver has a case variable in scope.
-        lines.push(format!("for {CASE}once in range(1):"));
-        indent.push_str("    ");
-    }
-    for (p, k) in params.iter().zip(&kinds) {
-        let over = match k {
-            Param::Int => format!("range({}, {})", -r, r + 1),
-            Param::Bool => "[False, True]".to_string(),
+        let pre_line = if conditions.is_empty() {
+            None
+        } else {
+            lines.push(format!("{indent}if {PRE}({args}):"));
+            indent.push_str("    ");
+            Some(lines.len())
         };
-        lines.push(format!("{indent}for {CASE}{p} in {over}:"));
-        indent.push_str("    ");
-    }
-    let args = params
-        .iter()
-        .map(|p| format!("{CASE}{p}"))
-        .collect::<Vec<_>>()
-        .join(", ");
-    let pre_line = if conditions.is_empty() {
-        None
-    } else {
-        lines.push(format!("{indent}if {PRE}({args}):"));
-        indent.push_str("    ");
-        Some(lines.len())
-    };
-    lines.push(format!("{indent}{name}({args})"));
-    let call_line = lines.len();
-    let program = lines.join("\n") + "\n";
-
-    let mut vm = match Vm::new(&program) {
-        Ok(vm) => vm,
-        Err(e) => {
-            return report(
-                covered,
-                Outcome::NotChecked {
-                    reason: format!("because its test program didn't build: {e}"),
-                },
-            );
+        let call_line = lines.len() + 1;
+        if self.answers {
+            // The line after the call is where the answer can be read.
+            lines.push(format!("{indent}{RESULT} = {name}({args})"));
+            lines.push(format!("{indent}{DONE} = 0"));
+        } else {
+            lines.push(format!("{indent}{name}({args})"));
         }
-    };
-    let case_now = |vm: &Vm| -> Vec<(String, String)> {
-        let vars = vm.variables_at(0).unwrap_or_default();
-        params
-            .iter()
-            .map(|p| {
-                let key = format!("{CASE}{p}");
-                let v = vars
-                    .iter()
-                    .find(|(n, _)| *n == key)
-                    .map(|(_, v)| v.clone())
-                    .unwrap_or_else(|| "?".into());
-                (p.clone(), v)
-            })
-            .collect()
-    };
-    // The driver is where its case variables are in scope. (Spliced modules
-    // keep their own files' line numbers; the Vm doesn't pause in them, and
-    // this test doesn't depend on that.)
-    let in_driver = |vm: &Vm| {
-        vm.variables_at(0)
-            .unwrap_or_default()
-            .iter()
-            .any(|(n, _)| n.starts_with(CASE))
-    };
-    let mut ran = 0u64;
-    let mut steps = 0u64;
-    let mut inputs = Vec::new();
-    let mut last_top_line = 0usize;
-    while vm.is_paused() {
-        if vm.call_stack().len() == 1
-            && let Some(line) = vm.current_line()
-        {
-            last_top_line = 0;
-            if in_driver(&vm) {
-                last_top_line = line;
-                inputs = case_now(&vm);
-                if line == call_line {
-                    ran += 1;
-                    steps = 0;
+        let program = lines.join("\n") + "\n";
+
+        let mut answers = Vec::new();
+        let mut total = 0u64;
+        let mut vm = match Vm::new(&program) {
+            Ok(vm) => vm,
+            Err(e) => {
+                return Run {
+                    outcome: Outcome::NotChecked {
+                        reason: format!("because its test program didn't build: {e}"),
+                    },
+                    answers,
+                    steps: 0,
+                };
+            }
+        };
+        let mut ran = 0u64;
+        let mut steps = 0u64;
+        let mut inputs = Vec::new();
+        let mut last_top_line = 0usize;
+        while vm.is_paused() {
+            if vm.call_stack().len() == 1
+                && let Some(line) = vm.current_line()
+            {
+                last_top_line = 0;
+                // The driver is where its case variables are in scope.
+                // (Spliced modules keep their own files' line numbers; the Vm
+                // doesn't pause in them, and this test doesn't depend on
+                // that.)
+                let vars = vm.variables_at(0).unwrap_or_default();
+                if vars.iter().any(|(n, _)| n.starts_with(CASE)) {
+                    let value = |key: &str| {
+                        vars.iter()
+                            .find(|(n, _)| n == key)
+                            .map(|(_, v)| v.clone())
+                            .unwrap_or_else(|| "?".into())
+                    };
+                    last_top_line = line;
+                    inputs = params
+                        .iter()
+                        .map(|p| (p.clone(), value(&format!("{CASE}{p}"))))
+                        .collect();
+                    if line == call_line {
+                        ran += 1;
+                        steps = 0;
+                    } else if self.answers && line == call_line + 1 {
+                        answers.push(Answer {
+                            inputs: inputs.clone(),
+                            result: value(RESULT),
+                        });
+                    }
                 }
             }
+            vm.step();
+            steps += 1;
+            total += 1;
+            if steps > STEP_BUDGET || total > budget {
+                return Run {
+                    outcome: Outcome::DidNotFinish { inputs },
+                    answers,
+                    steps: total,
+                };
+            }
         }
-        vm.step();
-        steps += 1;
-        if steps > STEP_BUDGET {
-            return report(covered, Outcome::DidNotFinish { inputs });
-        }
-    }
-    match vm.status().clone() {
-        Status::Error { message, .. } => {
-            let outcome = if last_top_line == call_line {
-                Outcome::Failed { inputs, message }
-            } else if Some(last_top_line) == pre_line {
-                Outcome::RequiresFailed { inputs, message }
-            } else {
-                Outcome::NotChecked {
-                    reason: format!("because the program's setup stopped: {message}"),
+        let outcome = match vm.status().clone() {
+            Status::Error { message, .. } => {
+                if last_top_line == call_line {
+                    Outcome::Failed { inputs, message }
+                } else if last_top_line != 0 && Some(last_top_line) == pre_line {
+                    Outcome::RequiresFailed { inputs, message }
+                } else {
+                    Outcome::NotChecked {
+                        reason: format!("because the program's setup stopped: {message}"),
+                    }
                 }
-            };
-            report(covered, outcome)
+            }
+            _ => Outcome::Passed { ran, tried },
+        };
+        Run {
+            outcome,
+            answers,
+            steps: total,
         }
-        _ => report(covered, Outcome::Passed { ran, tried }),
     }
+}
+
+/// Wrong versions tried per function, and the statements they may run
+/// between them, before the strength check stops looking.
+pub const MAX_VERSIONS: usize = 40;
+pub const STRENGTH_BUDGET: u64 = 5_000_000;
+
+/// How much a function's contract rules out: small wrong versions of its
+/// body are run on the same inputs, and one that gives a different answer
+/// somewhere without breaking any contract shows what the contract leaves
+/// open. Advice, never a failure: a weak contract is still a true one.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Strength {
+    /// A wrong version got past every contract.
+    Weak {
+        /// The change, in words: "line 6 changed to `return n // 3`".
+        change: String,
+        /// The smallest input it gets wrong, and both answers there.
+        inputs: Vec<(String, String)>,
+        right: String,
+        wrong: String,
+    },
+    /// Every wrong version that ran to an answer broke a contract.
+    /// This says only that: not that the contract is complete.
+    NoneFound { tried: usize },
+}
+
+/// One changed copy of the source, line for line with the original.
+struct Version {
+    source: String,
+    change: String,
+}
+
+/// Is `s` a contract on its own line (`requires(...)`, `invariant(...)`)?
+fn is_contract(s: &Stmt, names: &ContractNames) -> bool {
+    let StmtKind::Expr(e) = &s.kind else {
+        return false;
+    };
+    match &e.kind {
+        ExprKind::Call(n, _) => names.local.iter().any(|(l, _)| l == n),
+        ExprKind::MethodCall(obj, _, _) => {
+            matches!(&obj.kind, ExprKind::Name(o) if names.modules.contains(o))
+        }
+        _ => false,
+    }
+}
+
+/// The wrong versions of one function, simplest first: the body replaced by
+/// one constant or one parameter, every answer off by one, then each number,
+/// comparison, `+` and `-` in it changed, one at a time. Contract lines are never changed.
+fn versions(
+    source: &str,
+    def: &Stmt,
+    kinds: &[Param],
+    returns: Param,
+    names: &ContractNames,
+) -> Result<Vec<Version>, CompileError> {
+    use crate::ast::BinOp;
+    use crate::lexer::Tok;
+    let StmtKind::Def { params, body, .. } = &def.kind else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::new();
+
+    // The code starts after the docstring and the leading contracts.
+    let is_doc =
+        |s: &Stmt| matches!(&s.kind, StmtKind::Expr(e) if matches!(e.kind, ExprKind::Str(_)));
+    let Some(first) = body.iter().find(|s| !is_doc(s) && !is_contract(s, names)) else {
+        return Ok(out);
+    };
+    let (start, end) = (first.span.0, def.span.1);
+    if start == 0 || end <= start || end > source.len() {
+        return Ok(out);
+    }
+    let old = &source[start..end];
+    let constants: &[&str] = match returns {
+        Param::Int => &["0", "1"],
+        Param::Bool => &["False", "True"],
+    };
+    let whole = constants.iter().map(|c| c.to_string()).chain(
+        params
+            .iter()
+            .zip(kinds)
+            .filter(|(_, k)| **k == returns)
+            .map(|(p, _)| p.clone()),
+    );
+    for value in whole {
+        // Blank lines stand in for the lines removed, so the rest of the
+        // file keeps its line numbers.
+        let blank = "\n".repeat(old.matches('\n').count());
+        out.push(Version {
+            source: format!(
+                "{}return {value}{blank}{}",
+                &source[..start],
+                &source[end..]
+            ),
+            change: format!("its code replaced by `return {value}`"),
+        });
+    }
+
+    let mut contracts = Vec::new();
+    let mut answers = Vec::new();
+    let mut nested = false;
+    crate::roles::for_each_stmt(body, &mut |s| {
+        if is_contract(s, names) {
+            contracts.push(s.span);
+        }
+        match &s.kind {
+            StmtKind::Return(Some(e)) => answers.push(e.full_span),
+            StmtKind::Def { .. } => nested = true,
+            _ => {}
+        }
+    });
+    // Every answer one too big, then one too small: what "at least" and "at
+    // most" leave open. (A function inside this one has returns of its own.)
+    if returns == Param::Int && !nested && !answers.is_empty() {
+        for (op, change) in [
+            ("+", "1 added to every answer"),
+            ("-", "1 taken from every answer"),
+        ] {
+            let mut changed = source.to_string();
+            for (a, b) in answers.iter().rev() {
+                changed.replace_range(*a..*b, &format!("({}) {op} 1", &source[*a..*b]));
+            }
+            out.push(Version {
+                source: changed,
+                change: change.into(),
+            });
+        }
+    }
+    let tokens = crate::lexer::lex(source)?;
+    for (i, t) in tokens.iter().enumerate() {
+        if t.start < start
+            || t.end > end
+            || contracts.iter().any(|(a, b)| t.start >= *a && t.end <= *b)
+        {
+            continue;
+        }
+        // `-n` is a sign, not a subtraction: only a value before it makes
+        // `+` or `-` join two things.
+        let after_value = i > 0
+            && matches!(
+                &tokens[i - 1].tok,
+                Tok::Int(_) | Tok::RParen | Tok::RBracket
+            )
+            || i > 0
+                && matches!(&tokens[i - 1].tok, Tok::Name(n)
+                    if !matches!(n.as_str(),
+                        "return" | "if" | "elif" | "while" | "and" | "or" | "not" | "in"
+                            | "else" | "is" | "lambda"));
+        let changed: Vec<String> = match &t.tok {
+            Tok::Int(n) if *n > 0 => vec![(n - 1).to_string(), (n + 1).to_string()],
+            Tok::Int(n) => vec![(n + 1).to_string()],
+            Tok::Lt => vec!["<=".into()],
+            Tok::Le => vec!["<".into()],
+            Tok::Gt => vec![">=".into()],
+            Tok::Ge => vec![">".into()],
+            Tok::EqEq => vec!["!=".into()],
+            Tok::BangEq => vec!["==".into()],
+            Tok::Plus if after_value => vec!["-".into()],
+            Tok::Minus if after_value => vec!["+".into()],
+            Tok::AugAssign(BinOp::IAdd) => vec!["-=".into()],
+            Tok::AugAssign(BinOp::ISub) => vec!["+=".into()],
+            _ => Vec::new(),
+        };
+        for new in changed {
+            let changed = format!("{}{new}{}", &source[..t.start], &source[t.end..]);
+            let line = changed.lines().nth(t.line - 1).unwrap_or("").trim();
+            let change = format!("line {} changed to `{line}`", t.line);
+            out.push(Version {
+                source: changed,
+                change,
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// How far from zero an input is: the smallest wrong one is the easiest to
+/// check by hand.
+fn size(inputs: &[(String, String)]) -> (i64, usize) {
+    let value = |v: &str| match v {
+        "True" => 1,
+        "False" => 0,
+        n => n.parse::<i64>().unwrap_or(i64::MAX / 64),
+    };
+    (
+        inputs.iter().map(|(_, v)| value(v).abs()).sum(),
+        inputs.iter().filter(|(_, v)| value(v) < 0).count(),
+    )
+}
+
+/// Try the wrong versions of a function that passed. `None` when there was
+/// nothing to learn: no wrong version ran to a different answer or broke a
+/// contract.
+fn strength(
+    source: &str,
+    program: &[Stmt],
+    plan: &Plan,
+    versions: Vec<Version>,
+    answers: &[Answer],
+) -> Option<Strength> {
+    let mut tried = 0;
+    let mut left = STRENGTH_BUDGET;
+    debug_assert!(
+        versions
+            .iter()
+            .all(|v| v.source.lines().count() == source.lines().count())
+    );
+    for v in versions.into_iter().take(MAX_VERSIONS) {
+        let run = plan.run(&setup_lines(&v.source, program), left);
+        left = left.saturating_sub(run.steps);
+        match run.outcome {
+            Outcome::Passed { .. } => {
+                let wrong = answers
+                    .iter()
+                    .zip(&run.answers)
+                    .filter(|(a, b)| a.result != b.result)
+                    .min_by_key(|(a, _)| size(&a.inputs));
+                // The same answer everywhere: another way to write the same
+                // function, not a wrong one.
+                if let Some((a, b)) = wrong {
+                    return Some(Strength::Weak {
+                        change: v.change,
+                        inputs: a.inputs.clone(),
+                        right: a.result.clone(),
+                        wrong: b.result.clone(),
+                    });
+                }
+            }
+            // Only a contract counts as having caught it, not a crash.
+            Outcome::Failed { message, .. } if message.starts_with("AssertionError") => tried += 1,
+            _ => {}
+        }
+        if left == 0 {
+            break;
+        }
+    }
+    (tried > 0).then_some(Strength::NoneFound { tried })
 }
 
 #[cfg(test)]
@@ -499,6 +863,132 @@ mod tests {
         assert_eq!(
             r.text(),
             "`bump` fails for n = 8: AssertionError: `bump` promised result >= n, but returned 7 for n = 8 (line 4)."
+        );
+    }
+
+    const E: &str = "from contracts import requires, ensures, invariant\n\n\n";
+
+    #[test]
+    fn a_weak_contract_is_shown_a_wrong_version_it_accepts() {
+        let r = one(&format!(
+            "{E}@ensures(lambda n, result: result >= 0)\ndef half(n: int) -> int:\n    requires(n >= 0)\n    return n // 2\n"
+        ));
+        assert!(r.ok(), "advice, not a failure");
+        assert_eq!(
+            r.strength_text().unwrap(),
+            "`half` keeps its promise, but so does a wrong version: with its code replaced by \
+             `return 0`, half(2) gives 0 instead of 1. Can you promise more?"
+        );
+    }
+
+    #[test]
+    fn a_contract_that_pins_the_answer_catches_every_version() {
+        let r = one(&format!(
+            "{E}@ensures(lambda n, result: 2 * result <= n and n < 2 * result + 2)\ndef half(n: int) -> int:\n    requires(n >= 0)\n    return n // 2\n"
+        ));
+        assert!(
+            matches!(r.strength, Some(Strength::NoneFound { tried }) if tried >= 4),
+            "{:?}",
+            r.strength
+        );
+        assert!(
+            r.strength_text()
+                .unwrap()
+                .ends_with("and the contract caught every one.")
+        );
+    }
+
+    /// The change is named by the student's own line, and the contract
+    /// lines, `invariant` in the loop included, are never the ones changed.
+    #[test]
+    fn a_changed_line_is_shown_and_contracts_are_never_changed() {
+        let src = format!(
+            "{E}@ensures(lambda n, result: result >= n and result != 0 and result != 1 or n < 2)\ndef total(n: int) -> int:\n    requires(n >= 0)\n    t = 0\n    i = 0\n    while i < n:\n        invariant(t >= 0)\n        i = i + 1\n        t = t + i\n    return t\n"
+        );
+        let r = one(&src);
+        assert!(r.ok(), "{r:?}");
+        assert!(matches!(r.strength, Some(Strength::Weak { .. })), "{r:?}");
+
+        let program = crate::parser::parse(&crate::lexer::lex(&src).unwrap()).unwrap();
+        let names = contract_names(&program);
+        let def = program
+            .iter()
+            .find(|s| matches!(&s.kind, StmtKind::Def { name, .. } if name == "total"))
+            .unwrap();
+        let vs = versions(&src, def, &[Param::Int], Param::Int, &names).unwrap();
+        let changes: Vec<&str> = vs.iter().map(|v| v.change.as_str()).collect();
+        assert!(
+            changes.contains(&"line 9 changed to `while i <= n:`"),
+            "{changes:?}"
+        );
+        assert!(
+            changes.contains(&"line 12 changed to `t = t - i`"),
+            "{changes:?}"
+        );
+        for v in &vs {
+            assert_eq!(
+                v.source.lines().count(),
+                src.lines().count(),
+                "{}",
+                v.change
+            );
+            for contract in ["@ensures(lambda n, result: result >= n", "requires(n >= 0)"] {
+                assert!(v.source.contains(contract), "{}", v.change);
+            }
+            assert!(
+                v.change.starts_with("its code") || v.source.contains("invariant(t >= 0)"),
+                "{}",
+                v.change
+            );
+        }
+    }
+
+    /// "At least as big as both" also allows one more than the bigger.
+    #[test]
+    fn an_at_least_promise_lets_an_answer_one_too_big_through() {
+        let body =
+            "def bigger(a: int, b: int) -> int:\n    if a > b:\n        return a\n    return b\n";
+        let r = one(&format!(
+            "{E}@ensures(lambda a, b, result: result >= a and result >= b)\n{body}"
+        ));
+        assert_eq!(
+            r.strength_text().unwrap(),
+            "`bigger` keeps its promise, but so does a wrong version: with 1 added to every \
+             answer, bigger(0, 0) gives 1 instead of 0. Can you promise more?"
+        );
+        let r = one(&format!(
+            "{E}@ensures(lambda a, b, result: result >= a and result >= b and (result == a or result == b))\n{body}"
+        ));
+        assert!(
+            matches!(r.strength, Some(Strength::NoneFound { .. })),
+            "{r:?}"
+        );
+    }
+
+    #[test]
+    fn strength_is_only_checked_where_there_is_a_promise_kept() {
+        // No `ensures`.
+        assert_eq!(
+            one("def double(n: int) -> int:\n    return n * 2\n").strength,
+            None
+        );
+        // A broken one: the failure is the news.
+        let r = one(&format!(
+            "{E}@ensures(lambda n, result: result > n)\ndef same(n: int) -> int:\n    return n\n"
+        ));
+        assert!(!r.ok());
+        assert_eq!(r.strength, None);
+    }
+
+    #[test]
+    fn a_bool_answer_is_checked_too() {
+        let r = one(&format!(
+            "{E}@ensures(lambda n, result: result or n != 0)\ndef small(n: int) -> bool:\n    return n < 10 and n > -10\n"
+        ));
+        assert_eq!(
+            r.strength_text().unwrap(),
+            "`small` keeps its promise, but so does a wrong version: with its code replaced by \
+             `return True`, small(10) gives True instead of False. Can you promise more?"
         );
     }
 
