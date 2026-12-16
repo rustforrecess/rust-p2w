@@ -2966,9 +2966,10 @@ impl<'a> FuncEmitter<'a> {
                     Some(e) => self.eval_for_slot(ret, e)?,
                     None => (self.call_value("call i32 @p2w_none()"), Repr::Boxed),
                 };
-                let r = if vr == Repr::Boxed && ret != Repr::Boxed {
-                    // Returning a boxed value as an unboxed type: unbox, then drop
-                    // the boxed temp.
+                let r = if vr == Repr::Boxed && !is_heap_repr(ret) {
+                    // Returning a boxed value as a raw int or float: unbox, then
+                    // drop the boxed temp. A `-> list[int]` return hands over the
+                    // same object, so it keeps its reference.
                     let raw = self.coerce(v.clone(), Repr::Boxed, ret);
                     self.release(&v);
                     raw

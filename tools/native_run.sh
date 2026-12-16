@@ -810,6 +810,8 @@ printf 'one\ntwo' > "$OUT/filetest_data.txt"
 run_case_file file_read 'f = open("filetest_data.txt")\nprint(f.readline())\nprint(f.read())\nf.close()\n' 'one\n\ntwo' || fails=$((fails+1))
 run_case_file file_write 'out = open("filetest_out.txt", "w")\nn = out.write("hi")\nprint(n)\nout.close()\nf2 = open("filetest_out.txt")\nprint(f2.read())\nf2.close()\n' '2\nhi' || fails=$((fails+1))
 run_case_file file_with 'with open("filetest_data.txt") as f:\n    print(f.readline())\nprint("done")\n' 'one\n\ndone' || fails=$((fails+1))
+# A typed list returned through another name.
+run_case return_alias_of_typed_list 'def g(n: int) -> list[int]:\n    xs: list[int] = [n]\n    y = xs\n    return y\na = g(3)\nb = [9, 9]\nprint(a, b)\n' "[3] [9, 9]" || fails=$((fails+1))
 # A missing file traps (FileNotFoundError), and every native trap spin-loops
 # by device-emulation design — this harness has no way to distinguish an
 # expected trap from a hang, so that path is covered at the Rust unit-test
