@@ -3077,6 +3077,7 @@ fn control_flow_probes_match_in_the_stepper() {
             "Loop variables",
             "Variables with no value yet",
             "Numbers with no answer",
+            "Keys, and errors that name their class",
         ]
         .contains(&g.title)
         {
@@ -3101,7 +3102,10 @@ fn control_flow_probes_match_in_the_stepper() {
                 let unset = last.starts_with("NameError")
                     && (message.contains("is not associated with a value")
                         || message.contains("is not defined"));
-                assert!(unset || message == last, "{}: {message}", p.shown);
+                // And it counts the arguments.
+                let arity = last == "TypeError: method called with the wrong number of arguments"
+                    && message.contains("but 0 were given");
+                assert!(unset || arity || message == last, "{}: {message}", p.shown);
                 let before = want.trim_end().strip_suffix(last).expect("ends in it");
                 assert_eq!(vm.output().trim_end(), before.trim_end(), "{}", p.shown);
             } else {
@@ -3111,7 +3115,7 @@ fn control_flow_probes_match_in_the_stepper() {
             ran += 1;
         }
     }
-    assert_eq!(ran, 42);
+    assert_eq!(ran, 55);
 }
 
 /// The parser stores parts of `with` and `+=` under names no program can

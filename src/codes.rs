@@ -173,6 +173,12 @@ pub const CODES: &[Code] = &[
     c("value.int-from-nan", 154, Runtime, Python("ValueError")),
     c("value.negative-shift", 155, Runtime, Python("ValueError")),
     c("arith.pow-complex", 156, Runtime, Refusal),
+    c("value.empty-separator", 157, Runtime, Python("ValueError")),
+    c("type.join-item", 158, Runtime, Python("TypeError")),
+    c("type.not-an-integer", 159, Runtime, Python("TypeError")),
+    c("type.operands", 160, Runtime, Python("TypeError")),
+    c("type.file-text", 161, Runtime, Python("TypeError")),
+    c("type.update-pairs", 162, Runtime, Refusal),
     // --- type-checker codes (201-299) --------------------------------------
     c("type.str-plus-number", 201, TypeCheck, Python("TypeError")),
     c(

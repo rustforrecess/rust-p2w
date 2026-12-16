@@ -860,6 +860,12 @@ pub fn generate(stmts: &[Stmt]) -> Result<String> {
             module.imports.push(imp.into());
         }
         let mut b = Body::new();
+        for (v, what) in [("$name", "a file's name"), ("$mode", "a file's mode")] {
+            b.push(format!(
+                "(if (i32.eqz (call $is_str (local.get {v}))) (then (call $raise_file_text (local.get {v}) {})))",
+                str_lit(what)
+            ));
+        }
         b.push(
             "(local.set $h (call $host_file_open (call $unwrap (local.get $name)) (call $unwrap (local.get $mode))))",
         );
@@ -936,6 +942,10 @@ pub fn generate(stmts: &[Stmt]) -> Result<String> {
             "(then (return (call $call_method (local.get $self) (local.get $name) (local.get $args)))))",
         );
         b.push("(local.set $text (array.get $ITEMS (struct.get $LIST 1 (ref.cast (ref $LIST) (local.get $args))) (i32.const 0)))");
+        b.push(format!(
+            "(if (i32.eqz (call $is_str (local.get $text))) (then (call $raise_file_text (local.get $text) {})))",
+            str_lit("what write() is given")
+        ));
         b.push(format!(
             "(call $host_file_write {handle} (call $unwrap (local.get $text)))"
         ));
@@ -1129,6 +1139,46 @@ fn raise_helpers() -> Vec<Func> {
         body: b,
     });
 
+    // $raise_join_item / $raise_file_text: an item of join()'s list, or a
+    // file's name, mode or text, that isn't a string.
+    let mut b = Body::new();
+    b.push("(call $write_char (i32.const 10))");
+    push_msg(
+        &mut b,
+        0,
+        &crate::messages::TYPE_JOIN_ITEM,
+        |b, d, slot| match slot {
+            "index" => b.push_in(d, "(call $write_i32 (local.get $i))"),
+            _ => b.push_in(d, "(call $type_name (local.get $r))"),
+        },
+    );
+    b.push("(call $write_char (i32.const 10))");
+    b.push("unreachable");
+    fs.push(Func {
+        signature: "(func $raise_join_item (param $r (ref null any)) (param $i i32)".into(),
+        locals: vec![],
+        body: b,
+    });
+    let mut b = Body::new();
+    b.push("(call $write_char (i32.const 10))");
+    push_msg(
+        &mut b,
+        0,
+        &crate::messages::TYPE_FILE_TEXT,
+        |b, d, slot| match slot {
+            "what" => b.push_in(d, "(call $write_str (call $unwrap (local.get $what)))"),
+            _ => b.push_in(d, "(call $type_name (local.get $r))"),
+        },
+    );
+    b.push("(call $write_char (i32.const 10))");
+    b.push("unreachable");
+    fs.push(Func {
+        signature: "(func $raise_file_text (param $r (ref null any)) (param $what (ref null any))"
+            .into(),
+        locals: vec![],
+        body: b,
+    });
+
     // $raise_float_dunder: a __float__ method returned something not a float.
     let mut b = Body::new();
     b.push("(call $write_char (i32.const 10))");
@@ -1205,6 +1255,8 @@ fn raise_helpers() -> Vec<Func> {
         ("$raise_int_nan", &crate::messages::INT_FROM_NAN),
         ("$raise_shift_neg", &crate::messages::SHIFT_NEGATIVE),
         ("$raise_pow_complex", &crate::messages::POW_COMPLEX),
+        ("$raise_empty_sep", &crate::messages::VALUE_EMPTY_SEPARATOR),
+        ("$raise_update_pairs", &crate::messages::TYPE_UPDATE_PAIRS),
         ("$raise_list_remove", &crate::messages::VALUE_LIST_REMOVE),
         ("$raise_pop_empty", &crate::messages::INDEX_POP_EMPTY),
         ("$raise_pop_range", &crate::messages::INDEX_POP_RANGE),
@@ -2470,8 +2522,41 @@ fn runtime_helpers(uses_math: bool) -> Vec<Func> {
         body: b,
     });
 
+    // $must_hash: a dict key or set member can't be something that changes: a
+    // list, dict or set, or a tuple holding one. Looking for one is the same
+    // TypeError, except a set in a set ($finding 1), which CPython allows.
+    let mut b = Body::new();
+    b.push("(if (i32.or (ref.test (ref i31) (local.get $v)) (call $is_str (local.get $v))) (then (return)))");
+    b.push("(if (ref.test (ref $TUPLE) (local.get $v))");
+    b.push_in(1, "(then");
+    b.push_in(2, "(local.set $t (ref.cast (ref $TUPLE) (local.get $v)))");
+    b.push_in(2, "(block $d (loop $l");
+    b.push_in(
+        3,
+        "(br_if $d (i32.ge_s (local.get $i) (struct.get $TUPLE 0 (local.get $t))))",
+    );
+    b.push_in(3, "(call $must_hash (array.get $ITEMS (struct.get $TUPLE 1 (local.get $t)) (local.get $i)) (i32.const 0))");
+    b.push_in(
+        3,
+        "(local.set $i (i32.add (local.get $i) (i32.const 1))) (br $l)))",
+    );
+    b.push_in(2, "(return)))");
+    b.push(
+        "(if (i32.and (local.get $finding) (ref.test (ref $SET) (local.get $v))) (then (return)))",
+    );
+    b.push("(if (i32.or (i32.or (ref.test (ref $LIST) (local.get $v)) (ref.test (ref $DICT) (local.get $v))) (ref.test (ref $SET) (local.get $v))) (then (call $raise_unhashable (local.get $v))))");
+    fs.push(Func {
+        signature: "(func $must_hash (param $v (ref null any)) (param $finding i32)".into(),
+        locals: vec![
+            "(local $i i32)".into(),
+            "(local $t (ref null $TUPLE))".into(),
+        ],
+        body: b,
+    });
+
     // $set_find: index of an element (by py_eq), or -1.
     let mut b = Body::new();
+    b.push("(call $must_hash (local.get $v) (i32.const 1))");
     b.push("(local.set $n (struct.get $SET 0 (local.get $s)))");
     b.push("(block $done (loop $next");
     b.push_in(2, "(br_if $done (i32.ge_s (local.get $i) (local.get $n)))");
@@ -2492,8 +2577,7 @@ fn runtime_helpers(uses_math: bool) -> Vec<Func> {
 
     // $set_insert: add an element if absent (amortized growth, like list).
     let mut b = Body::new();
-    // Set members must be immutable (hashable): reject list/dict/set elements.
-    b.push("(if (i32.or (i32.or (ref.test (ref $LIST) (local.get $v)) (ref.test (ref $DICT) (local.get $v))) (ref.test (ref $SET) (local.get $v))) (then (call $raise_unhashable (local.get $v))))");
+    b.push("(call $must_hash (local.get $v) (i32.const 0))");
     b.push("(if (i32.ge_s (call $set_find (local.get $s) (local.get $v)) (i32.const 0)) (then (return)))");
     b.push("(local.set $items (struct.get $SET 1 (local.get $s)))");
     b.push("(local.set $len (struct.get $SET 0 (local.get $s)))");
@@ -2769,6 +2853,8 @@ fn runtime_helpers(uses_math: bool) -> Vec<Func> {
     // $dict_update: merge another dict's entries (overwriting).
     let mut b = Body::new();
     b.push("(if (i32.eqz (ref.test (ref $DICT) (local.get $r))) (then (return (call $call_method (local.get $r) (local.get $name) (local.get $args)))))");
+    b.push("(if (i32.eqz (ref.test (ref $DICT) (local.get $o)))");
+    b.push_in(1, "(then (if (i32.or (i32.or (call $is_str (local.get $o)) (ref.test (ref $SET) (local.get $o))) (i32.or (ref.test (ref $LIST) (local.get $o)) (ref.test (ref $TUPLE) (local.get $o)))) (then (call $raise_update_pairs))) (call $raise_obj_not_iterable (local.get $o))))");
     b.push("(local.set $od (ref.cast (ref $DICT) (local.get $o)))");
     b.push("(local.set $n (struct.get $DICT 0 (local.get $od)))");
     b.push("(block $d (loop $l");
@@ -3004,6 +3090,7 @@ fn runtime_helpers(uses_math: bool) -> Vec<Func> {
 
     // $dict_find: index of a key (by py_eq), or -1.
     let mut b = Body::new();
+    b.push("(call $must_hash (local.get $k) (i32.const 0))");
     b.push("(local.set $n (struct.get $DICT 0 (local.get $d)))");
     b.push("(block $done");
     b.push_in(1, "(loop $next");
@@ -5856,10 +5943,7 @@ fn runtime_helpers(uses_math: bool) -> Vec<Func> {
     b.push_in(2, "(local.set $sepc (local.get $sep))");
     b.push_in(2, "(local.set $sl (call $slen (local.get $sepc)))");
     b.push_in(2, "(if (i32.eqz (local.get $sl))");
-    b.push_in(
-        3,
-        "(then (drop (call $list_append (local.get $lst) (local.get $ss))) (return (local.get $lst))))",
-    );
+    b.push_in(3, "(then (call $raise_empty_sep)))");
     b.push_in(2, "(local.set $start (i32.const 0))");
     b.push_in(2, "(block $pd (loop $pn");
     b.push_in(
@@ -5920,7 +6004,12 @@ fn runtime_helpers(uses_math: bool) -> Vec<Func> {
     b.push_in(2, "(br_if $ld (i32.ge_s (local.get $i) (local.get $cnt)))");
     b.push_in(
         2,
-        "(local.set $total (i32.add (local.get $total) (call $slen (call $py_index (local.get $it) (local.get $i)))))",
+        "(local.set $elem (call $py_index (local.get $it) (local.get $i)))",
+    );
+    b.push_in(2, "(if (i32.eqz (call $is_str (local.get $elem))) (then (call $raise_join_item (local.get $elem) (local.get $i))))");
+    b.push_in(
+        2,
+        "(local.set $total (i32.add (local.get $total) (call $slen (local.get $elem))))",
     );
     b.push_in(2, "(local.set $i (i32.add (local.get $i) (i32.const 1)))");
     b.push_in(2, "(br $ln)))");
@@ -9570,8 +9659,28 @@ impl Gen {
                 }
             }
             ExprKind::Dict(entries) => {
-                // Known divergence: duplicate literal keys keep the FIRST
-                // entry here (Python keeps the last) — rare enough to defer.
+                // Different text or whole-number literals can go straight into
+                // the arrays. Any other key could repeat one, be unhashable
+                // or do something, so those dicts are filled a pair at a
+                // time, key then value, as in CPython.
+                let mut seen: Vec<&ExprKind> = Vec::new();
+                let plain = entries.iter().all(|(k, _)| {
+                    let new = matches!(k.kind, ExprKind::Int(_) | ExprKind::Str(_))
+                        && !seen.contains(&&k.kind);
+                    seen.push(&k.kind);
+                    new
+                });
+                if !plain {
+                    let d = cx.scratch_local(VAL);
+                    let mut sets = String::new();
+                    for (k, v) in entries {
+                        let (k, v) = (self.value_expr(cx, k)?, self.value_expr(cx, v)?);
+                        sets.push_str(&format!(" (call $dict_set (local.get ${d}) {k} {v})"));
+                    }
+                    return Ok(format!(
+                        "(block (result (ref null any)) (local.set ${d} (struct.new $DICT (i32.const 0) (array.new_fixed $ITEMS 0) (array.new_fixed $ITEMS 0))){sets} (local.get ${d}))"
+                    ));
+                }
                 let mut keys = String::new();
                 let mut vals = String::new();
                 for (k, v) in entries {

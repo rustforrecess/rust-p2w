@@ -107,10 +107,7 @@ pub const TYPE_STR_UNSUPPORTED: Msg = m(
     "TypeError: str() of '{type}' values isn't supported yet",
 );
 
-pub const TYPE_UNHASHABLE: Msg = m(
-    "type.unhashable",
-    "TypeError: unhashable type: '{type}' (a set can't contain it — use a tuple)",
-);
+pub const TYPE_UNHASHABLE: Msg = m("type.unhashable", "TypeError: unhashable type: '{type}'");
 
 pub const TYPE_FOR_NOT_ITERABLE: Msg = m(
     "type.for-not-iterable",
@@ -340,6 +337,41 @@ pub const POW_COMPLEX: Msg = m(
     "ValueError: a negative number to a fractional power is a complex number, which isn't supported here",
 );
 
+/// `text.split("")`: CPython's words.
+pub const VALUE_EMPTY_SEPARATOR: Msg = m("value.empty-separator", "ValueError: empty separator");
+
+/// `",".join(xs)` with an item that isn't text: CPython's words.
+pub const TYPE_JOIN_ITEM: Msg = m(
+    "type.join-item",
+    "TypeError: sequence item {index}: expected str instance, {type} found",
+);
+
+/// A whole number was needed (`range(x)`, `xs.insert(i, x)`, `__len__`) and
+/// this isn't one: CPython's words.
+pub const TYPE_NOT_AN_INTEGER: Msg = m(
+    "type.not-an-integer",
+    "TypeError: '{type}' object cannot be interpreted as an integer",
+);
+
+/// The native runtime's form of `type.unsupported-operand` for an instance: it
+/// has neither the operator nor the class name at hand.
+pub const TYPE_OPERANDS: Msg = m(
+    "type.operands",
+    "TypeError: these two values can't be combined with this operator",
+);
+
+/// A file's name, its mode or what is written to it isn't text.
+pub const TYPE_FILE_TEXT: Msg = m(
+    "type.file-text",
+    "TypeError: {what} must be text, not {type}",
+);
+
+/// `d.update([(k, v)])`: CPython takes the pairs.
+pub const TYPE_UPDATE_PAIRS: Msg = m(
+    "type.update-pairs",
+    "TypeError: update() needs a dict here; a list of pairs isn't supported yet",
+);
+
 /// Every message above, in order: the registry (`codes.rs`) and its tests
 /// check each is registered with a stable number.
 pub const ALL: &[&Msg] = &[
@@ -399,4 +431,10 @@ pub const ALL: &[&Msg] = &[
     &INT_FROM_NAN,
     &SHIFT_NEGATIVE,
     &POW_COMPLEX,
+    &VALUE_EMPTY_SEPARATOR,
+    &TYPE_JOIN_ITEM,
+    &TYPE_NOT_AN_INTEGER,
+    &TYPE_OPERANDS,
+    &TYPE_FILE_TEXT,
+    &TYPE_UPDATE_PAIRS,
 ];

@@ -33,7 +33,7 @@ The **layer** says how a diagnostic relates to CPython, which is what makes code
 | 106 | `type.arg-not-iterable` | `TypeError` (as CPython) | `TypeError: argument of type '{type}' is not iterable` |
 | 107 | `type.in-string-left-operand` | `TypeError` (as CPython) | `TypeError: 'in <string>' requires string as left operand, not '{type}'` |
 | 108 | `type.str-unsupported` | subset refusal (CPython accepts) | `TypeError: str() of '{type}' values isn't supported yet` |
-| 109 | `type.unhashable` | `TypeError` (as CPython) | `TypeError: unhashable type: '{type}' (a set can't contain it — use a tuple)` |
+| 109 | `type.unhashable` | `TypeError` (as CPython) | `TypeError: unhashable type: '{type}'` |
 | 110 | `type.for-not-iterable` | `TypeError` (as CPython) | `TypeError: a '{type}' is one single value, so a for loop has nothing to go through. A loop needs a list, some text, a dict or a set — or use range(n) to count.` |
 | 111 | `type.method-as-value` | subset refusal (CPython accepts) | `TypeError: method '{name}' can't be used as a value yet (call it with parentheses)` |
 | 112 | `type.set-op` | `TypeError` (as CPython) | `TypeError: unsupported operand type for a set operation (both sides must be sets)` |
@@ -81,6 +81,12 @@ The **layer** says how a diagnostic relates to CPython, which is what makes code
 | 154 | `value.int-from-nan` | `ValueError` (as CPython) | `ValueError: cannot convert float NaN to integer` |
 | 155 | `value.negative-shift` | `ValueError` (as CPython) | `ValueError: negative shift count` |
 | 156 | `arith.pow-complex` | subset refusal (CPython accepts) | `ValueError: a negative number to a fractional power is a complex number, which isn't supported here` |
+| 157 | `value.empty-separator` | `ValueError` (as CPython) | `ValueError: empty separator` |
+| 158 | `type.join-item` | `TypeError` (as CPython) | `TypeError: sequence item {index}: expected str instance, {type} found` |
+| 159 | `type.not-an-integer` | `TypeError` (as CPython) | `TypeError: '{type}' object cannot be interpreted as an integer` |
+| 160 | `type.operands` | `TypeError` (as CPython) | `TypeError: these two values can't be combined with this operator` |
+| 161 | `type.file-text` | `TypeError` (as CPython) | `TypeError: {what} must be text, not {type}` |
+| 162 | `type.update-pairs` | subset refusal (CPython accepts) | `TypeError: update() needs a dict here; a list of pairs isn't supported yet` |
 
 ## Type-checker codes (`src/check.rs`)
 

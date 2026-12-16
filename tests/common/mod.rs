@@ -1341,6 +1341,49 @@ pub fn groups() -> Vec<Group> {
                 p("(-8.0) ** 0.5", "x = -8.0\nprint(x ** 0.5)\n"),
             ],
         },
+        Group {
+            title: "Keys, and errors that name their class",
+            note: "A dict key or set member can't be a list, a dict, a set, or a tuple holding one, whether storing or looking up. Every runtime error a program can cause starts with CPython's class, on both backends, because `except` will match on it (docs/EXCEPTIONS.md).",
+            probes: vec![
+                p(
+                    "tuple keys and set lookups",
+                    "d = {}\nk = (1, (2, 'a'))\nd[k] = 1\ns = {1, (2, 3)}\nprint(d[k], k in d, (2, 3) in s, {1} in s)\n",
+                ),
+                p(
+                    "a dict literal, pair by pair",
+                    "def t(x):\n    print(x)\n    return x\nd = {t('a'): t(1), t('b'): t(2), t('a'): t(3)}\nprint(d, len(d))\n",
+                ),
+                p(
+                    "d.pop(key, default)",
+                    "d = {1: 'a', 2: [5]}\nprint(d.pop(9, 0), d.pop(1, 0), d)\nx = d.pop(2, [])\nprint(x, d, d.pop(2, [7]))\n",
+                ),
+                p(
+                    "set methods take any iterable",
+                    "s = {1, 2}\nprint(sorted(s.union([2, 3])), s.issubset([1, 2, 3]), s.issuperset((1,)))\n",
+                ),
+                p("d[[2]] = 1", "d = {}\nk = [2]\nd[k] = 1\n"),
+                p("{(1, [2]): 1}", "k = (1, [2])\nprint({k: 1})\n"),
+                p("[2] in d", "d = {1: 1}\nk = [2]\nprint(k in d)\n"),
+                p("[2] in a set", "s = {1}\nk = [2]\nprint(k in s)\n"),
+                p("text.split('')", "s = ''\nprint('ab'.split(s))\n"),
+                p(
+                    "join() of a number",
+                    "def f(a):\n    return ','.join(a)\nprint(f(['a', 2]))\n",
+                ),
+                p(
+                    "a method text doesn't have",
+                    "def f(a):\n    return a.pop()\nprint(f([[1], 'ab'][0]))\nprint(f([[1], 'ab'][1]))\n",
+                ),
+                p(
+                    "a method with too few arguments",
+                    "class A:\n    def m(self, x):\n        return x\ndef f(o):\n    return o.m()\nprint(f([1, A()][1]))\n",
+                ),
+                p(
+                    "d.update(5)",
+                    "d = {1: 1}\ndef f(a):\n    d.update(a)\nf([{2: 2}, 5][1])\n",
+                ),
+            ],
+        },
     ]
 }
 

@@ -91,7 +91,7 @@ CPython's (measured).
 |---|---|---|
 | `Python` | yes, as the class in the table | CPython raises it too |
 | p2w only: `arith.int-overflow`, `iter.needs-exceptions`, `type.packed-element` | no | CPython runs these programs without an error |
-| subset refusal: `type.str-unsupported`, `type.method-as-value`, `type.pow-fractional`, `arith.pow-complex` | no | CPython runs these too |
+| subset refusal: `type.str-unsupported`, `type.method-as-value`, `type.pow-fractional`, `arith.pow-complex`, `type.update-pairs` | no | CPython runs these too |
 | internal | no | a bug in p2w |
 | an address outside the program's allow-list | no | CPython has no allow-list, and trying again never helps (rule 32) |
 | out of memory, calls nested too deep, out of fuel, the Stop button | no | the program can't be relied on to continue |
@@ -370,33 +370,25 @@ catches both.
 
 ### Errors CPython raises and p2w doesn't
 
-In these, p2w carries on with a value, so an `except` around them would
-never run. That is a different meaning, not a missing feature. Measured:
+One is left: a dict that grows while a loop goes over it. CPython raises
+`RuntimeError`; p2w carries on. An `except` around it would never run.
 
-| Program | CPython | Browser | Native |
-|---|---|---|---|
-| `d[[2]] = 1` | `TypeError` | accepted | accepted |
-| `"ab".split("")` | `ValueError` | `['ab']` | `['ab']` |
-| a dict that grows while looped over | `RuntimeError` | carries on | carries on |
-
-All but the last must raise CPython's class on both targets before `try`
-ships; the last stays a recorded difference.
+The others measured on 2026-12-15 were fixed first, since each would have
+made an `except` that looks right do nothing: a variable with no value, the
+math errors, `int()` of infinity, shifts, unhashable keys, `split("")` and
+the end of `input()`.
 
 ### Errors with no class
 
-A handler needs a class to match, and these have none today:
+A handler needs a class to match. Every error a program can cause now has
+one, in `src/messages.rs`. What is left in `runtime/src/lib.rs` as plain text
+is out of memory, and checks that only a bug in the compiler could fail.
 
-- Native errors written as plain text in `runtime/src/lib.rs`, outside
-  `src/messages.rs`. The ones a student can reach include a missing method
-  or wrong argument count (`method not supported in the native backend
-  yet`, which the browser reports as `AttributeError` or `TypeError`),
-  `join()` of things that aren't text, `update()` without a dict, `abs()`,
-  `round()` and `~` of a non-number, and `__len__` returning a non-number.
-- `",".join([1, 2])` in the browser, which stops with a Wasm error and no
-  message.
+Native can't always name the method's class or the operator, so its words
+are sometimes more general than the browser's; the class is the same.
 
-Each needs an entry in `src/messages.rs`. This is part of step 5, the audit
-of error sites.
+`open(5)` is a TypeError here. CPython takes the number as a file that is
+already open.
 
 ## The Wasm exceptions spike
 
@@ -451,8 +443,8 @@ The review left these open, or they change something already written down:
 4. `__exit__` can't hide an error (rule 23).
 5. A `finally` does not run for an error that can't be caught, whole-number
    overflow included.
-6. The errors in "Errors CPython raises and p2w doesn't" are fixed before
-   `try` ships.
+6. The errors p2w never raised are fixed before `try` ships (done
+   2026-12-16, but for one; see "Errors CPython raises and p2w doesn't").
 7. `input()` raises `EOFError` when there is no input left (built: without
    it, asking again until `int(input())` works would never end), and
    `AssertionError` can't be caught.

@@ -199,6 +199,36 @@ const TABLE: &[Kid] = &[
         "Check that the number isn't negative first.",
     ),
     kid(
+        &msg::VALUE_EMPTY_SEPARATOR,
+        "split() needs something to split on, and this text is empty.",
+        "Use split() with nothing inside to split on spaces, or list(text) for the letters.",
+    ),
+    kid(
+        &msg::TYPE_JOIN_ITEM,
+        "join() puts pieces of text together, but item {index} is a '{type}'.",
+        "Turn each item into text first, like `[str(x) for x in items]`.",
+    ),
+    kid(
+        &msg::TYPE_NOT_AN_INTEGER,
+        "This needs a whole number, but it got a '{type}'.",
+        "Use a whole number, or int(...) to make one.",
+    ),
+    kid(
+        &msg::TYPE_OPERANDS,
+        "This operator doesn't work on these two values.",
+        "Check what kind of value is on each side.",
+    ),
+    kid(
+        &msg::TYPE_FILE_TEXT,
+        "{what} must be text, but this is a '{type}'.",
+        "Use text, or str(...) to make some.",
+    ),
+    kid(
+        &msg::TYPE_UPDATE_PAIRS,
+        "update() needs another dict here.",
+        "Put the new items in a dict first, or set them one at a time, like `d[key] = value`.",
+    ),
+    kid(
         &msg::INPUT_END,
         "Your program asked for input, but there was nothing left to read.",
         "Give it one line of input for each input() it runs.",

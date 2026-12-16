@@ -180,14 +180,15 @@ declare double @p2w_fslot_get(i32, i32)
 declare void @p2w_fslot_set(i32, i32, double)
 declare double @p2w_getattr_f(i32, i32)
 declare void @p2w_setattr_f(i32, i32, double)
-declare i32 @p2w_no_such_method()
+declare i32 @p2w_no_such_method(i32, ptr, i32)
+declare i32 @p2w_method_arity()
 declare i32 @p2w_unsupported_operand()
 declare i32 @p2w_unsupported_numeric(i32, i32)
 declare i32 @p2w_matmul(i32, i32)
 declare i32 @p2w_matmul_unsupported(i32, i32)
 declare i1 @p2w_str_eq_lit(i32, ptr, i32)
 declare i32 @p2w_no_such_attribute()
-declare i32 @p2w_method_not_value()
+declare i32 @p2w_method_not_value(i32)
 ; sets + set/bitwise operators + membership
 declare i32 @p2w_set_new()
 declare i32 @p2w_set_of(i32)
@@ -873,7 +874,7 @@ fn emit_class_glue(classes: &ClassTable, dispatchers: &[(String, usize)]) -> (St
                     ));
                     if action.is_empty() {
                         b.push_str(&format!(
-                            "h{i}_{j}:\n  %m{i}_{j} = call i32 @p2w_method_not_value()\n  ret i32 %m{i}_{j}\n"
+                            "h{i}_{j}:\n  %m{i}_{j} = call i32 @p2w_method_not_value(i32 %n)\n  ret i32 %m{i}_{j}\n"
                         ));
                     } else if *may_be_unset {
                         b.push_str(&format!(
@@ -1155,17 +1156,22 @@ fn emit_class_glue(classes: &ClassTable, dispatchers: &[(String, usize)]) -> (St
         );
         // Arms: classes whose chain resolves `mname` at this arity.
         let mut arms = Vec::new();
+        // Classes that have the method, but not for this many arguments.
+        let mut wrong = Vec::new();
         for (i, d) in classes.decls.iter().enumerate() {
             if let Some((owner, np)) = classes.resolve(&d.name, mname) {
                 let ndef = classes.defaults_of(&owner, mname).len();
                 if n < np && n + 1 + ndef >= np {
                     arms.push((i, owner, np));
+                } else {
+                    wrong.push(i);
                 }
             }
         }
         let labels: Vec<String> = arms
             .iter()
             .map(|(i, _, _)| format!("i32 {i}, label %k{i}"))
+            .chain(wrong.iter().map(|i| format!("i32 {i}, label %arity")))
             .collect();
         b.push_str(&format!(
             "  switch i32 %cid, label %fb [ {} ]\n",
@@ -1203,17 +1209,23 @@ fn emit_class_glue(classes: &ClassTable, dispatchers: &[(String, usize)]) -> (St
         // call to the name-dispatched container-method runtime (which BORROWS
         // the receiver; we own it, so release after), or trap when no such
         // runtime entry point exists for this arity.
+        if !wrong.is_empty() {
+            b.push_str("arity:\n  %w = call i32 @p2w_method_arity()\n  ret i32 %w\n");
+        }
         b.push_str("fb:\n");
+        let g = format!("mn_{mname}_{n}");
+        globals.push_str(&byte_global(&g, mname));
         if n <= 2 {
-            let g = format!("mn_{mname}_{n}");
-            globals.push_str(&byte_global(&g, mname));
             let fwd: String = (0..n).map(|k| format!(", i32 %a{k}")).collect();
             b.push_str(&format!(
                 "  %y = call i32 @p2w_method{n}(i32 %r, ptr @{g}, i32 {}{fwd})\n  call void @p2w_release(i32 %r)\n  ret i32 %y\n}}\n",
                 mname.len()
             ));
         } else {
-            b.push_str("  %y = call i32 @p2w_no_such_method()\n  ret i32 %y\n}\n");
+            b.push_str(&format!(
+                "  %y = call i32 @p2w_no_such_method(i32 %r, ptr @{g}, i32 {})\n  ret i32 %y\n}}\n",
+                mname.len()
+            ));
         }
         defs.push_str(&b);
         defs.push('\n');

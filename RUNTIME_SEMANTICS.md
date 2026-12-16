@@ -315,7 +315,7 @@ CPython's rule, and it means a type system cannot treat `bool` as unrelated to `
 | `'café'.upper()` | value | `CAFé` |
 | `'  a  bb   c  '.split()` | value | `['a', 'bb', 'c']` |
 | `'a,,b,'.split(',')` | value | `['a', '', 'b', '']` |
-| `'xy'.split('')` | value | `['xy']` |
+| `'xy'.split('')` | trap | `ValueError: empty separator` |
 | `', '.join(['a', 'bb', 'c'])` | value | `a, bb, c` |
 | `'-'.join([])` | value | (no output) |
 | `'abcabc'.find('bc')` | value | `1` |
@@ -596,3 +596,23 @@ CPython's errors, not nan or a wrapped number: a math function asked for an answ
 | `1 << 31` | trap | `OverflowError: this calculation went outside the range of whole numbers we can store (-2147483648 to 2147483647)` |
 | `1 << -1` | trap | `ValueError: negative shift count` |
 | `(-8.0) ** 0.5` | trap | `ValueError: a negative number to a fractional power is a complex number, which isn't supported here` |
+
+## Keys, and errors that name their class
+
+A dict key or set member can't be a list, a dict, a set, or a tuple holding one, whether storing or looking up. Every runtime error a program can cause starts with CPython's class, on both backends, because `except` will match on it (docs/EXCEPTIONS.md).
+
+| program | where | result |
+|---|---|---|
+| `tuple keys and set lookups` | value | `1 True True False` |
+| `a dict literal, pair by pair` | value | `a ⏎ 1 ⏎ b ⏎ 2 ⏎ a ⏎ 3 ⏎ {'a': 3, 'b': 2} 2` |
+| `d.pop(key, default)` | value | `0 a {2: [5]} ⏎ [5] {} [7]` |
+| `set methods take any iterable` | value | `[1, 2, 3] True True` |
+| `d[[2]] = 1` | trap | `TypeError: unhashable type: 'list'` |
+| `{(1, [2]): 1}` | trap | `TypeError: unhashable type: 'list'` |
+| `[2] in d` | trap | `TypeError: unhashable type: 'list'` |
+| `[2] in a set` | trap | `TypeError: unhashable type: 'list'` |
+| `text.split('')` | trap | `ValueError: empty separator` |
+| `join() of a number` | trap | `TypeError: sequence item 1: expected str instance, int found` |
+| `a method text doesn't have` | trap | `1 ⏎  ⏎ AttributeError: 'str' object has no attribute 'pop'` |
+| `a method with too few arguments` | trap | `TypeError: method called with the wrong number of arguments` |
+| `d.update(5)` | trap | `TypeError: 'int' object is not iterable` |

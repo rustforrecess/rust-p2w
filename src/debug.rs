@@ -1125,7 +1125,7 @@ impl Stepper {
                         Self::eval_in(funcs, scope, out, v)?,
                     ));
                 }
-                Ok(Value::dict(out_pairs))
+                build_dict(out_pairs)
             }
             ExprKind::Index(obj, idx) => {
                 let target = Self::eval_in(funcs, scope, out, obj)?;
@@ -1710,6 +1710,7 @@ fn assign_index_value(target: &Value, index: Value, value: Value) -> Result<(), 
             Ok(())
         }
         Value::Dict(pairs) => {
+            must_hash(&index)?;
             let mut pairs = pairs.borrow_mut();
             if let Some(slot) = pairs.iter_mut().find(|(k, _)| py_eq(k, &index)) {
                 slot.1 = value;
@@ -1771,12 +1772,17 @@ fn index_get(target: &Value, index: &Value) -> Result<Value, String> {
             }
             Ok(Value::Str(chars[real as usize].to_string()))
         }
-        Value::Dict(pairs) => pairs
-            .borrow()
-            .iter()
-            .find(|(k, _)| py_eq(k, index))
-            .map(|(_, v)| v.clone())
-            .ok_or_else(|| fill_msg(&crate::messages::KEY_MISSING, &[("key", &index.py_repr())])),
+        Value::Dict(pairs) => {
+            must_hash(index)?;
+            pairs
+                .borrow()
+                .iter()
+                .find(|(k, _)| py_eq(k, index))
+                .map(|(_, v)| v.clone())
+                .ok_or_else(|| {
+                    fill_msg(&crate::messages::KEY_MISSING, &[("key", &index.py_repr())])
+                })
+        }
         _ => Err(fill_msg(
             &crate::messages::TYPE_NOT_SUBSCRIPTABLE,
             &[("type", &type_label(target))],
@@ -1788,11 +1794,16 @@ fn index_get(target: &Value, index: &Value) -> Result<Value, String> {
 /// keys.
 fn contains(haystack: &Value, needle: &Value) -> Result<bool, String> {
     match haystack {
-        Value::List(items) | Value::Set(items) => {
+        Value::List(items) => Ok(items.borrow().iter().any(|v| py_eq(v, needle))),
+        Value::Set(items) => {
+            must_hash_in_set(needle)?;
             Ok(items.borrow().iter().any(|v| py_eq(v, needle)))
         }
         Value::Tuple(items) => Ok(items.iter().any(|v| py_eq(v, needle))),
-        Value::Dict(pairs) => Ok(pairs.borrow().iter().any(|(k, _)| py_eq(k, needle))),
+        Value::Dict(pairs) => {
+            must_hash(needle)?;
+            Ok(pairs.borrow().iter().any(|(k, _)| py_eq(k, needle)))
+        }
         Value::Str(s) => match needle {
             Value::Str(sub) => Ok(s.contains(sub.as_str())),
             _ => Err(fill_msg(
@@ -2208,13 +2219,9 @@ impl CompSpec {
                 let mut pairs: Vec<(Value, Value)> = Vec::new();
                 let mut it = acc.into_iter();
                 while let (Some(k), Some(v)) = (it.next(), it.next()) {
-                    check_set_elem(&k)?;
-                    match pairs.iter_mut().find(|(x, _)| py_eq(x, &k)) {
-                        Some(slot) => slot.1 = v,
-                        None => pairs.push((k, v)),
-                    }
+                    pairs.push((k, v));
                 }
-                Ok(Value::dict(pairs))
+                build_dict(pairs)
             }
         }
     }
@@ -3558,7 +3565,7 @@ impl Vm {
                     pairs.push((flat[i].clone(), flat[i + 1].clone()));
                     i += 2;
                 }
-                self.push_op(Value::dict(pairs));
+                self.push_op(build_dict(pairs)?);
             }
             Task::IndexGet => {
                 let idx = self.pop_op()?;
@@ -3644,7 +3651,10 @@ impl Vm {
                     };
                     self.call_method_frame(&owner, &method, recv, args)?;
                 } else {
-                    let result = list_method(self.top(), &name, &method, args)?;
+                    // A function can call a method on a module variable. A
+                    // list, dict or set is shared, so a copy changes it too.
+                    let mut recv = self.lookup(&name).ok_or_else(|| self.unbound(&name))?;
+                    let result = container_method(&mut recv, &method, args)?;
                     self.push_op(result);
                 }
             }
@@ -4154,8 +4164,8 @@ impl Vm {
                         && let [arg] = args.as_slice()
                         && let ExprKind::Name(xs) = &arg.kind
                     {
-                        let items = match self.frames.last_mut().and_then(|f| f.scope.get_mut(xs)) {
-                            Some(Value::List(items)) => items.clone(),
+                        let items = match self.lookup(xs) {
+                            Some(Value::List(items)) => items,
                             _ => return Err("random.shuffle() needs a list variable".into()),
                         };
                         let mut items = items.borrow_mut();
@@ -4576,7 +4586,10 @@ impl Vm {
                 f.writes.push_str(text);
                 Ok(Value::Int(text.chars().count() as i64))
             }
-            ("write", [_]) => Err("write() needs text".to_string()),
+            ("write", [v]) => Err(fill_msg(
+                &crate::messages::TYPE_FILE_TEXT,
+                &[("what", "what write() is given"), ("type", &type_label(v))],
+            )),
             ("close", []) => {
                 f.closed = true;
                 if f.mode == FileMode::Write {
@@ -4931,7 +4944,7 @@ impl Vm {
                 for (k, v) in pairs {
                     out.push((self.watch_eval(k)?, self.watch_eval(v)?));
                 }
-                Ok(Value::dict(out))
+                build_dict(out)
             }
             ExprKind::Attr(obj, name) => self.get_attr(&self.watch_eval(obj)?, name),
             _ => Err("that watch isn't supported in call-stack mode yet".to_string()),
@@ -5045,15 +5058,63 @@ pub struct ObjectFields {
     pub fields: Vec<(String, FieldValue)>,
 }
 
-/// Set members must be immutable (hashable). A list/dict/set can change, so it
-/// can't be a member — a tuple can. Mirrors the compiled backends.
-fn check_set_elem(v: &Value) -> Result<(), String> {
+/// Does CPython's type for `v` have `method`? Says whether a method this
+/// debugger doesn't run is one it lacks or one the value never had. (The
+/// names are `dir()`'s in 3.14; a bool has int's.)
+fn cpython_has_method(v: &Value, method: &str) -> bool {
+    let names = match v {
+        Value::Str(_) => {
+            "capitalize casefold center count encode endswith expandtabs find format format_map index isalnum isalpha isascii isdecimal isdigit isidentifier islower isnumeric isprintable isspace istitle isupper join ljust lower lstrip maketrans partition removeprefix removesuffix replace rfind rindex rjust rpartition rsplit rstrip split splitlines startswith strip swapcase title translate upper zfill"
+        }
+        Value::List(_) => "append clear copy count extend index insert pop remove reverse sort",
+        Value::Dict(_) => "clear copy fromkeys get items keys pop popitem setdefault update values",
+        Value::Set(_) => {
+            "add clear copy difference difference_update discard intersection intersection_update isdisjoint issubset issuperset pop remove symmetric_difference symmetric_difference_update union update"
+        }
+        Value::Tuple(_) => "count index",
+        Value::Int(_) => {
+            "as_integer_ratio bit_count bit_length conjugate from_bytes is_integer to_bytes"
+        }
+        Value::Float(_) => "as_integer_ratio conjugate from_number fromhex hex is_integer",
+        Value::Bool(_) => return cpython_has_method(&Value::Int(0), method),
+        Value::None => "",
+        _ => return true,
+    };
+    names.split(' ').any(|n| n == method)
+}
+
+/// A dict key or set member can't be something that changes: a list, dict or
+/// set, or a tuple holding one. Mirrors the compiled backends' `$must_hash`.
+fn must_hash(v: &Value) -> Result<(), String> {
     match v {
         Value::List(_) | Value::Dict(_) | Value::Set(_) => Err(fill_msg(
             &crate::messages::TYPE_UNHASHABLE,
             &[("type", &type_label(v))],
         )),
+        Value::Tuple(items) => items.iter().try_for_each(must_hash),
         _ => Ok(()),
+    }
+}
+
+/// A dict from pairs in order: a key given twice keeps its first place and
+/// takes the last value, as in CPython.
+fn build_dict(pairs: Vec<(Value, Value)>) -> Result<Value, String> {
+    let mut out: Vec<(Value, Value)> = Vec::with_capacity(pairs.len());
+    for (k, v) in pairs {
+        must_hash(&k)?;
+        match out.iter_mut().find(|(x, _)| py_eq(x, &k)) {
+            Some(slot) => slot.1 = v,
+            None => out.push((k, v)),
+        }
+    }
+    Ok(Value::dict(out))
+}
+
+/// The same for looking something up in a set, where CPython allows a set.
+fn must_hash_in_set(v: &Value) -> Result<(), String> {
+    match v {
+        Value::Set(_) => Ok(()),
+        _ => must_hash(v),
     }
 }
 
@@ -5629,7 +5690,7 @@ fn make_set(v: &Value) -> Result<Value, String> {
     let items = to_elements(v)?;
     let mut out: Vec<Value> = Vec::new();
     for it in items {
-        check_set_elem(&it)?;
+        must_hash(&it)?;
         if !out.iter().any(|y| py_eq(y, &it)) {
             out.push(it);
         }
@@ -5932,7 +5993,7 @@ fn str_method_val(s: &str, method: &str, args: &[Value]) -> Option<Result<Value,
         )),
         ("split", [sepv]) => match arg_str(sepv, method) {
             Err(e) => Err(e),
-            Ok("") => Ok(Value::list(vec![Value::Str(s.to_string())])),
+            Ok("") => Err(crate::messages::VALUE_EMPTY_SEPARATOR.text.to_string()),
             Ok(sep) => Ok(Value::list(
                 s.split(sep).map(|w| Value::Str(w.to_string())).collect(),
             )),
@@ -5941,10 +6002,15 @@ fn str_method_val(s: &str, method: &str, args: &[Value]) -> Option<Result<Value,
             Err(e) => Err(e),
             Ok(elems) => {
                 let mut parts = Vec::with_capacity(elems.len());
-                for e in &elems {
+                for (i, e) in elems.iter().enumerate() {
                     match e {
                         Value::Str(w) => parts.push(w.as_str()),
-                        _ => return Some(Err("join() needs an iterable of strings".to_string())),
+                        _ => {
+                            return Some(Err(fill_msg(
+                                &crate::messages::TYPE_JOIN_ITEM,
+                                &[("index", &i.to_string()), ("type", &type_label(e))],
+                            )));
+                        }
                     }
                 }
                 Ok(Value::Str(parts.join(s)))
@@ -6030,9 +6096,14 @@ fn set_method_mut(
     method: &str,
     args: &[Value],
 ) -> Option<Result<Value, String>> {
+    if let ("discard" | "remove", [v]) = (method, args)
+        && let Err(e) = must_hash_in_set(v)
+    {
+        return Some(Err(e));
+    }
     let mut items = items.borrow_mut();
     let r = match (method, args) {
-        ("add", [v]) => match check_set_elem(v) {
+        ("add", [v]) => match must_hash(v) {
             Err(e) => Err(e),
             Ok(()) => {
                 if !items.iter().any(|y| py_eq(y, v)) {
@@ -6050,7 +6121,10 @@ fn set_method_mut(
                 items.remove(i);
                 Ok(Value::None)
             }
-            None => Err(format!("{} is not in the set", v.py_repr())),
+            None => Err(fill_msg(
+                &crate::messages::KEY_MISSING,
+                &[("key", &v.py_repr())],
+            )),
         },
         // Our sets are insertion-ordered, so pop removes the last element.
         ("pop", []) => items
@@ -6066,12 +6140,23 @@ fn set_method_mut(
 }
 
 /// Non-mutating set methods on a set value. Returns `None` if `recv` isn't a set
-/// or `method` isn't a non-mutating set method. Binary-op methods require a set
-/// argument (matching the compiled backends).
+/// or `method` isn't a non-mutating set method. The argument is anything a loop
+/// takes, as in CPython.
 fn set_method_val(recv: &Value, method: &str, args: &[Value]) -> Option<Result<Value, String>> {
     if !matches!(recv, Value::Set(_)) {
         return None;
     }
+    let other;
+    let args = match args {
+        [o] if !matches!(o, Value::Set(_)) => match make_set(o) {
+            Ok(s) => {
+                other = [s];
+                &other[..]
+            }
+            Err(e) => return Some(Err(e)),
+        },
+        _ => args,
+    };
     let r = match (method, args) {
         ("union", [o]) => set_binop(BinOp::BitOr, recv, o),
         ("intersection", [o]) => set_binop(BinOp::BitAnd, recv, o),
@@ -6243,24 +6328,16 @@ fn call_builtin(name: &str, args: &[Value]) -> Result<Value, String> {
     }
 }
 
-/// `name.method(args)` on a list variable in `frame`'s scope (append / pop).
-fn list_method(
-    frame: &mut VmFrame,
-    name: &str,
-    method: &str,
-    args: Vec<Value>,
-) -> Result<Value, String> {
-    let recv = frame
-        .scope
-        .get_mut(name)
-        .ok_or_else(|| format!("name '{name}' is not defined"))?;
-    container_method(recv, method, args)
-}
-
 /// A container method against a mutable VALUE — shared by variable receivers
 /// (`xs.append(..)`, via the scope slot) and attribute receivers
 /// (`self.tricks.append(..)`, via the instance's attrs cell).
 fn container_method(recv: &mut Value, method: &str, args: Vec<Value>) -> Result<Value, String> {
+    if !cpython_has_method(recv, method) {
+        return Err(fill_msg(
+            &crate::messages::ATTR_MISSING,
+            &[("type", &type_label(recv)), ("name", method)],
+        ));
+    }
     let unsupported =
         || format!(".{method}() isn't in the step debugger's call-stack mode yet — use Run");
     match recv {
@@ -6359,7 +6436,14 @@ fn container_method(recv: &mut Value, method: &str, args: Vec<Value>) -> Result<
         }
         Value::Dict(pairs) => {
             let mut pairs = pairs.borrow_mut();
+            if let ("pop" | "setdefault", [k, ..]) = (method, args.as_slice()) {
+                must_hash(k)?;
+            }
             match (method, args.as_slice()) {
+                ("pop", [k, default]) => match pairs.iter().position(|(dk, _)| py_eq(dk, k)) {
+                    Some(i) => Ok(pairs.remove(i).1),
+                    None => Ok(default.clone()),
+                },
                 ("pop", [k]) => match pairs.iter().position(|(dk, _)| py_eq(dk, k)) {
                     Some(i) => Ok(pairs.remove(i).1),
                     None => Err(fill_msg(
@@ -6369,7 +6453,15 @@ fn container_method(recv: &mut Value, method: &str, args: Vec<Value>) -> Result<
                 },
                 ("update", [other]) => {
                     let Value::Dict(extra) = other else {
-                        return Err(".update() needs a dict argument".to_string());
+                        return Err(match other {
+                            Value::Str(_) | Value::List(_) | Value::Set(_) | Value::Tuple(_) => {
+                                crate::messages::TYPE_UPDATE_PAIRS.text.to_string()
+                            }
+                            _ => fill_msg(
+                                &crate::messages::TYPE_OBJ_NOT_ITERABLE,
+                                &[("type", &type_label(other))],
+                            ),
+                        });
                     };
                     for (k, v) in extra.borrow().iter() {
                         match pairs.iter_mut().find(|(dk, _)| py_eq(dk, k)) {
@@ -7754,11 +7846,31 @@ mod tests {
         );
     }
 
+    /// Without a `global`, a function can still change what a module variable
+    /// holds.
+    #[test]
+    fn a_function_calls_methods_on_module_variables() {
+        assert_eq!(
+            vm_run(
+                "import random\nd = {1: 1}\nxs = [1]\ns = {1}\nw = \"hi\"\n\
+                 def f(a):\n    d.update(a)\n    xs.append(2)\n    s.add(5)\n    \
+                 random.shuffle(xs)\n    return w.upper()\n\
+                 print(f({2: 2}), d, len(xs), s)\n"
+            ),
+            "HI {1: 1, 2: 2} 2 {1, 5}\n"
+        );
+    }
+
     #[test]
     fn sets_reject_mutable_elements() {
         // A list/dict/set can't be a set member; a tuple can.
-        assert!(vm_err("s = {[1, 2]}\n").is_some_and(|e| e.contains("tuple")));
-        assert!(vm_err("s = set()\ns.add([1])\n").is_some_and(|e| e.contains("tuple")));
+        for src in [
+            "s = {[1, 2]}\n",
+            "s = set()\ns.add([1])\n",
+            "s = {(1, [2])}\n",
+        ] {
+            assert!(vm_err(src).is_some_and(|e| e == "TypeError: unhashable type: 'list'"));
+        }
         // Tuples are valid set elements.
         assert_eq!(vm_run("s = {(1, 2), (3, 4)}\nprint(len(s))\n"), "2\n");
     }

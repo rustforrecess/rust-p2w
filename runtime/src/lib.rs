@@ -293,7 +293,7 @@ pub extern "C" fn p2w_live() -> i32 {
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_unbox_int(v: Value) -> i32 {
     if !is_int(v) {
-        trap("expected an int");
+        trap_msg(&messages::TYPE_NOT_AN_INTEGER, type_label(v));
     }
     as_int(v) as i32
 }
@@ -671,7 +671,7 @@ pub extern "C" fn p2w_unbox_float(v: Value) -> f64 {
     } else if is_int(v) {
         as_int(v) as f64
     } else {
-        trap("expected a float")
+        trap_msg(&messages::TYPE_EXPECTED_NUMBER, type_label(v))
     }
 }
 
@@ -1077,7 +1077,7 @@ fn str_split(v: Value, sep: Option<Value>) -> Value {
         Some(sepv) => {
             let sl = str_len(sepv);
             if sl == 0 {
-                list_push(lst as usize, owned(v));
+                trap(messages::VALUE_EMPTY_SEPARATOR.text);
             } else {
                 let mut start = 0usize;
                 let mut i = 0usize;
@@ -1117,7 +1117,13 @@ fn str_join(sep: Value, it: Value) -> Value {
     for i in 0..cnt {
         let e = p2w_index(it, p2w_int(i as i32));
         if !(is_heap(e) && obj_tag(e) == T_STR) {
-            trap("join() needs an iterable of strings");
+            trap_named(
+                &messages::TYPE_JOIN_ITEM,
+                &[
+                    ("index", str_as_str(p2w_str_of(make_int(i as i64)))),
+                    ("type", type_label(e)),
+                ],
+            );
         }
         total += str_len(e);
         p2w_release(e);
@@ -1414,7 +1420,10 @@ fn list_insert_impl(recv: usize, idx: i64, x: Value) {
 /// sharing references under GC. BORROWS `other` (the caller releases it).
 fn dict_update_impl(recv: Value, other: Value) {
     if !(is_heap(other) && obj_tag(other) == T_DICT) {
-        trap("update() needs a dict");
+        if is_heap(other) && matches!(obj_tag(other), T_STR | T_LIST | T_SET | T_TUPLE) {
+            trap(messages::TYPE_UPDATE_PAIRS.text);
+        }
+        trap_msg(&messages::TYPE_OBJ_NOT_ITERABLE, type_label(other));
     }
     let oo = other as usize;
     for i in 0..coll_len(oo) {
@@ -1619,12 +1628,19 @@ fn file_alloc(handle: i32) -> Value {
 /// with `#[should_panic]` — a panic can't unwind out of an `extern "C"` fn
 /// (it aborts the process instead), the same reason this file's arithmetic
 /// traps are pinned by calling `numeric` directly rather than `p2w_mul`.
+fn file_text(what: &str, v: Value) -> ! {
+    trap_named(
+        &messages::TYPE_FILE_TEXT,
+        &[("what", what), ("type", type_label(v))],
+    )
+}
+
 fn open_impl(name: Value, mode: Value) -> Value {
     if !(is_heap(name) && obj_tag(name) == T_STR) {
-        trap("open() needs a text filename");
+        file_text("a file's name", name);
     }
     if !(is_heap(mode) && obj_tag(mode) == T_STR) {
-        trap("open()'s mode must be text");
+        file_text("a file's mode", mode);
     }
     let n = str_as_str(name);
     let m = str_as_str(mode);
@@ -2432,9 +2448,45 @@ fn dict_key(o: usize, i: usize) -> Value {
 fn dict_val(o: usize, i: usize) -> Value {
     rd(coll_data(o) + i * 8 + 4) as Value
 }
+/// A dict key or set member can't be something that changes: a list, dict or
+/// set, or a tuple holding one. Looking for one is the same TypeError, except
+/// a set in a set (`finding_in_set`), which CPython allows.
+fn must_hash(v: Value, finding_in_set: bool) {
+    if !is_heap(v) {
+        return;
+    }
+    match obj_tag(v) {
+        T_SET if finding_in_set => {}
+        T_LIST | T_DICT | T_SET | T_IARRAY | T_FARRAY => {
+            trap_msg(&messages::TYPE_UNHASHABLE, type_label(v))
+        }
+        T_TUPLE => {
+            (0..coll_len(v as usize)).for_each(|i| must_hash(list_get(v as usize, i), false))
+        }
+        _ => {}
+    }
+}
+
 fn dict_find(o: usize, key: Value) -> Option<usize> {
+    must_hash(key, false);
     (0..coll_len(o)).find(|&i| value_eq(dict_key(o, i), key))
 }
+/// Remove pair `i`, handing its value to the caller.
+fn dict_take(o: usize, i: usize) -> Value {
+    p2w_release(dict_key(o, i)); // drop the stored key
+    let v = dict_val(o, i);
+    let len = coll_len(o);
+    // shift the tail pairs (8 bytes each) down by one, then shrink.
+    for j in i..(len - 1) {
+        let src = coll_data(o) + (j + 1) * 8;
+        let dst = coll_data(o) + j * 8;
+        wr(dst, rd(src));
+        wr(dst + 4, rd(src + 4));
+    }
+    set_len(o, len - 1);
+    v
+}
+
 fn dict_set(o: usize, key: Value, val: Value) {
     // Ownership: the new key/value arrive owned (transferred in). On update we
     // keep the existing key, so release the old value and the redundant new key.
@@ -2497,7 +2549,7 @@ pub extern "C" fn p2w_len(v: Value) -> Value {
     if is_obj(v) {
         let r = unsafe { p2w_obj_op(OP_LEN, v, V_NONE) };
         if num(r).is_none() {
-            trap("__len__ must return an int");
+            trap_msg(&messages::TYPE_NOT_AN_INTEGER, type_label(r));
         }
         return r;
     }
@@ -2598,20 +2650,20 @@ pub extern "C" fn p2w_tuple_new() -> Value {
 /// arrive owned from `element_at`, so no extra retain.
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_list_of(iterable: Value) -> Value {
-    seq_of(iterable, T_LIST, "list() needs an iterable")
+    seq_of(iterable, T_LIST)
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_tuple_of(iterable: Value) -> Value {
-    seq_of(iterable, T_TUPLE, "tuple() needs an iterable")
+    seq_of(iterable, T_TUPLE)
 }
 
-fn seq_of(iterable: Value, tag: u32, err: &str) -> Value {
+fn seq_of(iterable: Value, tag: u32) -> Value {
     demote(iterable); // packed -> list (see demote)
     if !(is_heap(iterable)
         && matches!(obj_tag(iterable), T_STR | T_LIST | T_DICT | T_SET | T_TUPLE))
     {
-        trap(err);
+        trap_msg(&messages::TYPE_OBJ_NOT_ITERABLE, type_label(iterable));
     }
     let r = coll_new(tag);
     for i in 0..container_len(iterable) {
@@ -2630,11 +2682,26 @@ pub extern "C" fn p2w_list_append(list: Value, v: Value) -> Value {
     V_NONE
 }
 
-/// The generated method dispatchers' dead-end: a receiver with no matching
-/// method at this arity (and no container fallback). A friendly trap.
+/// No method `name` on this value: the end of every method lookup.
+///
+/// # Safety
+/// `name` must point to `name_len` valid bytes.
 #[unsafe(no_mangle)]
-pub extern "C" fn p2w_no_such_method() -> Value {
-    trap("this value has no method with that name (or the argument count is wrong)");
+pub unsafe extern "C" fn p2w_no_such_method(recv: Value, name: *const u8, name_len: i32) -> Value {
+    let name = unsafe { core::slice::from_raw_parts(name, name_len as usize) };
+    trap_named(
+        &messages::ATTR_MISSING,
+        &[
+            ("type", type_label(recv)),
+            ("name", core::str::from_utf8(name).unwrap_or("?")),
+        ],
+    );
+}
+
+/// The object's class has the method, but not for this many arguments.
+#[unsafe(no_mangle)]
+pub extern "C" fn p2w_method_arity() -> Value {
+    trap(messages::TYPE_METHOD_ARITY.text);
 }
 
 /// The generated operator-dunder dispatcher's dead-end: an operator applied
@@ -2672,7 +2739,7 @@ pub extern "C" fn p2w_unsupported_numeric(a: Value, b: Value) -> Value {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_unsupported_operand() -> Value {
-    trap("these two values can't be combined with this operator");
+    trap(messages::TYPE_OPERANDS.text);
 }
 
 /// Whether `v` is a class instance — operator sites hand those to the
@@ -2951,8 +3018,8 @@ pub extern "C" fn p2w_no_such_attribute() -> Value {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn p2w_method_not_value() -> Value {
-    trap("a method isn't a value yet — call it: obj.method(...)");
+pub extern "C" fn p2w_method_not_value(name: Value) -> Value {
+    trap_msg(&messages::TYPE_METHOD_AS_VALUE, str_as_str(name));
 }
 
 /// `obj.attr = value` when the object's class isn't known at compile time.
@@ -3226,7 +3293,7 @@ pub extern "C" fn p2w_abs(v: Value) -> Value {
     }
     match num(v) {
         Some(n) => make_int(if n < 0 { -n } else { n }),
-        None => trap("abs() needs a number"),
+        None => trap_msg(&messages::TYPE_EXPECTED_NUMBER, type_label(v)),
     }
 }
 
@@ -3236,7 +3303,7 @@ pub extern "C" fn p2w_abs(v: Value) -> Value {
 pub extern "C" fn p2w_round1(v: Value) -> Value {
     match fnum(v) {
         Some(x) => make_int(float_to_int(libm::rint(x))),
-        None => trap("round() needs a number"),
+        None => trap_msg(&messages::TYPE_EXPECTED_NUMBER, type_label(v)),
     }
 }
 
@@ -3244,7 +3311,7 @@ pub extern "C" fn p2w_round1(v: Value) -> Value {
 pub extern "C" fn p2w_round2(v: Value, ndigits: Value) -> Value {
     let x = match fnum(v) {
         Some(x) => x,
-        None => trap("round() needs a number"),
+        None => trap_msg(&messages::TYPE_EXPECTED_NUMBER, type_label(v)),
     };
     let n = num(ndigits).unwrap_or(0);
     match decimal::round(x, n) {
@@ -3552,11 +3619,7 @@ pub extern "C" fn p2w_set_add(set: Value, v: Value) {
     if !(is_heap(set) && obj_tag(set) == T_SET) {
         trap("expected a set");
     }
-    // Set members must be immutable (hashable). A list/dict/set can change, so it
-    // can't be a member — use a tuple. (A tuple is allowed.)
-    if is_heap(v) && matches!(obj_tag(v), T_LIST | T_DICT | T_SET) {
-        trap_msg(&messages::TYPE_UNHASHABLE, type_label(v));
-    }
+    must_hash(v, false);
     if coll_contains(set as usize, v) {
         p2w_release(v); // redundant — the set already owns an equal element
     } else {
@@ -3574,7 +3637,11 @@ pub extern "C" fn p2w_in(value: Value, container: Value) -> Value {
     }
     let o = container as usize;
     let found = match obj_tag(container) {
-        T_SET | T_LIST | T_TUPLE => coll_contains(o, value),
+        T_SET => {
+            must_hash(value, true);
+            coll_contains(o, value)
+        }
+        T_LIST | T_TUPLE => coll_contains(o, value),
         T_DICT => dict_find(o, value).is_some(),
         T_STR => str_contains(container, value),
         _ => trap_msg(&messages::TYPE_ARG_NOT_ITERABLE, type_label(container)),
@@ -3651,7 +3718,19 @@ fn both_sets(a: Value, b: Value) -> bool {
 
 /// Remove the element equal to `v` from the set at `o` (releasing it and shifting
 /// the tail down). Returns whether it was present. Does not touch `v` itself.
+/// A set method's argument as a set: `s.union([1, 2])` takes anything a loop
+/// does, as in CPython. Takes ownership of `v`, returns an owned set.
+fn as_set(v: Value) -> Value {
+    if is_heap(v) && obj_tag(v) == T_SET {
+        return v;
+    }
+    let s = p2w_set_of(v);
+    p2w_release(v);
+    s
+}
+
 fn set_remove(o: usize, v: Value) -> bool {
+    must_hash(v, true);
     let n = coll_len(o);
     for i in 0..n {
         if value_eq(list_get(o, i), v) {
@@ -3758,7 +3837,7 @@ pub extern "C" fn p2w_shr(a: Value, b: Value) -> Value {
 pub extern "C" fn p2w_invert(a: Value) -> Value {
     match num(a) {
         Some(x) => make_int(!x),
-        None => trap("bad operand type for unary ~"),
+        None => trap_msg(&messages::TYPE_EXPECTED_NUMBER, type_label(a)),
     }
 }
 
@@ -3828,7 +3907,7 @@ fn element_at(c: Value, i: usize) -> Value {
         T_STR => str_cp_at(c, i), // freshly allocated -> already owned
         T_LIST | T_SET | T_TUPLE => owned(list_get(c as usize, i)),
         T_DICT => owned(dict_key(c as usize, i)),
-        _ => trap("object is not iterable"),
+        _ => trap_msg(&messages::TYPE_OBJ_NOT_ITERABLE, type_label(c)),
     }
 }
 
@@ -4125,7 +4204,7 @@ pub unsafe extern "C" fn p2w_method0(recv: Value, name: *const u8, name_len: i32
             return owned(recv); // the SAME file object, same reason `with` works on any class
         }
     }
-    trap("method not supported in the native backend yet")
+    unsafe { p2w_no_such_method(recv, name, name_len) }
 }
 
 /// `recv.method(a)` — 1-argument methods (e.g. list `append`, `pop(i)`).
@@ -4143,7 +4222,7 @@ pub unsafe extern "C" fn p2w_method1(
     demote(a); // packed -> list (see demote)
     if is_heap(recv) && obj_tag(recv) == T_FILE && unsafe { name_eq(name, name_len, b"write") } {
         if !(is_heap(a) && obj_tag(a) == T_STR) {
-            trap("file.write() needs text");
+            file_text("what write() is given", a);
         }
         let handle = as_handle(recv);
         let text = str_as_str(a);
@@ -4308,17 +4387,7 @@ pub unsafe extern "C" fn p2w_method1(
         let Some(i) = dict_find(o, a) else {
             trap_key(a);
         };
-        p2w_release(dict_key(o, i)); // drop the stored key
-        let v = dict_val(o, i); // transfer the value out to the caller
-        let len = coll_len(o);
-        // shift the tail pairs (8 bytes each) down by one, then shrink.
-        for j in i..(len - 1) {
-            let src = coll_data(o) + (j + 1) * 8;
-            let dst = coll_data(o) + j * 8;
-            wr(dst, rd(src));
-            wr(dst + 4, rd(src + 4));
-        }
-        set_len(o, len - 1);
+        let v = dict_take(o, i);
         p2w_release(a); // the search key was transferred to us
         return v;
     }
@@ -4336,6 +4405,7 @@ pub unsafe extern "C" fn p2w_method1(
             return V_NONE;
         }
         if unsafe { name_eq(name, name_len, b"remove") } {
+            must_hash(a, true);
             // Trap BEFORE releasing: trap_key reads the key's bytes for the
             // message, and a trap never returns, so the ref just leaks.
             if !coll_contains(o, a) {
@@ -4359,25 +4429,25 @@ pub unsafe extern "C" fn p2w_method1(
             None
         };
         if let Some(f) = op {
-            if !(is_heap(a) && obj_tag(a) == T_SET) {
-                trap("set method expects a set argument");
-            }
+            let a = as_set(a);
             let r = f(o, a as usize);
             p2w_release(a);
             return r;
         }
         if unsafe { name_eq(name, name_len, b"issubset") } {
-            let r = make_bool(is_heap(a) && obj_tag(a) == T_SET && set_subset(o, a as usize));
+            let a = as_set(a);
+            let r = make_bool(set_subset(o, a as usize));
             p2w_release(a);
             return r;
         }
         if unsafe { name_eq(name, name_len, b"issuperset") } {
-            let r = make_bool(is_heap(a) && obj_tag(a) == T_SET && set_subset(a as usize, o));
+            let a = as_set(a);
+            let r = make_bool(set_subset(a as usize, o));
             p2w_release(a);
             return r;
         }
     }
-    trap("method not supported in the native backend yet")
+    unsafe { p2w_no_such_method(recv, name, name_len) }
 }
 
 /// `recv.method(a, b)` — 2-argument methods (`dict.get`'s default form,
@@ -4413,7 +4483,9 @@ pub unsafe extern "C" fn p2w_method2(
         }
     }
     if is_heap(recv) && obj_tag(recv) == T_LIST && unsafe { name_eq(name, name_len, b"insert") } {
-        let idx = as_int(a);
+        let Some(idx) = num(a) else {
+            trap_msg(&messages::TYPE_NOT_AN_INTEGER, type_label(a));
+        };
         p2w_release(a);
         list_insert_impl(recv as usize, idx, b); // `b` is stored, not released
         return V_NONE;
@@ -4438,7 +4510,20 @@ pub unsafe extern "C" fn p2w_method2(
     {
         return dict_setdefault_impl(recv, a, b);
     }
-    trap("method not supported in the native backend yet")
+    // `d.pop(key, default)`: the default, still owned, when there is no key.
+    if is_heap(recv) && obj_tag(recv) == T_DICT && unsafe { name_eq(name, name_len, b"pop") } {
+        let o = recv as usize;
+        let r = match dict_find(o, a) {
+            Some(i) => {
+                p2w_release(b);
+                dict_take(o, i)
+            }
+            None => b,
+        };
+        p2w_release(a);
+        return r;
+    }
+    unsafe { p2w_no_such_method(recv, name, name_len) }
 }
 
 // --- printing --------------------------------------------------------------
@@ -6761,13 +6846,6 @@ mod tests {
         assert_eq!(
             shown(unsafe { p2w_method1(csv, "split".as_ptr(), 5, str_val(",")) }),
             "['a', '', 'b', '']"
-        );
-        // empty separator: whole string as one element (this project's own
-        // simplification, not CPython's ValueError)
-        let plain = str_val("xy");
-        assert_eq!(
-            shown(unsafe { p2w_method1(plain, "split".as_ptr(), 5, str_val("")) }),
-            "['xy']"
         );
         // join: sep.join(list)
         let sep = str_val(", ");
