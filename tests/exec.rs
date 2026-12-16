@@ -3065,34 +3065,53 @@ fn define_host_stand_ins(linker: &mut Linker<Io>, engine: &Engine) {
     }
 }
 
-/// The probes of these groups (tests/common) in the Stepper: the parser
-/// expands `with` and `+=`, so every surface must print the same.
+/// The probes of these groups (tests/common) in the Stepper, which must
+/// print what the compiled programs do.
 #[test]
-fn leaving_a_with_and_augmented_targets_match_in_the_stepper() {
+fn control_flow_probes_match_in_the_stepper() {
     let mut ran = 0;
     for g in common::groups() {
         if ![
             "Leaving a with",
             "Augmented assignment works out its target once",
+            "Loop variables",
+            "Variables with no value yet",
         ]
         .contains(&g.title)
         {
             continue;
         }
         for p in g.probes {
-            let common::Outcome::Value(want) = common::probe(p.src) else {
-                panic!("{}: did not run to the end", p.shown);
+            let (want, stops) = match common::probe(p.src) {
+                common::Outcome::Value(v) => (v, false),
+                common::Outcome::Trap(v) => (v, true),
+                common::Outcome::CompileError(e) => panic!("{}: {e}", p.shown),
             };
             let mut vm = rust_p2w::Vm::new(p.src).expect("compiles");
             while vm.is_paused() {
                 vm.step();
             }
-            assert_eq!(*vm.status(), rust_p2w::Status::Finished, "{}", p.shown);
-            assert_eq!(vm.output().trim_end(), want.trim_end(), "{}", p.shown);
+            if stops {
+                // The Stepper says it in CPython's words, with the name.
+                let rust_p2w::Status::Error { message, .. } = vm.status() else {
+                    panic!("{}: should stop with an error", p.shown);
+                };
+                assert!(
+                    message.contains("is not associated with a value")
+                        || message.contains("is not defined"),
+                    "{}: {message}",
+                    p.shown
+                );
+                let before = want.rsplit_once("NameError").expect("a NameError").0;
+                assert_eq!(vm.output().trim_end(), before.trim_end(), "{}", p.shown);
+            } else {
+                assert_eq!(*vm.status(), rust_p2w::Status::Finished, "{}", p.shown);
+                assert_eq!(vm.output().trim_end(), want.trim_end(), "{}", p.shown);
+            }
             ran += 1;
         }
     }
-    assert_eq!(ran, 10);
+    assert_eq!(ran, 25);
 }
 
 /// The parser stores parts of `with` and `+=` under names no program can

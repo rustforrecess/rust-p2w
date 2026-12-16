@@ -2889,7 +2889,7 @@ fn set_lines(e: &mut Expr, line: usize) {
 
 /// Whether the expression contains a function call (side effects possible).
 /// Does control never get past `s`? It jumps away, or loops forever.
-fn never_finishes(s: &Stmt) -> bool {
+pub(crate) fn never_finishes(s: &Stmt) -> bool {
     match &s.kind {
         StmtKind::Return(_) | StmtKind::Break | StmtKind::Continue => true,
         StmtKind::If {

@@ -57,6 +57,7 @@ mod repr;
 mod reuse;
 mod roles;
 pub mod sim;
+mod unset;
 
 pub use ast::{BinOp, Expr, ExprKind, Span, Stmt, StmtKind, UnOp};
 pub use blockly::{BlocksOutcome, to_blockly_json, to_blocks};

@@ -347,6 +347,36 @@ pub(crate) fn infer_slot_reprs(
     env
 }
 
+/// The names `body` annotates anywhere (`x: int = ...`).
+pub(crate) fn annotated_names(body: &[Stmt]) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    for s in body {
+        match &s.kind {
+            StmtKind::AnnAssign { name, .. } => {
+                out.insert(name.clone());
+            }
+            StmtKind::If {
+                body,
+                elifs,
+                else_body,
+                ..
+            } => {
+                for b in std::iter::once(body)
+                    .chain(elifs.iter().map(|(_, b)| b))
+                    .chain(else_body)
+                {
+                    out.extend(annotated_names(b));
+                }
+            }
+            StmtKind::For { body, .. }
+            | StmtKind::ForEach { body, .. }
+            | StmtKind::While { body, .. } => out.extend(annotated_names(body)),
+            _ => {}
+        }
+    }
+    out
+}
+
 /// One fixpoint round of `infer_slot_reprs`: join each binding's repr into
 /// `env`. `Boxed` is the poison value (any disagreement / unknown).
 pub(crate) fn walk_bindings(

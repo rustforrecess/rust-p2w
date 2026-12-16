@@ -1226,6 +1226,78 @@ pub fn groups() -> Vec<Group> {
                 ),
             ],
         },
+        Group {
+            title: "Loop variables",
+            note: "The loop keeps its own counter, so changing the variable doesn't change the loop. Afterwards it holds the last value, or what it held before if the loop never ran, as in CPython.",
+            probes: vec![
+                p(
+                    "after a loop",
+                    "def f():\n    for i in range(3):\n        pass\n    for j in range(10, 0, -3):\n        pass\n    return i, j\nprint(f())\n",
+                ),
+                p(
+                    "changed in the body",
+                    "def f():\n    for i in range(4):\n        i += 1\n        print(i)\n    return i\nprint(f())\n",
+                ),
+                p(
+                    "a loop that never runs",
+                    "def f():\n    i = 7\n    for i in range(0):\n        pass\n    return i\nprint(f())\n",
+                ),
+                p(
+                    "a nested loop on the same variable",
+                    "def f():\n    for i in range(2):\n        for i in range(3):\n            pass\n        print(i)\nf()\n",
+                ),
+                p(
+                    "reused for text",
+                    "def f():\n    i = 'a'\n    for i in range(2):\n        print(i)\n    i = 'b'\n    return i\nprint(f())\n",
+                ),
+                p(
+                    "over a list[int]",
+                    "def f(xs: list[int]):\n    v = 9\n    for v in xs:\n        v = v * 2\n    return v\nprint(f([]), f([4]))\n",
+                ),
+            ],
+        },
+        Group {
+            title: "Variables with no value yet",
+            note: "Reading one is a NameError wherever it happens, even when the value is only passed on. The analysis (src/unset.rs) is shared: a variable that could be read too early is checked at each read, and every other one is proved set and costs nothing.",
+            probes: vec![
+                p(
+                    "set in one branch",
+                    "def f(a):\n    if a:\n        x = 1\n    return x\nprint(f(True))\nprint(f(False))\n",
+                ),
+                p(
+                    "typed, set in one branch",
+                    "def f(a: bool) -> float:\n    if a:\n        x: float = 1.5\n    return x\nprint(f(True))\nprint(f(False))\n",
+                ),
+                p(
+                    "a loop variable",
+                    "def f(n):\n    for i in range(n):\n        pass\n    return i\nprint(f(3))\nprint(f(0))\n",
+                ),
+                p(
+                    "only passed on",
+                    "def g(v):\n    return 1\ndef f(a):\n    if a:\n        n = 0\n    return g(n)\nprint(f(True))\nprint(f(False))\n",
+                ),
+                p(
+                    "only copied",
+                    "def f(a):\n    if a:\n        s = [1]\n    t = s\n    return 5\nprint(f(True))\nprint(f(False))\n",
+                ),
+                p(
+                    "added to",
+                    "def f(a):\n    if a:\n        s = 'a'\n    s += 'b'\n    return s\nprint(f(True))\nprint(f(False))\n",
+                ),
+                p(
+                    "a global read too early",
+                    "def f():\n    return g\nprint('start')\nprint(f())\ng = 5\n",
+                ),
+                p(
+                    "a global read too early by a method",
+                    "class A:\n    def m(self):\n        return g + 1\na = A()\nprint('start')\nprint(a.m())\ng = 5\n",
+                ),
+                p(
+                    "every branch sets it",
+                    "def f(a):\n    if a == 1:\n        x = 'one'\n    elif a == 2:\n        x = 'two'\n    else:\n        return 'none'\n    return x\nprint(f(1), f(2), f(3))\n",
+                ),
+            ],
+        },
     ]
 }
 

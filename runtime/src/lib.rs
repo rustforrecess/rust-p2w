@@ -4798,6 +4798,16 @@ pub extern "C" fn p2w_write_char(c: i32) {
     unsafe { p2w_putc(c as u8) };
 }
 
+/// A variable's value is about to be used: NameError if it has none yet. An
+/// unset slot holds 0, which is no value's word. The compiler calls this only
+/// where a read might come too early (src/unset.rs).
+#[unsafe(no_mangle)]
+pub extern "C" fn p2w_need_set(v: Value) {
+    if v == 0 {
+        trap(messages::NAME_USE_BEFORE_ASSIGN.text);
+    }
+}
+
 /// `input(prompt)` — write the prompt (no newline), then read one line from
 /// the platform byte source into a fresh heap string. The trailing newline is
 /// stripped (and `\r` ignored, for CRLF hosts). End-of-input ends the last

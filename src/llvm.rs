@@ -129,6 +129,7 @@ declare void @p2w_write_char(i32)
 declare void @p2w_overflow()
 declare void @p2w_zero_div()
 declare void @p2w_raise(i32, i32)
+declare void @p2w_need_set(i32)
 declare void @p2w_unpack_check(i32, i32)
 declare {i32, i1} @llvm.sadd.with.overflow.i32(i32, i32)
 declare {i32, i1} @llvm.ssub.with.overflow.i32(i32, i32)
@@ -460,6 +461,7 @@ pub fn emit_llvm_ir(stmts: &[Stmt]) -> Result<String, String> {
         func_defaults: &func_defaults,
         classes: &classes,
         module_globals: &module_globals,
+        early_globals: &crate::unset::globals_read_early(stmts),
     };
     let mut dispatchers: Vec<(String, usize)> = Vec::new();
     for s in stmts {
@@ -1233,6 +1235,8 @@ struct Sigs<'a> {
     /// Module-level names some function or method reads: they live in LLVM
     /// globals `@g_<name>` instead of `main`'s stack, so functions see them.
     module_globals: &'a BTreeSet<String>,
+    /// The ones a function may read before they are set (`unset.rs`).
+    early_globals: &'a HashSet<String>,
 }
 
 /// One class as the emitter sees it: its directly-defined methods (name →
@@ -1432,6 +1436,14 @@ fn emit_function(
         .map(|(i, p)| (p.clone(), preprs.get(i).copied().unwrap_or(Repr::Boxed)))
         .collect();
     f.inferred = infer_slot_reprs(body, &fixed, sigs.ret_reprs);
+    crate::unset::maybe_unset_reads(
+        body,
+        &mut params.iter().cloned().collect(),
+        &mut f.maybe_unset,
+    );
+    f.maybe_unset
+        .retain(|n| locals.contains(n) || sigs.early_globals.contains(n));
+    f.find_mixed(body, &locals);
     // Precise drops over the body's top-level sequence: values die at their
     // last mention, not at scope end (see src/reuse.rs).
     let live = Liveness::analyze(body);
@@ -1485,6 +1497,11 @@ fn emit_main(
     // First-assignment slot inference for main's locals (no params here; the
     // walker skips Def bodies — separate scopes).
     f.inferred = infer_slot_reprs(stmts, &HashMap::new(), sigs.ret_reprs);
+    let names = crate::hoist::function_locals(&[], stmts);
+    crate::unset::maybe_unset_reads(stmts, &mut HashSet::new(), &mut f.maybe_unset);
+    f.maybe_unset
+        .retain(|n| names.contains(n) || sigs.module_globals.contains(n));
+    f.find_mixed(stmts, &names);
     // Class-variable globals: evaluated up front (declaration order), stored
     // owned in @cv_* module globals, released at main's exit — the generated
     // p2w_classvar reads them on an attribute miss.
@@ -1683,6 +1700,12 @@ struct FuncEmitter<'a> {
     /// `p2w_dispose` owns them, and on a board callbacks still read them
     /// after `main` returns.
     global_slots: BTreeSet<String>,
+    /// Names this function may read before they have a value (`unset.rs`).
+    /// Their slots hold a heap-style value, 0 until set, and reads check.
+    maybe_unset: HashSet<String>,
+    /// Names whose assignments disagree on a raw representation, so a loop
+    /// over ints must not make the slot a raw int.
+    mixed: HashSet<String>,
     /// This function's return representation (what `return` coerces to).
     ret_repr: Repr,
     /// Representation of each variable slot (default `Boxed`; typed params set
@@ -1736,6 +1759,8 @@ impl<'a> FuncEmitter<'a> {
             dispatchers: Vec::new(),
             borrowed_params: Vec::new(),
             global_slots: BTreeSet::new(),
+            maybe_unset: HashSet::new(),
+            mixed: HashSet::new(),
             ret_repr: Repr::Boxed,
             var_reprs: HashMap::new(),
             inferred: HashMap::new(),
@@ -1869,6 +1894,49 @@ impl<'a> FuncEmitter<'a> {
         self.global_slots.insert(name.to_string());
     }
 
+    /// Record which of `names` have assignments that disagree (`mixed`):
+    /// neither inferred raw nor annotated.
+    fn find_mixed(&mut self, body: &[Stmt], names: &BTreeSet<String>) {
+        let annotated = crate::repr::annotated_names(body);
+        self.mixed = names
+            .iter()
+            .filter(|n| !self.inferred.contains_key(*n) && !annotated.contains(*n))
+            .cloned()
+            .collect();
+    }
+
+    /// The representation a new slot for `name` gets when `wanted` suits the
+    /// value at hand: a raw int or float can't say "not set", nor hold the
+    /// other values a `mixed` name is given.
+    fn new_slot_repr(&self, name: &str, wanted: Repr) -> Repr {
+        let boxed = self.maybe_unset.contains(name) || self.mixed.contains(name);
+        if boxed && !is_heap_repr(wanted) {
+            Repr::Boxed
+        } else {
+            wanted
+        }
+    }
+
+    /// Is there a variable `name` here? One that may be read before it is
+    /// set gets its slot at that read, holding "not set".
+    fn has_slot(&mut self, name: &str) -> bool {
+        if self.vars.iter().any(|v| v == name) {
+            return true;
+        }
+        let unset = self.maybe_unset.contains(name);
+        if unset {
+            self.ensure_slot(name, Repr::Boxed);
+        }
+        unset
+    }
+
+    /// Stop with NameError if `v`, just loaded from `name`, is "not set".
+    fn check_set(&mut self, name: &str, v: &str) {
+        if self.maybe_unset.contains(name) {
+            self.line(&format!("call void @p2w_need_set(i32 {v})"));
+        }
+    }
+
     /// The common case: a Boxed slot (plain `x = …` locals).
     fn var_slot(&mut self, name: &str) -> String {
         self.ensure_slot(name, Repr::Boxed)
@@ -1885,6 +1953,9 @@ impl<'a> FuncEmitter<'a> {
     fn load_name(&mut self, name: &str) -> (String, Repr) {
         let repr = self.slot_repr(name);
         let t = self.call_value(&format!("load {}, ptr %v_{name}", llvm_ty(repr)));
+        if is_heap_repr(repr) {
+            self.check_set(name, &t);
+        }
         (t, repr)
     }
 
@@ -2038,6 +2109,7 @@ impl<'a> FuncEmitter<'a> {
 
         let line = element.line;
         let arr = self.call_value(&format!("load i32, ptr %v_{name}")); // borrow
+        self.check_set(name, &arr);
         let uniq = self.temp();
         self.line(&format!("{uniq} = call i1 @p2w_unique(i32 {arr})"));
         let reuse = self.fresh_label("reuse");
@@ -2167,6 +2239,7 @@ impl<'a> FuncEmitter<'a> {
         let line = element.line;
         self.ensure_slot(dst, src_repr);
         let arr = self.call_value(&format!("load i32, ptr %v_{src}")); // borrow
+        self.check_set(&src, &arr);
         let uniq = self.temp();
         self.line(&format!("{uniq} = call i1 @p2w_unique(i32 {arr})"));
         let reuse = self.fresh_label("reuse");
@@ -2362,6 +2435,7 @@ impl<'a> FuncEmitter<'a> {
         // Left-to-right evaluation, same as the normal path: the lhs Name is a
         // pure load; then the rhs.
         let old = self.call_value(&format!("load i32, ptr %v_{name}"));
+        self.check_set(name, &old);
         let (vb, br, bo) = self.expr_borrow_typed(rhs)?;
         let b_owned = boxes_to_new_temp(br) || bo;
         let vb = self.as_boxed(vb, br);
@@ -2410,6 +2484,7 @@ impl<'a> FuncEmitter<'a> {
         // the pre-consume value, and any alias they could create just bumps
         // rc, flipping the runtime guard to the copy path).
         let old = self.call_value(&format!("load i32, ptr %v_{src}"));
+        self.check_set(src, &old);
         let (s, so) = self.opt_arg(start)?;
         let (e, eo) = self.opt_arg(stop)?;
         let (st, sto) = self.opt_arg(step)?;
@@ -2797,7 +2872,8 @@ impl<'a> FuncEmitter<'a> {
                 let slot = if self.vars.iter().any(|x| x == name) {
                     self.slot_repr(name)
                 } else {
-                    self.inferred.get(name).copied().unwrap_or(Repr::Boxed)
+                    let r = self.inferred.get(name).copied().unwrap_or(Repr::Boxed);
+                    self.new_slot_repr(name, r)
                 };
                 let (v, vr) = self.eval_for_slot(slot, value)?;
                 let ptr = self.ensure_slot(name, slot);
@@ -2809,7 +2885,7 @@ impl<'a> FuncEmitter<'a> {
                 // alloca type): `total: int = 0`, `x: float = …`, `xs: list[int] = […]`.
                 let slot_repr = repr_of_ann(&Some(ann.clone()));
                 let (v, vr) = self.eval_for_slot(slot_repr, value)?;
-                let ptr = self.ensure_slot(name, slot_repr);
+                let ptr = self.ensure_slot(name, self.new_slot_repr(name, slot_repr));
                 self.store_var(name, &ptr, v, vr);
                 Ok(())
             }
@@ -3231,72 +3307,15 @@ impl<'a> FuncEmitter<'a> {
             return Err("range() step must not be zero".to_string());
         }
         // A counted range loop is fully native: a raw i32 counter, an `icmp`
-        // guard, and a raw `add` increment — no boxing, no runtime calls. The
-        // bound is a raw i32 held across the loop (no refcount, so no cleanup).
+        // guard, and a raw `add` increment. The bound is a raw i32 held across
+        // the loop (no refcount, so no cleanup). The counter is the loop's
+        // own: the student's variable is set from it each time round, so
+        // changing the variable doesn't change the loop, and after the loop
+        // it holds the last value, or what it held before if the loop never
+        // ran. As raw ints the two cost one after optimisation.
         let start_v = self.expr_int(start)?;
         let end_v = self.expr_int(end_expr)?;
-        if self.global_slots.contains(var) {
-            return self.emit_for_global(var, &start_v, &end_v, step_lit, body);
-        }
-        // Only an existing boxed binding of this name needs releasing before we
-        // repurpose the slot as a native int counter; a fresh counter does not.
-        let existed = self.vars.iter().any(|v| v == var);
-        let slot = self.var_slot(var);
-        if existed && self.slot_repr(var) == Repr::Boxed {
-            let old = self.temp();
-            self.line(&format!("{old} = load i32, ptr {slot}"));
-            self.release(&old);
-        }
-        self.var_reprs.insert(var.to_string(), Repr::Int);
-        self.line(&format!("store i32 {start_v}, ptr {slot}"));
-
-        let head = self.fresh_label("fhead");
-        let body_l = self.fresh_label("fbody");
-        let cont = self.fresh_label("fcont");
-        let end = self.fresh_label("fend");
-
-        self.br_to(&head);
-        self.place_label(&head);
-        let iv = self.temp();
-        self.line(&format!("{iv} = load i32, ptr {slot}"));
-        // Ascending loops compare with `<`, descending with `>` (Python range).
-        let pred = if step_lit > 0 { "slt" } else { "sgt" };
-        let cond = self.temp();
-        self.line(&format!("{cond} = icmp {pred} i32 {iv}, {end_v}"));
-        self.terminator(&format!("br i1 {cond}, label %{body_l}, label %{end}"));
-
-        self.place_label(&body_l);
-        self.loops.push((cont.clone(), end.clone()));
-        self.block(body)?;
-        self.loops.pop();
-        self.br_to(&cont);
-
-        self.place_label(&cont);
-        let cur = self.temp();
-        self.line(&format!("{cur} = load i32, ptr {slot}"));
-        let inc = self.temp();
-        self.line(&format!("{inc} = add i32 {cur}, {step_lit}"));
-        self.line(&format!("store i32 {inc}, ptr {slot}"));
-        self.br_to(&head);
-
-        self.place_label(&end);
-        Ok(())
-    }
-
-    /// A counted loop whose variable is a module global. Functions read the
-    /// global as a boxed value, so it can't become a raw counter the way a
-    /// local does: the loop counts in a private raw slot and stores each
-    /// value, boxed, into the global, releasing the one before. After the
-    /// loop the global holds the last value, as in Python.
-    fn emit_for_global(
-        &mut self,
-        var: &str,
-        start_v: &str,
-        end_v: &str,
-        step_lit: i64,
-        body: &[Stmt],
-    ) -> Result<(), String> {
-        let slot = self.var_slot(var);
+        let slot = self.ensure_slot(var, self.new_slot_repr(var, Repr::Int));
         let counter = format!("%fc_{}", self.next_label);
         self.next_label += 1;
         self.allocas
@@ -3312,16 +3331,14 @@ impl<'a> FuncEmitter<'a> {
         self.place_label(&head);
         let iv = self.temp();
         self.line(&format!("{iv} = load i32, ptr {counter}"));
+        // Ascending loops compare with `<`, descending with `>` (Python range).
         let pred = if step_lit > 0 { "slt" } else { "sgt" };
         let cond = self.temp();
         self.line(&format!("{cond} = icmp {pred} i32 {iv}, {end_v}"));
         self.terminator(&format!("br i1 {cond}, label %{body_l}, label %{end}"));
 
         self.place_label(&body_l);
-        let boxed = self.call_value(&format!("call i32 @p2w_int(i32 {iv})"));
-        let old = self.call_value(&format!("load i32, ptr {slot}"));
-        self.release(&old);
-        self.line(&format!("store i32 {boxed}, ptr {slot}"));
+        self.store_var(var, &slot, iv, Repr::Int);
         self.loops.push((cont.clone(), end.clone()));
         self.block(body)?;
         self.loops.pop();
@@ -3349,7 +3366,7 @@ impl<'a> FuncEmitter<'a> {
         body: &[Stmt],
     ) -> Result<(String, Repr, bool), String> {
         if let ExprKind::Name(n) = &iterable.kind
-            && self.vars.iter().any(|v| v == n)
+            && self.has_slot(n)
             && !body_reassigns(body, n)
         {
             let (t, repr) = self.load_name(n); // borrowed: no retain
@@ -3439,19 +3456,7 @@ impl<'a> FuncEmitter<'a> {
         // `b = [x + 1 for x in a]` inside `while` built [] on iteration 2.
         self.allocas.push_str(&format!("  {ix} = alloca i32\n"));
         self.line(&format!("store i32 0, ptr {ix}"));
-        let existed = self.vars.iter().any(|v| v == var);
-        let slot = self.ensure_slot(var, elem); // typed loop-var slot (i32 / double)
-        if existed && llvm_ty(self.slot_repr(var)) != llvm_ty(elem) {
-            return Err(format!(
-                "the loop variable '{var}' is reused with an incompatible type"
-            ));
-        }
-        if existed && is_heap_repr(self.slot_repr(var)) {
-            let old = self.temp();
-            self.line(&format!("{old} = load i32, ptr {slot}"));
-            self.release(&old);
-        }
-        self.var_reprs.insert(var.to_string(), elem); // loop var is an unboxed scalar
+        let slot = self.ensure_slot(var, self.new_slot_repr(var, elem));
 
         let head = self.fresh_label("ahead");
         let body_l = self.fresh_label("abody");
@@ -3478,7 +3483,7 @@ impl<'a> FuncEmitter<'a> {
         self.line(&format!("{iv} = load i32, ptr {ix}"));
         let ety = llvm_ty(elem);
         let e = self.call_value(&format!("call {ety} @{get_fn}(i32 {seq}, i32 {iv})"));
-        self.line(&format!("store {ety} {e}, ptr {slot}")); // unboxed scalar: no RC
+        self.store_var(var, &slot, e, elem);
         self.loops.push((cont.clone(), end.clone()));
         self.block(body)?;
         self.loops.pop();
@@ -3574,7 +3579,7 @@ impl<'a> FuncEmitter<'a> {
                 Ok((v, Repr::Boxed))
             }
             ExprKind::Name(name) => {
-                if !self.vars.iter().any(|v| v == name) {
+                if !self.has_slot(name) {
                     return Err(format!("line {}: name '{name}' is not defined", e.line));
                 }
                 let (t, repr) = self.load_name(name);
@@ -5099,7 +5104,7 @@ impl<'a> FuncEmitter<'a> {
     /// unboxed scalar are not owned.
     fn expr_borrow_typed(&mut self, e: &Expr) -> Result<(String, Repr, bool), String> {
         if let ExprKind::Name(name) = &e.kind {
-            if !self.vars.iter().any(|v| v == name) {
+            if !self.has_slot(name) {
                 return Err(format!("line {}: name '{name}' is not defined", e.line));
             }
             let (t, repr) = self.load_name(name); // borrowed: no retain

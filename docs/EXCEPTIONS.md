@@ -375,7 +375,6 @@ never run. That is a different meaning, not a missing feature. Measured:
 
 | Program | CPython | Browser | Native |
 |---|---|---|---|
-| a local variable with no value yet | `UnboundLocalError` | `NameError` | `0` |
 | `0 ** -1` | `ZeroDivisionError` | `ZeroDivisionError` | `inf` |
 | `math.sqrt(-1.0)` | `ValueError` | `nan` | `nan` |
 | `math.log(0.0)` | `ValueError` | `-inf` | `-inf` |

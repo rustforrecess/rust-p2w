@@ -543,3 +543,32 @@ A function's `global` names are the module's variables: assigning one sets the m
 | `c[q.pop()] += 1` | value | `[1, 2] []` |
 | `the right side changes self.i` | value | `[15, 20] 1` |
 | `the right side changes a global index` | value | `[15, 20]` |
+
+## Loop variables
+
+The loop keeps its own counter, so changing the variable doesn't change the loop. Afterwards it holds the last value, or what it held before if the loop never ran, as in CPython.
+
+| program | where | result |
+|---|---|---|
+| `after a loop` | value | `(2, 1)` |
+| `changed in the body` | value | `1 ⏎ 2 ⏎ 3 ⏎ 4 ⏎ 4` |
+| `a loop that never runs` | value | `7` |
+| `a nested loop on the same variable` | value | `2 ⏎ 2` |
+| `reused for text` | value | `0 ⏎ 1 ⏎ b` |
+| `over a list[int]` | value | `9 8` |
+
+## Variables with no value yet
+
+Reading one is a NameError wherever it happens, even when the value is only passed on. The analysis (src/unset.rs) is shared: a variable that could be read too early is checked at each read, and every other one is proved set and costs nothing.
+
+| program | where | result |
+|---|---|---|
+| `set in one branch` | trap | `1 ⏎  ⏎ NameError: a variable was used before it was given a value` |
+| `typed, set in one branch` | trap | `1.5 ⏎  ⏎ NameError: a variable was used before it was given a value` |
+| `a loop variable` | trap | `2 ⏎  ⏎ NameError: a variable was used before it was given a value` |
+| `only passed on` | trap | `1 ⏎  ⏎ NameError: a variable was used before it was given a value` |
+| `only copied` | trap | `5 ⏎  ⏎ NameError: a variable was used before it was given a value` |
+| `added to` | trap | `ab ⏎  ⏎ NameError: a variable was used before it was given a value` |
+| `a global read too early` | trap | `start ⏎  ⏎ NameError: a variable was used before it was given a value` |
+| `a global read too early by a method` | trap | `start ⏎  ⏎ NameError: a variable was used before it was given a value` |
+| `every branch sets it` | value | `one two none` |

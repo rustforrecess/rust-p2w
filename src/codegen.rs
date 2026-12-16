@@ -331,11 +331,8 @@ pub fn generate(stmts: &[Stmt]) -> Result<String> {
         g.fslot_layouts.insert(class, floats);
     }
 
-    // Pass 1.5: top-level slot inference. The prefix rule: count how many
-    // leading statements are plain assignments; only globals FIRST BOUND in
-    // that prefix may be typed (nothing else has run yet, so no code path —
-    // including a function body reading the global — can observe it
-    // uninitialized).
+    // Pass 1.5: top-level slot inference. Only globals no code path can read
+    // before they are set may be typed: a raw i32 or f64 can't say "not set".
     {
         let mut greprs = infer_slot_reprs(stmts, &HashMap::new(), &g.func_ret_reprs);
         let mut demoted = std::collections::HashSet::new();
@@ -343,40 +340,25 @@ pub fn generate(stmts: &[Stmt]) -> Result<String> {
         // Straight-line top-level reads before the first assignment demote
         // (same rule as function bodies: never let a typed slot read 0 where
         // the boxed null would have trapped).
-        collect_maybe_unassigned_reads(stmts, &mut std::collections::HashSet::new(), &mut demoted);
-        // A global READ inside a def body can be observed before any
-        // top-level assignment runs (an early call, or a handler after
-        // _start) — those must additionally be bound in the leading
-        // all-assignments prefix, where nothing else can have run yet.
-        let mut fn_reads = std::collections::HashSet::new();
-        for st in stmts {
-            if let StmtKind::Def { params, body, .. } = &st.kind {
-                let mut locals = function_assigned(body);
-                for p in params {
-                    locals.insert(p.clone());
-                }
-                collect_maybe_unassigned_reads(body, &mut locals, &mut fn_reads);
-            }
-        }
-        let mut prefix_bound = std::collections::HashSet::new();
-        for st in stmts {
-            match &st.kind {
-                StmtKind::Assign(name, _) | StmtKind::AnnAssign { name, .. } => {
-                    prefix_bound.insert(name.clone());
-                }
-                // Defs/classes/imports don't run top-level code; they don't
-                // end the prefix.
-                StmtKind::Def { .. } | StmtKind::ClassDef { .. } | StmtKind::Import(_) => {}
-                _ => break,
-            }
-        }
+        let mut demoted_reads = std::collections::HashSet::new();
+        crate::unset::maybe_unset_reads(
+            stmts,
+            &mut std::collections::HashSet::new(),
+            &mut demoted_reads,
+        );
+        demoted.extend(demoted_reads.iter().cloned());
+        // A global READ inside a function can be observed before any
+        // top-level assignment runs (an early call, or a handler).
+        let early = crate::unset::globals_read_early(stmts);
         greprs.retain(|n, r| {
             matches!(r, Repr::Int | Repr::Float)
                 && !demoted.contains(n)
                 && !fn_written.contains(n)
-                && (!fn_reads.contains(n) || prefix_bound.contains(n))
+                && !early.contains(n)
         });
         g.global_reprs = greprs;
+        g.early_globals = early;
+        g.top_maybe_unset = demoted_reads;
     }
 
     // Pass 2a: top-level statements become _start. Classes are built first
@@ -384,6 +366,7 @@ pub fn generate(stmts: &[Stmt]) -> Result<String> {
     // instance), then top-level variables (which become module globals).
     let mut cx = FuncCx {
         is_top: true,
+        maybe_unset: g.top_maybe_unset.clone(),
         greprs: g.global_reprs.clone(),
         rets: g.func_ret_reprs.clone(),
         ..Default::default()
@@ -1131,6 +1114,17 @@ fn raise_helpers() -> Vec<Func> {
     b.push("unreachable");
     fs.push(Func {
         signature: "(func $raise_type_num (param $r (ref null any))".into(),
+        locals: vec![],
+        body: b,
+    });
+
+    // $need_set: a variable's value, or NameError when it has none yet. Only
+    // reads that might come too early call it (`unset.rs`).
+    let mut b = Body::new();
+    b.push("(if (ref.is_null (local.get $r)) (then (call $raise_type_num (local.get $r))))");
+    b.push("(local.get $r)");
+    fs.push(Func {
+        signature: "(func $need_set (param $r (ref null any)) (result (ref null any))".into(),
         locals: vec![],
         body: b,
     });
@@ -7400,6 +7394,10 @@ struct Gen {
     /// binding is in the leading all-assignments prefix — so nothing can run
     /// (and read a zero) before the global holds a real value.
     global_reprs: HashMap<String, Repr>,
+    /// Module variables a function may read before they are set, and those
+    /// the top level may (`unset.rs`).
+    early_globals: std::collections::HashSet<String>,
+    top_maybe_unset: std::collections::HashSet<String>,
     /// Parameter names of each function, for binding keyword arguments.
     func_params: HashMap<String, Vec<String>>,
     /// User classes: name -> base class name (None if no base). Collected in
@@ -7559,6 +7557,9 @@ struct FuncCx {
     /// Names this function declares `global`: assigning one sets the module
     /// variable.
     globals: std::collections::HashSet<String>,
+    /// Names this function may read before they have a value (`unset.rs`).
+    /// They stay boxed, null until set, and each read checks.
+    maybe_unset: std::collections::HashSet<String>,
 }
 
 impl FuncCx {
@@ -8122,6 +8123,16 @@ impl Gen {
         Ok(())
     }
 
+    /// The names a function may read before they have a value: its own
+    /// locals, and module variables it could be called too early for.
+    fn maybe_unset(&self, params: &[String], body: &[Stmt]) -> std::collections::HashSet<String> {
+        let mut reads = std::collections::HashSet::new();
+        crate::unset::maybe_unset_reads(body, &mut params.iter().cloned().collect(), &mut reads);
+        let locals = crate::hoist::function_locals(params, body);
+        reads.retain(|n| locals.contains(n) || self.early_globals.contains(n));
+        reads
+    }
+
     /// Compile one `def` into its own WASM function. Python scoping rule:
     /// names assigned anywhere in the body (plus parameters) are locals;
     /// everything else resolves to module globals.
@@ -8165,7 +8176,8 @@ impl Gen {
         // at runtime; a raw i32/f64 slot would silently read 0. Keep the slot
         // ONLY when every read is preceded by a straight-line assignment —
         // assignments inside a branch or loop don't count for code after it.
-        collect_maybe_unassigned_reads(body, &mut std::collections::HashSet::new(), &mut demoted);
+        cx.maybe_unset = self.maybe_unset(params, body);
+        demoted.extend(cx.maybe_unset.iter().cloned());
         for n in &demoted {
             reprs.remove(n);
         }
@@ -8657,6 +8669,7 @@ impl Gen {
             cx.vars.insert(p.clone(), Ty::Value);
         }
         let assigned = function_assigned(&m.body);
+        cx.maybe_unset = self.maybe_unset(&m.params, &m.body);
         cx.globals = crate::hoist::declared_globals(&m.body)
             .into_iter()
             .collect();
@@ -9201,6 +9214,8 @@ impl Gen {
                         Repr::Int => format!("(call $box (local.get ${n}))"),
                         _ => format!("(struct.new $FLOAT (local.get ${n}))"),
                     })
+                } else if cx.vars.contains_key(n) && cx.maybe_unset.contains(n) {
+                    Ok(format!("(call $need_set (local.get ${n}))"))
                 } else if cx.vars.contains_key(n) {
                     Ok(format!("(local.get ${n})"))
                 } else if self.is_global(n) {
@@ -9208,6 +9223,9 @@ impl Gen {
                         Some(Repr::Int) => format!("(call $box (global.get $g_{n}))"),
                         Some(Repr::Float) => {
                             format!("(struct.new $FLOAT (global.get $g_{n}))")
+                        }
+                        None if cx.maybe_unset.contains(n) => {
+                            format!("(call $need_set (global.get $g_{n}))")
                         }
                         _ => format!("(global.get $g_{n})"),
                     })
@@ -11463,187 +11481,6 @@ fn const_float(e: &Expr) -> Option<f64> {
 /// (gen_for/gen_foreach still bind boxed values) and comprehension variables
 /// (comp_for stores boxed elements through the same local). Conservative
 /// full-expression walk, so a comp nested anywhere still demotes its name.
-/// Reads that MIGHT happen before the name's first assignment, in
-/// document order. `defined` = names assigned on every path so far (a
-/// nested block inherits a copy; its assignments don't escape). Any name
-/// read while not in `defined` lands in `demote` — its slot must stay
-/// boxed so the use-before-assign NameError survives.
-fn collect_maybe_unassigned_reads(
-    body: &[Stmt],
-    defined: &mut std::collections::HashSet<String>,
-    demote: &mut std::collections::HashSet<String>,
-) {
-    fn reads(
-        e: &Expr,
-        defined: &std::collections::HashSet<String>,
-        demote: &mut std::collections::HashSet<String>,
-    ) {
-        match &e.kind {
-            ExprKind::Name(n) => {
-                if !defined.contains(n) {
-                    demote.insert(n.clone());
-                }
-            }
-            ExprKind::Unary(_, i) => reads(i, defined, demote),
-            ExprKind::Bin(_, a, b) => {
-                reads(a, defined, demote);
-                reads(b, defined, demote);
-            }
-            ExprKind::Chain(_, parts, _) => {
-                for p in parts {
-                    reads(p, defined, demote);
-                }
-            }
-            ExprKind::Call(_, args) | ExprKind::List(args) | ExprKind::Tuple(args) => {
-                for a in args {
-                    reads(a, defined, demote);
-                }
-            }
-            ExprKind::MethodCall(obj, _, args) => {
-                reads(obj, defined, demote);
-                for a in args {
-                    reads(a, defined, demote);
-                }
-            }
-            ExprKind::Dict(pairs) => {
-                for (k, v) in pairs {
-                    reads(k, defined, demote);
-                    reads(v, defined, demote);
-                }
-            }
-            ExprKind::Index(a, b) => {
-                reads(a, defined, demote);
-                reads(b, defined, demote);
-            }
-            ExprKind::Slice {
-                obj,
-                start,
-                stop,
-                step,
-            } => {
-                reads(obj, defined, demote);
-                for o in [start, stop, step].into_iter().flatten() {
-                    reads(o, defined, demote);
-                }
-            }
-            ExprKind::Attr(a, _) | ExprKind::Kwarg(_, a) => reads(a, defined, demote),
-            ExprKind::IfExp { cond, then, orelse } => {
-                reads(cond, defined, demote);
-                reads(then, defined, demote);
-                reads(orelse, defined, demote);
-            }
-            // Comprehension vars are demoted wholesale elsewhere; their
-            // bodies still read outer names.
-            ExprKind::ListComp { element, clauses } | ExprKind::SetComp { element, clauses } => {
-                reads(element, defined, demote);
-                for c in clauses {
-                    match c {
-                        CompClause::For { iter, .. } => reads(iter, defined, demote),
-                        CompClause::If(e2) => reads(e2, defined, demote),
-                    }
-                }
-            }
-            ExprKind::DictComp {
-                key,
-                value,
-                clauses,
-            } => {
-                reads(key, defined, demote);
-                reads(value, defined, demote);
-                for c in clauses {
-                    match c {
-                        CompClause::For { iter, .. } => reads(iter, defined, demote),
-                        CompClause::If(e2) => reads(e2, defined, demote),
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    for st in body {
-        match &st.kind {
-            StmtKind::Assign(name, e) | StmtKind::AnnAssign { name, value: e, .. } => {
-                reads(e, defined, demote);
-                defined.insert(name.clone());
-            }
-            StmtKind::Expr(e) | StmtKind::Return(Some(e)) => reads(e, defined, demote),
-            StmtKind::If {
-                cond,
-                body,
-                elifs,
-                else_body,
-            } => {
-                reads(cond, defined, demote);
-                let mut d = defined.clone();
-                collect_maybe_unassigned_reads(body, &mut d, demote);
-                for (c, b) in elifs {
-                    reads(c, defined, demote);
-                    let mut d = defined.clone();
-                    collect_maybe_unassigned_reads(b, &mut d, demote);
-                }
-                if let Some(b) = else_body {
-                    let mut d = defined.clone();
-                    collect_maybe_unassigned_reads(b, &mut d, demote);
-                }
-            }
-            StmtKind::While { cond, body } => {
-                reads(cond, defined, demote);
-                let mut d = defined.clone();
-                collect_maybe_unassigned_reads(body, &mut d, demote);
-            }
-            StmtKind::For {
-                var,
-                start,
-                end,
-                step,
-                body,
-                ..
-            } => {
-                reads(start, defined, demote);
-                reads(end, defined, demote);
-                reads(step, defined, demote);
-                let mut d = defined.clone();
-                d.insert(var.clone());
-                collect_maybe_unassigned_reads(body, &mut d, demote);
-            }
-            StmtKind::ForEach {
-                var,
-                iterable,
-                body,
-            } => {
-                reads(iterable, defined, demote);
-                let mut d = defined.clone();
-                d.insert(var.clone());
-                collect_maybe_unassigned_reads(body, &mut d, demote);
-            }
-            StmtKind::SetIndex {
-                target,
-                index,
-                value,
-            } => {
-                reads(target, defined, demote);
-                reads(index, defined, demote);
-                reads(value, defined, demote);
-            }
-            StmtKind::SetAttr { obj, value, .. } => {
-                reads(obj, defined, demote);
-                reads(value, defined, demote);
-            }
-            StmtKind::UnpackAssign { targets, value } => {
-                reads(value, defined, demote);
-                for t in targets {
-                    if let ExprKind::Name(n) = &t.kind {
-                        defined.insert(n.clone());
-                    } else {
-                        reads(t, defined, demote);
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-}
-
 fn collect_loop_and_comp_vars(body: &[Stmt], out: &mut std::collections::HashSet<String>) {
     fn expr(e: &Expr, out: &mut std::collections::HashSet<String>) {
         match &e.kind {

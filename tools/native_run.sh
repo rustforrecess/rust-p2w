@@ -824,6 +824,23 @@ run_case augmented_pop_index 'q = [0, 1, 1]\nc = [0, 0]\nwhile len(q) > 0:\n    
 run_case augmented_attr_moves 'class P:\n    def __init__(self):\n        self.i = 0\n        self.xs = [10, 20]\n    def step(self):\n        self.i = 1\n        return 5\n    def go(self):\n        self.xs[self.i] += self.step()\np = P()\np.go()\nprint(p.xs, p.i)\n' "[15, 20] 1" || fails=$((fails+1))
 run_case augmented_global_moves 'i = 0\nxs = [10, 20]\ndef step():\n    global i\n    i = 1\n    return 5\nxs[i] += step()\nprint(xs)\n' "[15, 20]" || fails=$((fails+1))
 run_case return_alias_of_typed_list 'def g(n: int) -> list[int]:\n    xs: list[int] = [n]\n    y = xs\n    return y\na = g(3)\nb = [9, 9]\nprint(a, b)\n' "[3] [9, 9]" || fails=$((fails+1))
+# Loop variables, and variables read before they have a value (expected
+# output from CPython).
+run_case loopvar_after 'def f():\n    for i in range(3):\n        pass\n    for j in range(10, 0, -3):\n        pass\n    return i, j\nprint(f())\n' '(2, 1)' || fails=$((fails+1))
+run_case loopvar_changed 'def f():\n    for i in range(4):\n        i += 1\n        print(i)\n    return i\nprint(f())\n' '1\n2\n3\n4\n4' || fails=$((fails+1))
+run_case loopvar_empty 'def f():\n    i = 7\n    for i in range(0):\n        pass\n    return i\nprint(f())\n' '7' || fails=$((fails+1))
+run_case loopvar_nested 'def f():\n    for i in range(2):\n        for i in range(3):\n            pass\n        print(i)\nf()\n' '2\n2' || fails=$((fails+1))
+run_case loopvar_reused 'def f():\n    i = "a"\n    for i in range(2):\n        print(i)\n    i = "b"\n    return i\nprint(f())\n' '0\n1\nb' || fails=$((fails+1))
+run_case loopvar_typed 'def f(xs: list[int]):\n    v = 9\n    for v in xs:\n        v = v * 2\n    return v\nprint(f([]), f([4]))\n' '9 8' || fails=$((fails+1))
+run_case_trap unset_branch 'def f(a):\n    if a:\n        x = 1\n    return x\nprint(f(True))\nprint(f(False))\n' '1\n\nNameError: a variable was used before it was given a value' || fails=$((fails+1))
+run_case_trap unset_typed 'def f(a: bool) -> float:\n    if a:\n        x: float = 1.5\n    return x\nprint(f(True))\nprint(f(False))\n' '1.5\n\nNameError: a variable was used before it was given a value' || fails=$((fails+1))
+run_case_trap unset_loop 'def f(n):\n    for i in range(n):\n        pass\n    return i\nprint(f(3))\nprint(f(0))\n' '2\n\nNameError: a variable was used before it was given a value' || fails=$((fails+1))
+run_case_trap unset_passed 'def g(v):\n    return 1\ndef f(a):\n    if a:\n        n = 0\n    return g(n)\nprint(f(True))\nprint(f(False))\n' '1\n\nNameError: a variable was used before it was given a value' || fails=$((fails+1))
+run_case_trap unset_copied 'def f(a):\n    if a:\n        s = [1]\n    t = s\n    return 5\nprint(f(True))\nprint(f(False))\n' '5\n\nNameError: a variable was used before it was given a value' || fails=$((fails+1))
+run_case_trap unset_added 'def f(a):\n    if a:\n        s = "a"\n    s += "b"\n    return s\nprint(f(True))\nprint(f(False))\n' 'ab\n\nNameError: a variable was used before it was given a value' || fails=$((fails+1))
+run_case_trap unset_global 'def f():\n    return g\nprint("start")\nprint(f())\ng = 5\n' 'start\n\nNameError: a variable was used before it was given a value' || fails=$((fails+1))
+run_case_trap unset_method 'class A:\n    def m(self):\n        return g + 1\na = A()\nprint("start")\nprint(a.m())\ng = 5\n' 'start\n\nNameError: a variable was used before it was given a value' || fails=$((fails+1))
+run_case unset_every 'def f(a):\n    if a == 1:\n        x = "one"\n    elif a == 2:\n        x = "two"\n    else:\n        return "none"\n    return x\nprint(f(1), f(2), f(3))\n' 'one two none' || fails=$((fails+1))
 # A missing file traps (FileNotFoundError), and every native trap spin-loops
 # by device-emulation design — this harness has no way to distinguish an
 # expected trap from a hang, so that path is covered at the Rust unit-test
