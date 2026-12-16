@@ -31,11 +31,33 @@ pub struct Msg {
     pub key: &'static str,
     /// Canonical English text; `{slot}` marks a runtime value.
     pub text: &'static str,
+    /// Can `except` catch it? Only an error CPython raises too: what the
+    /// subset refuses, its own limits and compiler bugs stop the program
+    /// (docs/EXCEPTIONS.md, "The layers").
+    pub catchable: bool,
 }
 
 const fn m(key: &'static str, text: &'static str) -> Msg {
-    Msg { key, text }
+    Msg {
+        key,
+        text,
+        catchable: true,
+    }
 }
+
+/// A message `except` can't catch.
+pub const fn fatal(key: &'static str, text: &'static str) -> Msg {
+    Msg {
+        key,
+        text,
+        catchable: false,
+    }
+}
+
+/// The program's own `raise Name(message)`, and `raise Name` with no message.
+/// Not diagnostics: the words are the program's, so they have no code.
+pub const RAISED: Msg = m("raised", "{class}: {text}");
+pub const RAISED_BARE: Msg = m("raised-bare", "{class}");
 
 // --- NameError ---------------------------------------------------------------
 
@@ -82,7 +104,7 @@ pub const TYPE_INDEX_NOT_INT: Msg = m(
 /// through another name, now holds something else, and the declared name
 /// reads it. CPython and the browser do not check the annotation and print
 /// the value; the board needs the declared kind.
-pub const TYPE_PACKED_ELEMENT: Msg = m(
+pub const TYPE_PACKED_ELEMENT: Msg = fatal(
     "type.packed-element",
     "TypeError: this list was declared {ann}, but the item read here is a '{type}'",
 );
@@ -102,7 +124,7 @@ pub const TYPE_IN_STRING_LEFT: Msg = m(
     "TypeError: 'in <string>' requires string as left operand, not '{type}'",
 );
 
-pub const TYPE_STR_UNSUPPORTED: Msg = m(
+pub const TYPE_STR_UNSUPPORTED: Msg = fatal(
     "type.str-unsupported",
     "TypeError: str() of '{type}' values isn't supported yet",
 );
@@ -114,7 +136,7 @@ pub const TYPE_FOR_NOT_ITERABLE: Msg = m(
     "TypeError: a '{type}' is one single value, so a for loop has nothing to go through. A loop needs a list, some text, a dict or a set — or use range(n) to count.",
 );
 
-pub const TYPE_METHOD_AS_VALUE: Msg = m(
+pub const TYPE_METHOD_AS_VALUE: Msg = fatal(
     "type.method-as-value",
     "TypeError: method '{name}' can't be used as a value yet (call it with parentheses)",
 );
@@ -129,7 +151,7 @@ pub const TYPE_METHOD_ARITY: Msg = m(
     "TypeError: method called with the wrong number of arguments",
 );
 
-pub const TYPE_POW_FRACTIONAL: Msg = m(
+pub const TYPE_POW_FRACTIONAL: Msg = fatal(
     "type.pow-fractional",
     "TypeError: ** can raise to a whole number, or to 0.5 — a square root, which the machine does in one step. Other fractional powers need a maths library this program does not have; try math.sqrt() or a whole-number power.",
 );
@@ -170,7 +192,7 @@ pub const ATTR_NO_SLOT: Msg = m(
 );
 
 /// A compiler bug, never a student's: a slot index past the object's slots.
-pub const ATTR_SLOT_RANGE: Msg = m(
+pub const ATTR_SLOT_RANGE: Msg = fatal(
     "attr.slot-range",
     "internal error: attribute slot out of range",
 );
@@ -252,7 +274,7 @@ pub const FILE_NOT_FOUND: Msg = m(
     "FileNotFoundError: can't open '{name}' — it isn't one of this program's available files",
 );
 
-pub const INT_OVERFLOW: Msg = m(
+pub const INT_OVERFLOW: Msg = fatal(
     "arith.int-overflow",
     "OverflowError: this calculation went outside the range of whole numbers we can store (-2147483648 to 2147483647)",
 );
@@ -285,7 +307,7 @@ pub const TYPE_OBJ_NOT_ITERABLE: Msg = m(
 /// can't raise or catch yet: its __iter__ gives an object with __next__
 /// (ended by StopIteration), or it has only __getitem__ (ended by
 /// IndexError). CPython runs these; p2w says why it can't, and what works.
-pub const ITER_NEEDS_EXCEPTIONS: Msg = m(
+pub const ITER_NEEDS_EXCEPTIONS: Msg = fatal(
     "iter.needs-exceptions",
     "TypeError: going through a '{type}' would end with an exception (StopIteration or IndexError), which p2w can't catch yet; give the class an __iter__ that returns iter(...) of a list",
 );
@@ -332,7 +354,7 @@ pub const SHIFT_NEGATIVE: Msg = m("value.negative-shift", "ValueError: negative 
 
 /// `(-8.0) ** 0.5`: CPython answers with a complex number, which p2w has no
 /// type for.
-pub const POW_COMPLEX: Msg = m(
+pub const POW_COMPLEX: Msg = fatal(
     "arith.pow-complex",
     "ValueError: a negative number to a fractional power is a complex number, which isn't supported here",
 );
@@ -367,7 +389,7 @@ pub const TYPE_FILE_TEXT: Msg = m(
 );
 
 /// `d.update([(k, v)])`: CPython takes the pairs.
-pub const TYPE_UPDATE_PAIRS: Msg = m(
+pub const TYPE_UPDATE_PAIRS: Msg = fatal(
     "type.update-pairs",
     "TypeError: update() needs a dict here; a list of pairs isn't supported yet",
 );

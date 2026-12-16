@@ -404,7 +404,7 @@ mod tests {
 
     #[test]
     fn every_runtime_message_has_a_kid_version() {
-        let declared = include_str!("messages.rs").matches("Msg = m(").count();
+        let declared = msg::ALL.len();
         assert_eq!(TABLE.len(), declared);
         let keys: std::collections::HashSet<_> = TABLE.iter().map(|k| k.msg.key).collect();
         assert_eq!(keys.len(), TABLE.len(), "a message is listed twice");

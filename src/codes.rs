@@ -333,6 +333,13 @@ mod tests {
         for m in crate::messages::ALL {
             let entry = lookup(m.key).unwrap_or_else(|| panic!("{} unregistered", m.key));
             assert_eq!(entry.source, Source::Runtime, "{}", m.key);
+            // `except` catches exactly what CPython raises too.
+            assert_eq!(
+                m.catchable,
+                matches!(entry.layer, Layer::Python(_)),
+                "{}",
+                m.key
+            );
             // A Python-layer message must print the exception it claims
             // (alone, when CPython has no message for it: `StopIteration`).
             if let Layer::Python(name) = entry.layer {
