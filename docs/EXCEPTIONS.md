@@ -208,9 +208,8 @@ A callback is a function the host calls: `every`, `on_frame`, `on_click`,
 25. An error in the main program stops it before any timer starts.
 26. A `try` around `every(...)` guards the registration, not the later
     calls.
-27. Whenever an error stops the program, the host stops the robot's motors.
-    This is the host's job, because an error that can't be caught runs no
-    student code.
+27. When an error stops the program, its host makes it safe first, then
+    reports, then decides about restarting: "When a program stops" below.
 
 Today the targets disagree. A board halts at the first error. The IDE
 discards the failure (`let _ = d.call1(...)` in `acornstem-ide/src/runner.rs`)
@@ -219,8 +218,70 @@ every frame. `docs/AUTOMATION.md` had said an error ends only that callback;
 stopping is safer, because the callback may have left its variables half
 changed. A program that should survive an error catches it.
 
-The boards' `robot_stop` is an empty stand-in today, so rule 27 is a
-requirement on the motor driver when it is written.
+## How native carries an error out
+
+The design for step 1 of `try` (2026-12-16, not built).
+
+- **Raising asks one question: is anything catching?** A counter goes up on
+  entering a `try` and down on leaving it. At 0, raising makes the program
+  safe, prints and stops there, as today, and never returns. So a program with
+  no `try`, and any code not running inside one, needs no checks and compiles
+  as it does now. Above 0, raising fills in the current error and returns.
+- **In the runtime, an error is a Rust `Result`.** Each function that can fail
+  returns `Err`, and `?` passes it up. The function that stopped the program
+  is gone, so a place that was missed doesn't compile. That is what makes
+  changing about 150 places safe. What can't be caught (out of memory,
+  whole-number overflow, refusals) still stops the program directly.
+- **At the edge to compiled code**, a failed call returns 0, which is no
+  value's word. A call that returns a raw int or float, or nothing, is checked
+  through the current error instead.
+- **Compiled code checks a call only where an error can come back**: in a
+  `try` body, and in functions that code running in one can reach. On an
+  error it releases what it holds and goes to the handler, or returns 0.
+- **The current error** is in fixed memory, not on the heap.
+
+## When a program stops
+
+An error nothing caught, or one that can't be, ends the program. What happens
+next is its host's decision, never the runtime's, and every host does three
+things in this order:
+
+| Host | 1. Make it safe | 2. Report | 3. Start again? |
+|---|---|---|---|
+| a web page | stop timers and animation | show the message | when the student presses Run |
+| a server or hub | drop the request | log it | yes, a new copy |
+| a robot | motors off | send the message | only when a person presses reset |
+
+- **Safe comes before the message.** The Pico's serial line takes about
+  0.09 ms a character, so a robot would drive on for 9 ms through a hundred
+  letters.
+- **A robot never restarts by itself** (decided 2026-12-16). It could drive
+  off while someone reaches for it. The cost is that a bug nobody catches
+  ends a match.
+- The runtime calls `p2w_host_make_safe`, prints, then calls
+  `p2w_host_stopped`, which never returns. Every host that links the runtime
+  supplies both. A component has nothing to make safe, and its second call is
+  a trap, which is how its own host hears. The browser backend prints and
+  traps, and the IDE is the host.
+- A hardware fault on the Pico, such as the stack running out, goes the same
+  way.
+
+**`try` can't catch everything.** `while True: pass` raises nothing, so no
+handler and no `make_safe` ever runs. Only a timer outside the program can
+end it: a watchdog on a robot (docs/ROBOT.md, "The arbiter"), a fuel or time
+limit on a server. A page has neither today, so such a loop freezes it.
+
+**For `try` on a board to keep its timing:**
+
+- Leaving a function with an error is a check and that function's releases:
+  no search, no tables. How long a release takes depends on the size of what
+  is released, so a large list is the part without a fixed bound.
+- Raising an error takes no memory from the heap. The current error has its
+  own fixed space, so running out of memory can't break error handling, and
+  its text is made only if something prints it.
+- Time spent in `except` and `finally` counts towards a handler's time
+  (docs/TIMING.md). A handler that catches an error and tries again without
+  end is late like any other, and has to be reported as late.
 
 ## Errors from the host: WASI 0.3
 
@@ -292,14 +353,17 @@ file and HTTP error lists are the same in 0.3.3.
 36. An uncaught error in any other export prints its message and traps. This
     is rule 24: a callback's host has nowhere to receive the error.
 37. An error that can't be caught always traps, even where the export has a
-    `result`. After a trap the component can't be entered again, so the host
-    starts a new one.
+    `result`. After a trap nothing in the same `Store` can be entered again,
+    the component's neighbours included, so the host starts a new one.
 
 **Both targets**
 
-38. The Pico has no WASI, so its host modules report failures with the same
-    codes and go through the same tables. Without that, `except
-    TimeoutError` would work in the browser and not on the board.
+38. A board has no WASI, and a page's own functions aren't WASI either, so
+    their host modules report failures with the same codes and go through the
+    same tables. Without that, `except TimeoutError` would work in one place
+    and not another. No host function reports a failure by throwing: one that
+    throws a JavaScript error into the program goes past every `except`
+    (measured in the spike), so the page's glue catches it and returns a code.
 39. `except`, `else` and `finally` bodies, and any `__exit__`, count when
     the compiler works out what a program can reach. A host call made only
     in a handler still appears in `capabilities()`, and still makes its
@@ -309,6 +373,48 @@ Today's code has two gaps. `open()` gets only `-1` from the host, so every
 failure reads as `FileNotFoundError`; it needs a code. And `WitType` in
 `src/component.rs` has no `result`, so every export falls under rule 36
 until one is added with the first 0.3 interface.
+
+## One `try` for a page, a component and a board
+
+The same program runs in three places, built two ways:
+
+| Runs as | Built by | Raising an error | Not caught |
+|---|---|---|---|
+| a page's program | browser backend | throws one Wasm tag | prints, then traps |
+| a component (a page's activity, a server) | native backend, wasm32 | sets the pending error and returns | rule 35 or 36 |
+| a board | native backend, Arm, RISC-V or Xtensa | sets the pending error and returns | motors off, prints, waits for reset |
+
+So that they can't drift apart, only the third column differs:
+
+- **One class table**, in the order that makes a class and everything below
+  it one range. Both backends and the Stepper read it.
+- **One error**: class, message code, values and line ("What an error
+  holds").
+- **One front-end pass** turns `try`, `with`, `else` and `finally` into one
+  small form: a body, the class ranges it catches, and what runs on the way
+  out. A backend has to know only how to raise, how to leave a function with
+  an error, and how to catch one.
+- **One table from a host's error code to a class** (rules 31 and 32), used
+  for a WASI `result`, a page's host function and a board's alike.
+
+### What the standards say
+
+Checked 2026-12-16, so that this doesn't have to change later:
+
+- **Core Wasm:** exception handling is finished and part of Wasm 3.0.
+  `try_table` is the standard form. The older `try` / `catch` instructions are
+  a legacy form some browsers still run, and p2w never emits them.
+- **Component model:** errors cross as `result`; no proposal to let
+  exceptions cross is open. `error-context` is still gated, and is for
+  debugging only: a program may not depend on what it says. So the class of
+  an error must never travel in one.
+- **JavaScript and components:** in the proposed JavaScript interface, an
+  imported function that throws gives an `error` result if it is declared
+  with one, and traps if not. An export's `error` is thrown to JavaScript.
+  Both match rules 29 and 35.
+- **After a trap** the whole `Store` is locked. A later feature, "blast
+  zones", would let a host survive a trap in one part. Rule 37 stays right
+  either way.
 
 ## What the compiler checks
 
@@ -448,5 +554,7 @@ The review left these open, or they change something already written down:
 7. `input()` raises `EOFError` when there is no input left (built: without
    it, asking again until `int(input())` works would never end), and
    `AssertionError` can't be caught.
-8. The `wasi:http` table (rule 32), which has no CPython answer to copy. A
+8. A host makes a stopped program safe before it prints, and a robot waits
+   for a person (2026-12-16).
+9. The `wasi:http` table (rule 32), which has no CPython answer to copy. A
    blocked address stops the program.

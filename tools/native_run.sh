@@ -66,7 +66,12 @@ static void report(void) {
   fprintf(stderr, "P2W_LIVE=%d\n", p2w_live());
   fprintf(stderr, "P2W_ALLOCS=%d\n", p2w_allocs());
 }
-void p2w_putc(unsigned char c) { putchar(c); }
+static long printed = 0, safe_at = -1;
+void p2w_putc(unsigned char c) { putchar(c); printed++; }
+/* A program that stopped on an error: exit 70, or 71 if its message began
+ * before it was made safe. */
+void p2w_host_make_safe(void) { if (safe_at < 0) safe_at = printed; }
+void p2w_host_stopped(void) { exit(safe_at >= 0 && safe_at < printed ? 70 : 71); }
 int p2w_host_seed(void) { return 42; }
 extern int p2w_float(double);
 int p2w_host_read_temperature(void) { return p2w_float(21.0); }
@@ -131,9 +136,9 @@ EOF
 
 # The same shim, flushing every character: for programs that end in an error
 # (run_case_trap), whose output must survive the halt.
-sed 's/void p2w_putc(unsigned char c) { putchar(c); }/void p2w_putc(unsigned char c) { putchar(c); fflush(stdout); }/' \
+sed 's/{ putchar(c); printed++; }/{ putchar(c); fflush(stdout); printed++; }/' \
   "$OUT/putc.c" > "$OUT/putc_flush.c"
-grep -q 'fflush(stdout); }' "$OUT/putc_flush.c" || { echo "FAIL: couldn't make the flushing shim"; exit 1; }
+grep -q 'fflush(stdout); printed++; }' "$OUT/putc_flush.c" || { echo "FAIL: couldn't make the flushing shim"; exit 1; }
 for shim in putc putc_flush; do
   clang -c "$OUT/$shim.c" -o "$OUT/$shim.o" 2>"$OUT/$shim.err" || {
     echo "FAIL: compiling $shim.c"; cat "$OUT/$shim.err"; exit 1; }
@@ -146,8 +151,8 @@ _run_case() {
     echo "FAIL [$name]: emit"; cat "$OUT/$name.err"; return 1; }
   clang -Wno-override-module "$OUT/$name.ll" "$OUT/putc.o" "$LIB" -o "$OUT/$name.exe" \
     2>"$OUT/$name.err" || { echo "FAIL [$name]: build"; cat "$OUT/$name.err"; return 1; }
-  # strip CR: the Windows CRT writes \n as \r\n in text mode. A runtime trap
-  # spin-loops (device behavior), so cap each run — a hang is a bug, not a pass.
+  # strip CR: the Windows CRT writes \n as \r\n in text mode. Cap each run: a
+  # hang is a bug, not a pass.
   local got; got=$(timeout 10 "$OUT/$name.exe" 2>"$OUT/$name.live" | tr -d '\r')
   if [ $? -eq 124 ]; then
     echo "FAIL [$name]: timed out (likely a runtime trap / use-after-free)"
@@ -167,27 +172,30 @@ _run_case() {
   return 0
 }
 
-# Like run_case, for a program that ends in an error. On a board the runtime
-# prints the message and halts (it spins: there is no process to exit), so
-# the run must time out, and everything printed, the message included, must
-# match. It links the flushing shim, so nothing printed is lost in the buffer
-# when the run is stopped. There is nothing to read on stdin. No leak check: a halted program frees nothing.
+# Like run_case, for a program that ends in an error: it must print exactly
+# this, the message included, and stop through the host's hooks, made safe
+# before the message began (exit 70). It links the flushing shim, so a crash
+# can't lose what was printed. There is nothing to read on stdin. No leak
+# check: a stopped program frees nothing.
 _run_case_trap() {
   local name="$1" src="$2" want="$3"
   printf '%b' "$src" | "$EMIT" > "$OUT/$name.ll" 2>"$OUT/$name.err" || {
     echo "FAIL [$name]: emit"; cat "$OUT/$name.err"; return 1; }
   clang -Wno-override-module "$OUT/$name.ll" "$OUT/putc_flush.o" "$LIB" -o "$OUT/$name.exe" \
     2>"$OUT/$name.err" || { echo "FAIL [$name]: build"; cat "$OUT/$name.err"; return 1; }
-  timeout 5 "$OUT/$name.exe" < /dev/null > "$OUT/$name.out" 2>/dev/null
+  timeout 10 "$OUT/$name.exe" < /dev/null > "$OUT/$name.out" 2>/dev/null
   local code=$?
   local got; got=$(tr -d '\r' < "$OUT/$name.out")
-  if [ "$code" -ne 124 ]; then
-    echo "FAIL [$name]: exited ($code) instead of halting on the error"; return 1
-  fi
+  case "$code" in
+    70) ;;
+    71) echo "FAIL [$name]: the message began before the program was made safe"; return 1 ;;
+    124) echo "FAIL [$name]: timed out instead of stopping on the error"; return 1 ;;
+    *) echo "FAIL [$name]: exited ($code) instead of stopping on the error"; return 1 ;;
+  esac
   if [ "$got" != "$(printf '%b' "$want")" ]; then
     echo "FAIL [$name]: got [$got] want [$(printf '%b' "$want")]"; return 1
   fi
-  echo "PASS [$name]  halted on the error"
+  echo "PASS [$name]  stopped on the error"
   return 0
 }
 
@@ -873,17 +881,14 @@ run_case_trap unset_added 'def f(a):\n    if a:\n        s = "a"\n    s += "b"\n
 run_case_trap unset_global 'def f():\n    return g\nprint("start")\nprint(f())\ng = 5\n' 'start\n\nNameError: a variable was used before it was given a value' || fails=$((fails+1))
 run_case_trap unset_method 'class A:\n    def m(self):\n        return g + 1\na = A()\nprint("start")\nprint(a.m())\ng = 5\n' 'start\n\nNameError: a variable was used before it was given a value' || fails=$((fails+1))
 run_case unset_every 'def f(a):\n    if a == 1:\n        x = "one"\n    elif a == 2:\n        x = "two"\n    else:\n        return "none"\n    return x\nprint(f(1), f(2), f(3))\n' 'one two none' || fails=$((fails+1))
-# A missing file traps (FileNotFoundError), and every native trap spin-loops
-# by device-emulation design — this harness has no way to distinguish an
-# expected trap from a hang, so that path is covered at the Rust unit-test
-# level instead (runtime/src/lib.rs's file_open_rejects_an_unstaged_name).
+run_case_trap file_missing 'f = open("no_such_file.txt")\nprint(f.read())\n' "\nFileNotFoundError: can't open 'no_such_file.txt' — it isn't one of this program's available files" || fails=$((fails+1))
 
 # --- string case/strip methods (ASCII-only on every backend, by design —
 # non-ASCII bytes pass through untouched; see runtime/src/lib.rs's
 # str_case_shift) ---
 run_case str_case_strip 's = "  Hello World  "\nprint(s.strip())\nprint(s.lstrip())\nprint(s.rstrip())\nprint("Hello World".upper())\nprint("Hello World".lower())\nprint("hELLO wORLD".capitalize())\nprint("hELLO wORLD".title())\n' 'Hello World\nHello World  \n  Hello World\nHELLO WORLD\nhello world\nHello world\nHello World' || fails=$((fails+1))
 # split()/join() used to hang on native (the generic "unknown method" trap
-# spin-loops, with zero output) — this is the regression guard.
+# then looped, with zero output) — this is the regression guard.
 run_case str_split_join 'print("  a  bb   c  ".split())\nprint("a,,b,".split(","))\nprint(", ".join(["a", "bb", "c"]))\n' "['a', 'bb', 'c']\n['a', '', 'b', '']\na, bb, c" || fails=$((fails+1))
 # find/count/index/startswith/endswith/isdigit/isalpha/zfill/replace — same
 # shape as split/join: used to hang on native (zero output), not error.

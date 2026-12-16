@@ -5482,7 +5482,20 @@ impl core::fmt::Display for FilledNamed<'_> {
     }
 }
 
-/// Print a trap message and halt — the shared tail of every trap flavor.
+// What happens to a program that can't go on is its host's business, never
+// the runtime's: a page shows the message, a server starts a new copy, a robot
+// waits for a person (docs/EXCEPTIONS.md, "When a program stops").
+#[cfg(not(any(test, kani)))]
+unsafe extern "C" {
+    /// Put everything the program controls into its safe state: a robot's
+    /// motors off. Called first, before the message. It must be quick, must
+    /// work whatever state the program is in, and must not run its code.
+    fn p2w_host_make_safe();
+    /// The program is over and its message is printed. Never returns.
+    fn p2w_host_stopped() -> !;
+}
+
+/// Print a trap message and stop — the shared tail of every trap flavor.
 ///
 /// SAY WHAT HAPPENED. This used to discard the message and spin, which
 /// meant every runtime error on the device — all ~100 trap sites — was
@@ -5504,13 +5517,14 @@ fn trap_fmt(_args: core::fmt::Arguments<'_>) -> ! {
                 Ok(())
             }
         }
-        unsafe { p2w_putc(b'\n') };
-        let _ = core::fmt::write(&mut Sink, _args);
-        unsafe { p2w_putc(b'\n') };
-        // Nothing sensible follows a trap: on bare metal there is no process to
-        // exit, so halt. The message has already been flushed to the sink.
-        loop {
-            core::hint::spin_loop();
+        unsafe {
+            // Before a letter is printed: a serial line takes milliseconds,
+            // and a robot would drive on through them.
+            p2w_host_make_safe();
+            p2w_putc(b'\n');
+            let _ = core::fmt::write(&mut Sink, _args);
+            p2w_putc(b'\n');
+            p2w_host_stopped()
         }
     }
 }
@@ -5519,12 +5533,13 @@ fn trap_fmt(_args: core::fmt::Arguments<'_>) -> ! {
 /// the eventual bare-metal device build. (Under `cfg(test)` and `cfg(kani)`
 /// the crate links `std`, which supplies its own handler, so this is
 /// excluded there.) Anything that panics here — a Rust overflow check, say —
-/// is an unrecoverable bug, so we halt like `trap`.
+/// is an unrecoverable bug, so it stops the program like `trap`.
 #[cfg(not(any(test, kani)))]
 #[panic_handler]
 fn panic(_info: &core::panic::PanicInfo) -> ! {
-    loop {
-        core::hint::spin_loop();
+    unsafe {
+        p2w_host_make_safe();
+        p2w_host_stopped()
     }
 }
 

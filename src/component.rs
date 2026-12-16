@@ -716,7 +716,20 @@ fn shim_c(exports: &[WitExport], imports: &[&'static str]) -> String {
          extern int p2w_index(int list, int i);\n\
          extern void p2w_release(int v);\n\
          extern int p2w_live(void);\n\
-         int p2w_getc(void) { return -1; } /* components have no stdin */\n\n\
+         int p2w_getc(void) { return -1; } /* components have no stdin */\n\
+         /* An error ends the component with a trap: its host gets the error and\n\
+            can start a new instance. It controls nothing that must be made safe. */\n\
+         void p2w_host_make_safe(void) { }\n\
+         void p2w_host_stopped(void) { __builtin_trap(); }\n\
+         /* nor files: open() finds nothing. The rest link because the runtime\n\
+            closes a file when it is released. */\n\
+         int p2w_host_file_open(const char* n, int nl, const char* m, int ml) {\n\
+           (void)n; (void)nl; (void)m; (void)ml; return -1;\n\
+         }\n\
+         int p2w_host_file_readline(int h) { (void)h; return p2w_str((const unsigned char*)\"\", 0); }\n\
+         int p2w_host_file_read(int h) { (void)h; return p2w_str((const unsigned char*)\"\", 0); }\n\
+         void p2w_host_file_write(int h, const char* t, int n) { (void)h; (void)t; (void)n; }\n\
+         void p2w_host_file_close(int h) { (void)h; }\n\n\
          /* canonical-ABI guest allocator: a bump over a static page, reset per\n\
             export call (lowered params are consumed into p2w values at entry) */\n\
          static unsigned char cabi_buf[65536];\n\

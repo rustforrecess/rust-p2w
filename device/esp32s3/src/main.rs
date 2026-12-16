@@ -107,12 +107,9 @@ pub extern "C" fn p2w_host_seed() -> i32 {
 /// than carrying on with a made-up number.
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_host_read_temperature() -> i32 {
-    say("
-read_temperature() isn't on the ESP32-S3 board yet
-");
-    loop {
-        core::hint::spin_loop();
-    }
+    p2w_host_make_safe();
+    say("\nread_temperature() isn't on the ESP32-S3 board yet\n");
+    p2w_host_stopped()
 }
 
 /// No file can be open on a board: `open()` itself isn't provided, so a
@@ -135,7 +132,24 @@ pub extern "C" fn p2w_host_file_write(_handle: i32, _text: *const u8, _len: i32)
     no_files()
 }
 fn no_files() -> ! {
+    p2w_host_make_safe();
     say("\nthis board has no files\n");
+    p2w_host_stopped()
+}
+
+// --- a program that can't go on (docs/EXCEPTIONS.md, "When a program stops") --
+
+/// Turn off whatever the program was driving, before any message. Real
+/// motors must be turned off here when they arrive.
+#[unsafe(no_mangle)]
+pub extern "C" fn p2w_host_make_safe() {
+    p2w_robot_stop();
+}
+
+/// Wait for a person to press reset. The board never restarts by itself: a
+/// robot that did could drive off while someone reaches for it.
+#[unsafe(no_mangle)]
+pub extern "C" fn p2w_host_stopped() -> ! {
     loop {
         core::hint::spin_loop();
     }

@@ -59,6 +59,13 @@ on("#open_response_send", "click", open_response_submit)
 EOF
 
 # ---- build all three -------------------------------------------------------
+# An error must stop the component and reach the page, not freeze it.
+cat > target/component/failing.py <<'EOF'
+def failing_pick(n: int) -> int:
+    xs = [10, 20]
+    return xs[n]
+EOF
+bash tools/componentize.sh target/component/failing.py failing pick || fails=$((fails+1))
 bash tools/componentize.sh target/component/poll.py poll bump || fails=$((fails+1))
 bash tools/componentize.sh target/component/draw.py draw dot || fails=$((fails+1))
 bash tools/componentize.sh target/component/open_response.py open_response submit || fails=$((fails+1))
@@ -73,8 +80,27 @@ run_component() {
     echo "FAIL [$name]: jco transpile"; tail -5 "$out/jco.log"; return 1; }
   printf '%s' "$hostjs" > "$out/jco/host.js"
   printf '%s' "$driver" > "$out/jco/driver.mjs"
-  node "$out/jco/driver.mjs" || return 1
+  timeout 30 node "$out/jco/driver.mjs" || {
+    [ $? = 124 ] && echo "FAIL [$name]: still running after 30 s"; return 1; }
 }
+
+run_component failing "$(cat <<'EOF'
+export const printed = [];
+export function p2wPutc(b) { printed.push(b); }
+EOF
+)" "$(cat <<'EOF'
+import { pick } from './failing.component.js';
+import { printed } from './host.js';
+if (pick(1) !== 20) { console.error("FAIL [failing]: pick(1)"); process.exit(1); }
+let why = null;
+try { pick(5); } catch (e) { why = e; }
+const text = Buffer.from(printed).toString().trim();
+if (!(why instanceof WebAssembly.RuntimeError) || text !== "IndexError: list index out of range") {
+  console.error(`FAIL [failing]: ${why} after printing ${JSON.stringify(text)}`); process.exit(1);
+}
+console.log("PASS [failing-exec]  the message was printed and the page got the trap");
+EOF
+)" || fails=$((fails+1))
 
 run_component poll "$(cat <<'EOF'
 export const fields = {};

@@ -46,10 +46,10 @@ cat > "$OUT/putc.c" <<'CEOF'
 #include <stdlib.h>
 extern int p2w_allocs(void);
 static void report(void) { fprintf(stderr, "ALLOCS=%d\n", p2w_allocs()); }
-// Flush per byte: a native trap halts in a spin loop, so a buffered message
-// dies with the killed process and the run looks silent. Same bug that faked
-// a whole run in tests/backend_diff.rs.
+// Flush per byte, so a crash can't take what was printed with it.
 void p2w_putc(unsigned char c) { putchar(c); fflush(stdout); }
+void p2w_host_make_safe(void) { }
+void p2w_host_stopped(void) { exit(70); }
 int p2w_getc(void) { return getchar(); }
 __attribute__((constructor)) static void init(void) { atexit(report); }
 CEOF
@@ -61,9 +61,7 @@ time_exe() {
   for _ in $(seq $n); do
     local s e
     s=$(python -c 'import time;print(int(time.perf_counter()*1000))')
-    # CAP EVERY RUN. A native trap halts in a spin loop (there is no process to
-    # exit on bare metal), so an untimed run of a trapping program never
-    # returns. The first version of this script hung on exactly that.
+    # Cap every run, so a program that never ends can't hang the script.
     timeout 30 "$exe" >/dev/null 2>&1
     if [ $? -eq 124 ]; then echo "TIMEOUT"; return; fi
     e=$(python -c 'import time;print(int(time.perf_counter()*1000))')
