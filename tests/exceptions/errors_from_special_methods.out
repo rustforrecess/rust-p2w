@@ -1,0 +1,6 @@
+ValueError a part can't have size -1
+RuntimeError can't compare an empty part
+ValueError a part can't have size -1
+ZeroDivisionError
+RuntimeError can't compare an empty part
+True 5
