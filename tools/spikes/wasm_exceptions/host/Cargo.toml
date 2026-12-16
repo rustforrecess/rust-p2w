@@ -1,0 +1,10 @@
+[package]
+name = "wasm-exceptions-spike"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+wasmtime = { version = "=50.0.3", default-features = false, features = ["cranelift", "gc", "gc-drc", "gc-null", "runtime"] }
+
+[workspace]

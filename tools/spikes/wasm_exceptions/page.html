@@ -1,0 +1,36 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Wasm exceptions spike</title>
+<pre id="out">running…</pre>
+<script type="module">
+// The same cases as host/src/main.rs, except fuel, which browsers don't have.
+const CASES = [
+  ["no_error", [8], false], ["through_calls", [42, 3], false],
+  ["no_match_goes_outward", [1], false], ["finally_then_outward", [10, 3], false],
+  ["uncaught", [10, 5], true], ["trap_passes", [], true],
+  ["division_trap_passes", [], true], ["deep_recursion_passes", [], true],
+  ["host_failure_passes", [], true],
+];
+const lines = [navigator.userAgent];
+try {
+  let log = [];
+  const env = { print: (n) => log.push(n), host_fails: () => { throw new Error("the host failed"); } };
+  const { instance } = await WebAssembly.instantiateStreaming(fetch("errors.wasm"), { env });
+  for (const [name, prints, stops] of CASES) {
+    log = [];
+    let why = null;
+    try { instance.exports[name](); } catch (e) { why = `${e.name}: ${e.message}`; }
+    const ok = JSON.stringify(log) === JSON.stringify(prints) && (why !== null) === stops;
+    lines.push(`${ok ? "ok  " : "FAIL"} ${name}: [${log}]${why ? ` (${why})` : ""}`);
+  }
+  for (const [name, n] of [["time_plain", 2e7], ["time_try", 2e7], ["time_raise", 2e5]]) {
+    instance.exports[name](1000);
+    const start = performance.now();
+    instance.exports[name](n);
+    lines.push(`${name}: ${((performance.now() - start) * 1e6 / n).toFixed(1)} ns each`);
+  }
+} catch (e) { lines.push(`FAIL ${e.name}: ${e.message}`); }
+const text = lines.join("\n");
+document.getElementById("out").textContent = text;
+await fetch("result", { method: "POST", body: text });
+</script>
