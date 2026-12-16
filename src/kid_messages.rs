@@ -169,6 +169,36 @@ const TABLE: &[Kid] = &[
         "Check what's in the text.",
     ),
     kid(
+        &msg::MATH_DOMAIN,
+        "That number has no answer in this calculation, like the square root of a negative number.",
+        "Check the number first, like `if x >= 0:`.",
+    ),
+    kid(
+        &msg::MATH_RANGE,
+        "The answer is too big for the computer to store.",
+        "Use smaller numbers.",
+    ),
+    kid(
+        &msg::INT_FROM_INFINITY,
+        "This number is infinity, so it can't become a whole number.",
+        "Find out where the number got too big.",
+    ),
+    kid(
+        &msg::INT_FROM_NAN,
+        "This value is nan (\"not a number\"), so it can't become a whole number.",
+        "Find out which calculation gave nan.",
+    ),
+    kid(
+        &msg::SHIFT_NEGATIVE,
+        "You can't shift by a negative amount.",
+        "Use >> to go the other way.",
+    ),
+    kid(
+        &msg::POW_COMPLEX,
+        "A negative number to a fractional power gives a complex number, which isn't supported here.",
+        "Check that the number isn't negative first.",
+    ),
+    kid(
         &msg::INPUT_END,
         "Your program asked for input, but there was nothing left to read.",
         "Give it one line of input for each input() it runs.",

@@ -162,6 +162,17 @@ pub const CODES: &[Code] = &[
     c("type.packed-element", 148, Runtime, P2w),
     c("value.list-remove", 149, Runtime, Python("ValueError")),
     c("input.end", 150, Runtime, Python("EOFError")),
+    c("math.domain", 151, Runtime, Python("ValueError")),
+    c("math.range", 152, Runtime, Python("OverflowError")),
+    c(
+        "value.int-from-infinity",
+        153,
+        Runtime,
+        Python("OverflowError"),
+    ),
+    c("value.int-from-nan", 154, Runtime, Python("ValueError")),
+    c("value.negative-shift", 155, Runtime, Python("ValueError")),
+    c("arith.pow-complex", 156, Runtime, Refusal),
     // --- type-checker codes (201-299) --------------------------------------
     c("type.str-plus-number", 201, TypeCheck, Python("TypeError")),
     c(

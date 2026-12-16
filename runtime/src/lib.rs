@@ -1489,6 +1489,23 @@ fn dict_view_impl(d: Value, which: u32) -> Value {
 /// 1/0, and parses strings (optional surrounding whitespace, optional sign,
 /// decimal digits — CPython's accepted shape). BORROWS `v`; returns owned.
 /// Mirrors the WAT backend's `$py_int` so both backends agree.
+/// A float toward zero as a whole number, as `int()` gives it. Infinity and
+/// nan have none, and one past 32 bits is an overflow like any other whole
+/// number that is.
+fn float_to_int(x: f64) -> i64 {
+    if x.is_nan() {
+        trap(messages::INT_FROM_NAN.text);
+    }
+    if x.is_infinite() {
+        trap(messages::INT_FROM_INFINITY.text);
+    }
+    let n = libm::trunc(x);
+    if n < f64::from(i32::MIN) || n > f64::from(i32::MAX) {
+        trap(messages::INT_OVERFLOW.text);
+    }
+    n as i64
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_int_of(v: Value) -> Value {
     if is_int(v) {
@@ -1501,7 +1518,7 @@ pub extern "C" fn p2w_int_of(v: Value) -> Value {
         return make_int(0);
     }
     if is_float(v) {
-        return make_int(as_f64(v) as i64);
+        return make_int(float_to_int(as_f64(v)));
     }
     if is_heap(v) && obj_tag(v) == T_STR {
         let (mut i, mut j) = (0usize, str_len(v));
@@ -1882,6 +1899,27 @@ pub extern "C" fn p2w_div(a: Value, b: Value) -> Value {
     }
 }
 
+/// `x` to the power `y`, or CPython's error: `no_answer` for a negative number
+/// to a fractional power, `pole` for zero to a negative one. (`**` and
+/// `math.pow` name those differently.)
+fn checked_pow(x: f64, y: f64, no_answer: &messages::Msg, pole: &messages::Msg) -> f64 {
+    let r = crmath::cr_pow(x, y);
+    if r.is_nan() && !x.is_nan() && !y.is_nan() {
+        trap(no_answer.text);
+    }
+    if r.is_infinite() && x.is_finite() && y.is_finite() {
+        trap(
+            if x == 0.0 {
+                pole
+            } else {
+                &messages::MATH_RANGE
+            }
+            .text,
+        );
+    }
+    r
+}
+
 /// Power (`**`): `int ** non-negative int` stays an exact int; everything else
 /// (float operand, or negative exponent like `2 ** -1 == 0.5`) is float.
 #[unsafe(no_mangle)]
@@ -1894,14 +1932,29 @@ pub extern "C" fn p2w_pow(a: Value, b: Value) -> Value {
         && let (Some(base), Some(exp)) = (num(a), num(b))
         && exp >= 0
     {
+        // 0, 1 and -1 never grow, so they need no loop; any other base
+        // overflows within 31 steps.
+        let steps = if (-1..=1).contains(&base) && exp > 2 {
+            2 - (exp & 1)
+        } else {
+            exp
+        };
         let mut acc: i64 = 1;
-        for _ in 0..exp {
+        for _ in 0..steps {
             acc *= base;
+            if i32::try_from(acc).is_err() {
+                p2w_overflow();
+            }
         }
         return make_int(acc);
     }
     match (fnum(a), fnum(b)) {
-        (Some(x), Some(y)) => float_alloc(crmath::cr_pow(x, y)),
+        (Some(x), Some(y)) => float_alloc(checked_pow(
+            x,
+            y,
+            &messages::POW_COMPLEX,
+            &messages::ZERO_DIVISION,
+        )),
         _ => trap_num2(a, b),
     }
 }
@@ -3182,7 +3235,7 @@ pub extern "C" fn p2w_abs(v: Value) -> Value {
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_round1(v: Value) -> Value {
     match fnum(v) {
-        Some(x) => make_int(libm::rint(x) as i64),
+        Some(x) => make_int(float_to_int(libm::rint(x))),
         None => trap("round() needs a number"),
     }
 }
@@ -3672,22 +3725,30 @@ pub extern "C" fn p2w_bxor(a: Value, b: Value) -> Value {
     }
 }
 
-/// `a << b` — integer left shift. Machine-word: the count is masked mod 32,
-/// matching the browser's `i32.shl` and viper. Ints only.
+/// `a << b` — integer left shift. Past 32 bits it is an overflow, as in any
+/// other whole-number arithmetic. Ints only.
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_shl(a: Value, b: Value) -> Value {
     match (num(a), num(b)) {
-        (Some(x), Some(y)) => make_int(x.wrapping_shl(y as u32)),
+        (Some(_), Some(n)) if n < 0 => trap(messages::SHIFT_NEGATIVE.text),
+        (Some(0), Some(_)) => make_int(0),
+        (Some(x), Some(n)) => {
+            if n > 31 || i32::try_from(x << n).is_err() {
+                p2w_overflow();
+            }
+            make_int(x << n)
+        }
         _ => trap_num2(a, b),
     }
 }
 
-/// `a >> b` — integer arithmetic (sign-preserving) right shift; count masked
-/// mod 32. Ints only.
+/// `a >> b` — integer arithmetic (sign-preserving) right shift. Shifting by 31
+/// or more leaves only the sign. Ints only.
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_shr(a: Value, b: Value) -> Value {
     match (num(a), num(b)) {
-        (Some(x), Some(y)) => make_int(x.wrapping_shr(y as u32)),
+        (Some(_), Some(n)) if n < 0 => trap(messages::SHIFT_NEGATIVE.text),
+        (Some(x), Some(n)) => make_int(x >> n.min(31)),
         _ => trap_num2(a, b),
     }
 }
@@ -4957,21 +5018,45 @@ fn math1(v: Value, f: fn(f64) -> f64) -> Value {
     }
 }
 
+/// `math1` with CPython's errors: nan from a number is a domain error, and
+/// infinity from a finite one is past the range, or at a `pole` (log(0)) a
+/// domain error.
+fn math1_checked(v: Value, f: fn(f64) -> f64, pole: bool) -> Value {
+    let Some(x) = fnum(v) else {
+        trap_msg(&messages::TYPE_EXPECTED_NUMBER, type_label(v))
+    };
+    let r = f(x);
+    if r.is_nan() && !x.is_nan() {
+        trap(messages::MATH_DOMAIN.text);
+    }
+    if r.is_infinite() && x.is_finite() {
+        trap(
+            if pole {
+                &messages::MATH_DOMAIN
+            } else {
+                &messages::MATH_RANGE
+            }
+            .text,
+        );
+    }
+    float_alloc(r)
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_math_exp(v: Value) -> Value {
-    math1(v, crmath::cr_exp)
+    math1_checked(v, crmath::cr_exp, false)
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_math_log(v: Value) -> Value {
-    math1(v, crmath::cr_log)
+    math1_checked(v, crmath::cr_log, true)
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_math_log2(v: Value) -> Value {
-    math1(v, crmath::cr_log2)
+    math1_checked(v, crmath::cr_log2, true)
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_math_log10(v: Value) -> Value {
-    math1(v, crmath::cr_log10)
+    math1_checked(v, crmath::cr_log10, true)
 }
 fn math_test(v: Value, f: fn(f64) -> bool) -> Value {
     match fnum(v) {
@@ -4993,7 +5078,7 @@ pub extern "C" fn p2w_math_isnan(v: Value) -> Value {
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_math_sqrt(v: Value) -> Value {
-    math1(v, libm::sqrt)
+    math1_checked(v, libm::sqrt, false)
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_math_fabs(v: Value) -> Value {
@@ -5002,23 +5087,23 @@ pub extern "C" fn p2w_math_fabs(v: Value) -> Value {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_math_sin(v: Value) -> Value {
-    math1(v, crmath::cr_sin)
+    math1_checked(v, crmath::cr_sin, false)
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_math_cos(v: Value) -> Value {
-    math1(v, crmath::cr_cos)
+    math1_checked(v, crmath::cr_cos, false)
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_math_tan(v: Value) -> Value {
-    math1(v, crmath::cr_tan)
+    math1_checked(v, crmath::cr_tan, false)
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_math_asin(v: Value) -> Value {
-    math1(v, crmath::cr_asin)
+    math1_checked(v, crmath::cr_asin, false)
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_math_acos(v: Value) -> Value {
-    math1(v, crmath::cr_acos)
+    math1_checked(v, crmath::cr_acos, false)
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_math_atan(v: Value) -> Value {
@@ -5043,15 +5128,10 @@ pub extern "C" fn p2w_math_degrees(v: Value) -> Value {
 }
 
 /// `math.floor`/`.ceil`/`.trunc` — CPython returns an `int`, not a float
-/// (unlike `fabs`/`sqrt`/etc). `f(x) as i32` is a direct, SATURATING f64->i32
-/// cast (Rust's defined `as` semantics: out-of-range clamps to i32::MIN/MAX,
-/// NaN -> 0) — the same thing WASM's `i32.trunc_sat_f64_s` does, applied to
-/// the SAME width; widening through `i64` first (as `make_int` expects)
-/// without this would wrap instead of saturate on an extreme input and
-/// disagree with the WASM backend.
+/// (unlike `fabs`/`sqrt`/etc).
 fn math1_to_int(v: Value, f: fn(f64) -> f64) -> Value {
     match fnum(v) {
-        Some(x) => make_int(f(x) as i32 as i64),
+        Some(x) => make_int(float_to_int(f(x))),
         None => trap_msg(&messages::TYPE_EXPECTED_NUMBER, type_label(v)),
     }
 }
@@ -5072,7 +5152,12 @@ pub extern "C" fn p2w_math_trunc(v: Value) -> Value {
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_math_pow(a: Value, b: Value) -> Value {
     match (fnum(a), fnum(b)) {
-        (Some(x), Some(y)) => float_alloc(crmath::cr_pow(x, y)),
+        (Some(x), Some(y)) => float_alloc(checked_pow(
+            x,
+            y,
+            &messages::MATH_DOMAIN,
+            &messages::MATH_DOMAIN,
+        )),
         _ => trap_num2(a, b),
     }
 }

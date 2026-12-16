@@ -1341,7 +1341,7 @@ impl Stepper {
             ("str", [v]) => Ok(Value::Str(v.py_str())),
             ("int", [v]) => match v {
                 Value::Int(n) => Ok(Value::Int(*n)),
-                Value::Float(f) => Ok(Value::Int(*f as i64)),
+                Value::Float(f) => float_to_int(*f),
                 Value::Bool(b) => Ok(Value::Int(if *b { 1 } else { 0 })),
                 Value::Str(s) => parse_int_str(s),
                 _ => Err(expected_number(v)),
@@ -1933,12 +1933,12 @@ fn arith(op: BinOp, l: &Value, r: &Value) -> Result<Value, String> {
             Ok(num_result(x - (x / y).floor() * y, ints))
         }
         BinOp::Pow => {
-            let p = crate::crmath::cr_pow(x, y);
+            use crate::messages::{POW_COMPLEX, ZERO_DIVISION};
             // int ** non-negative int stays int.
             if ints && y >= 0.0 {
-                Ok(Value::Int(p as i64))
+                int_result(crate::crmath::cr_pow(x, y), true)
             } else {
-                Ok(Value::Float(p))
+                checked_pow(x, y, &POW_COMPLEX, &ZERO_DIVISION).map(Value::Float)
             }
         }
         _ => unreachable!(),
@@ -1962,6 +1962,41 @@ fn int_result(v: f64, ints: bool) -> Result<Value, String> {
         return Err(crate::messages::INT_OVERFLOW.text.to_string());
     }
     Ok(num_result(v, ints))
+}
+
+/// A float toward zero as a whole number, as `int()` gives it: the compiled
+/// backends' `$f_to_i` and `float_to_int`.
+fn float_to_int(x: f64) -> Result<Value, String> {
+    if x.is_nan() {
+        return Err(crate::messages::INT_FROM_NAN.text.into());
+    }
+    if x.is_infinite() {
+        return Err(crate::messages::INT_FROM_INFINITY.text.into());
+    }
+    int_result(x.trunc(), true)
+}
+
+/// `x` to the power `y`, or CPython's error: `no_answer` for a negative number
+/// to a fractional power, `pole` for zero to a negative one.
+fn checked_pow(
+    x: f64,
+    y: f64,
+    no_answer: &crate::messages::Msg,
+    pole: &crate::messages::Msg,
+) -> Result<f64, String> {
+    let r = crate::crmath::cr_pow(x, y);
+    if r.is_nan() && !x.is_nan() && !y.is_nan() {
+        return Err(no_answer.text.into());
+    }
+    if r.is_infinite() && x.is_finite() && y.is_finite() {
+        let m = if x == 0.0 {
+            pole
+        } else {
+            &crate::messages::MATH_RANGE
+        };
+        return Err(m.text.into());
+    }
+    Ok(r)
 }
 
 /// `int(<str>)` with the value model's range: a number outside i32 is an
@@ -5227,7 +5262,10 @@ fn math_call(func: &str, args: &[Value]) -> Result<Value, String> {
         let x = as_num(a).ok_or_else(|| format!("math.{func}() needs numbers"))?;
         let y = as_num(b).ok_or_else(|| format!("math.{func}() needs numbers"))?;
         return Ok(Value::Float(match func {
-            "pow" => crate::crmath::cr_pow(x, y),
+            "pow" => {
+                let domain = &crate::messages::MATH_DOMAIN;
+                checked_pow(x, y, domain, domain)?
+            }
             "atan2" => crate::crmath::cr_atan2(x, y),
             _ => crate::crmath::cr_hypot(x, y),
         }));
@@ -5236,7 +5274,7 @@ fn math_call(func: &str, args: &[Value]) -> Result<Value, String> {
         return Err(format!("math.{func}() takes one argument"));
     };
     let x = as_num(arg).ok_or_else(|| format!("math.{func}() needs a number"))?;
-    Ok(match func {
+    let r = match func {
         "sqrt" => Value::Float(x.sqrt()),
         "exp" => Value::Float(crate::crmath::cr_exp(x)),
         "log" => Value::Float(crate::crmath::cr_log(x)),
@@ -5252,14 +5290,34 @@ fn math_call(func: &str, args: &[Value]) -> Result<Value, String> {
         "tanh" => Value::Float(crate::crmath::cr_tanh(x)),
         "radians" => Value::Float(x * crate::codegen::RAD_PER_DEG),
         "degrees" => Value::Float(x * crate::codegen::DEG_PER_RAD),
-        "floor" => Value::Int(x.floor() as i64),
-        "ceil" => Value::Int(x.ceil() as i64),
-        "trunc" => Value::Int(x.trunc() as i64),
+        "floor" => float_to_int(x.floor())?,
+        "ceil" => float_to_int(x.ceil())?,
+        "trunc" => float_to_int(x.trunc())?,
         "isfinite" => Value::Bool(x.is_finite()),
         "isinf" => Value::Bool(x.is_infinite()),
         "isnan" => Value::Bool(x.is_nan()),
         _ => return Err(format!("math has no function '{func}'")),
-    })
+    };
+    // CPython's rule for a function with no answer, or one too large: nan from
+    // a number, or infinity from a finite one (at log's pole, 0, also "no
+    // answer"). degrees() of a huge number is infinity there too.
+    if let Value::Float(v) = r
+        && !matches!(func, "degrees" | "radians")
+    {
+        if v.is_nan() && !x.is_nan() {
+            return Err(crate::messages::MATH_DOMAIN.text.into());
+        }
+        if v.is_infinite() && x.is_finite() {
+            let pole = func.starts_with("log");
+            let m = if pole {
+                &crate::messages::MATH_DOMAIN
+            } else {
+                &crate::messages::MATH_RANGE
+            };
+            return Err(m.text.into());
+        }
+    }
+    Ok(r)
 }
 
 /// `import name1, name2, …` — `math` and `random` exist in the subset
@@ -5548,7 +5606,7 @@ fn format_value(v: &Value, spec: &str) -> Result<Value, String> {
 fn round_value(v: &Value, ndigits: Option<i64>) -> Result<Value, String> {
     let x = as_num(v).ok_or_else(|| format!("round() needs a number, not {}", type_name(v)))?;
     match ndigits {
-        None => Ok(Value::Int(x.round_ties_even() as i64)),
+        None => float_to_int(x.round_ties_even()),
         // The float's exact value, rounded (decimal.rs): the same code as the
         // browser's host and the board, so 2.675 rounds to 2.67 here too.
         Some(nd) => crate::decimal::round(x, nd)
@@ -5651,15 +5709,14 @@ fn int_shift(op: BinOp, l: &Value, r: &Value) -> Result<Value, String> {
     match (as_int(l), as_int(r)) {
         (Some(x), Some(y)) => {
             if y < 0 {
-                return Err("negative shift count".to_string());
+                return Err(crate::messages::SHIFT_NEGATIVE.text.into());
             }
-            let sh = y as u32;
-            let z = match op {
-                BinOp::Shl => x.wrapping_shl(sh),
-                BinOp::Shr => x.wrapping_shr(sh),
-                _ => unreachable!(),
-            };
-            Ok(Value::Int(z))
+            match op {
+                BinOp::Shr => Ok(Value::Int(x >> y.min(31))),
+                _ if x == 0 => Ok(Value::Int(0)),
+                _ if y > 31 => Err(crate::messages::INT_OVERFLOW.text.into()),
+                _ => int_result((x << y) as f64, true),
+            }
         }
         _ => Err(expected_number_bin(op, l, r)),
     }
@@ -6135,7 +6192,7 @@ fn call_builtin(name: &str, args: &[Value]) -> Result<Value, String> {
         ("str", [v]) => Ok(Value::Str(v.py_str())),
         ("int", [v]) => match v {
             Value::Int(n) => Ok(Value::Int(*n)),
-            Value::Float(f) => Ok(Value::Int(*f as i64)),
+            Value::Float(f) => float_to_int(*f),
             Value::Bool(b) => Ok(Value::Int(if *b { 1 } else { 0 })),
             Value::Str(s) => parse_int_str(s),
             _ => Err(expected_number(v)),

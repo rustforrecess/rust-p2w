@@ -3076,6 +3076,7 @@ fn control_flow_probes_match_in_the_stepper() {
             "Augmented assignment works out its target once",
             "Loop variables",
             "Variables with no value yet",
+            "Numbers with no answer",
         ]
         .contains(&g.title)
         {
@@ -3092,17 +3093,16 @@ fn control_flow_probes_match_in_the_stepper() {
                 vm.step();
             }
             if stops {
-                // The Stepper says it in CPython's words, with the name.
                 let rust_p2w::Status::Error { message, .. } = vm.status() else {
                     panic!("{}: should stop with an error", p.shown);
                 };
-                assert!(
-                    message.contains("is not associated with a value")
-                        || message.contains("is not defined"),
-                    "{}: {message}",
-                    p.shown
-                );
-                let before = want.rsplit_once("NameError").expect("a NameError").0;
+                let last = want.trim_end().lines().last().expect("a message");
+                // The Stepper names an unset variable, in CPython's words.
+                let unset = last.starts_with("NameError")
+                    && (message.contains("is not associated with a value")
+                        || message.contains("is not defined"));
+                assert!(unset || message == last, "{}: {message}", p.shown);
+                let before = want.trim_end().strip_suffix(last).expect("ends in it");
                 assert_eq!(vm.output().trim_end(), before.trim_end(), "{}", p.shown);
             } else {
                 assert_eq!(*vm.status(), rust_p2w::Status::Finished, "{}", p.shown);
@@ -3111,7 +3111,7 @@ fn control_flow_probes_match_in_the_stepper() {
             ran += 1;
         }
     }
-    assert_eq!(ran, 25);
+    assert_eq!(ran, 42);
 }
 
 /// The parser stores parts of `with` and `+=` under names no program can

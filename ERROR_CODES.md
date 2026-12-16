@@ -75,6 +75,12 @@ The **layer** says how a diagnostic relates to CPython, which is what makes code
 | 148 | `type.packed-element` | p2w only | `TypeError: this list was declared {ann}, but the item read here is a '{type}'` |
 | 149 | `value.list-remove` | `ValueError` (as CPython) | `ValueError: list.remove(x): x not in list` |
 | 150 | `input.end` | `EOFError` (as CPython) | `EOFError: EOF when reading a line` |
+| 151 | `math.domain` | `ValueError` (as CPython) | `ValueError: math domain error` |
+| 152 | `math.range` | `OverflowError` (as CPython) | `OverflowError: math range error` |
+| 153 | `value.int-from-infinity` | `OverflowError` (as CPython) | `OverflowError: cannot convert float infinity to integer` |
+| 154 | `value.int-from-nan` | `ValueError` (as CPython) | `ValueError: cannot convert float NaN to integer` |
+| 155 | `value.negative-shift` | `ValueError` (as CPython) | `ValueError: negative shift count` |
+| 156 | `arith.pow-complex` | subset refusal (CPython accepts) | `ValueError: a negative number to a fractional power is a complex number, which isn't supported here` |
 
 ## Type-checker codes (`src/check.rs`)
 

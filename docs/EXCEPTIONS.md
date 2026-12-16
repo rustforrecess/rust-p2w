@@ -91,7 +91,7 @@ CPython's (measured).
 |---|---|---|
 | `Python` | yes, as the class in the table | CPython raises it too |
 | p2w only: `arith.int-overflow`, `iter.needs-exceptions`, `type.packed-element` | no | CPython runs these programs without an error |
-| subset refusal: `type.str-unsupported`, `type.method-as-value`, `type.pow-fractional` | no | CPython runs these too |
+| subset refusal: `type.str-unsupported`, `type.method-as-value`, `type.pow-fractional`, `arith.pow-complex` | no | CPython runs these too |
 | internal | no | a bug in p2w |
 | an address outside the program's allow-list | no | CPython has no allow-list, and trying again never helps (rule 32) |
 | out of memory, calls nested too deep, out of fuel, the Stop button | no | the program can't be relied on to continue |
@@ -375,13 +375,6 @@ never run. That is a different meaning, not a missing feature. Measured:
 
 | Program | CPython | Browser | Native |
 |---|---|---|---|
-| `0 ** -1` | `ZeroDivisionError` | `ZeroDivisionError` | `inf` |
-| `math.sqrt(-1.0)` | `ValueError` | `nan` | `nan` |
-| `math.log(0.0)` | `ValueError` | `-inf` | `-inf` |
-| `math.exp(1000.0)`, `10.0 ** 400` | `OverflowError` | `inf` | `inf` |
-| `int()` of infinity | `OverflowError` | `2147483647` | `-1` |
-| `int()` of nan | `ValueError` | `0` | `0` |
-| `1 << -1` | `ValueError` | `-2147483648` | `0` |
 | `d[[2]] = 1` | `TypeError` | accepted | accepted |
 | `"ab".split("")` | `ValueError` | `['ab']` | `['ab']` |
 | a dict that grows while looped over | `RuntimeError` | carries on | carries on |

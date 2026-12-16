@@ -285,9 +285,9 @@ semantics and leak-freedom are oracle-gated). Differences:
   ...` for functions and constants (`from math import pi` binds a float
   where the import runs, as in CPython). A variable named `math` or `random`
   shadows the module, like CPython.
-  **Known gap:** outside a function's domain (`math.asin(2.0)`,
-  `math.log(-1.0)`, `math.sqrt(-1.0)`) CPython raises `ValueError: math
-  domain error`; p2w returns `nan`. The transcendentals are correctly
+  Outside a function's domain (`math.asin(2.0)`, `math.log(-1.0)`,
+  `math.sqrt(-1.0)`) it is `ValueError: math domain error`, as in CPython
+  before 3.14 (which names the input instead). The transcendentals are correctly
   rounded and come from one source, the CORE-MATH port
   (src/crmath_core.rs), on WASM, native and in the debugger, so all three
   agree to the last bit. CPython uses its platform's maths library, so a

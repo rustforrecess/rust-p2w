@@ -255,6 +255,33 @@ def _apply(x, y, op):
         return x * y
     if op == "/":
         return x / y
+    return _power(x, y)
+
+
+# NumPy answers nan or inf where Python's own math raises an error, so the
+# cases Python refuses are answered here first.
+
+_INF = 1e308 * 10.0
+_NAN = _INF - _INF
+
+
+def _power(x, y):
+    if not (isinstance(x, float) or isinstance(y, float)):
+        return x ** y
+    x = float(x)
+    y = float(y)
+    if x == 0.0 and y < 0.0:
+        return _INF
+    if x < 0.0 and math.isfinite(x) and math.isfinite(y) and y % 1.0 != 0.0:
+        return _NAN
+    if x == 0.0 or not math.isfinite(x) or not math.isfinite(y):
+        return x ** y
+    # Past the largest float: log gives the size of the answer.
+    size = y * math.log(math.fabs(x))
+    if size > 709.7827:
+        half = math.fabs(x) ** (y / 2.0) if size < 1400.0 else _INF
+        if not math.isfinite(half * half):
+            return -_INF if x < 0.0 and y % 2.0 == 1.0 else _INF
     return x ** y
 
 
@@ -410,14 +437,19 @@ def copy(a):
 
 def _math(v, f):
     if f == "sqrt":
-        return math.sqrt(v)
+        return _NAN if v < 0 else math.sqrt(v)
     if f == "sin":
-        return math.sin(v)
+        return math.sin(v) if math.isfinite(v) else _NAN
     if f == "cos":
-        return math.cos(v)
+        return math.cos(v) if math.isfinite(v) else _NAN
     if f == "exp":
+        # The largest float whose exp is a float.
+        if v > 709.782712893384 and math.isfinite(v):
+            return _INF
         return math.exp(v)
-    return math.log(v)
+    if v == 0:
+        return -_INF
+    return _NAN if v < 0 else math.log(v)
 
 
 def _each(a, f):
@@ -700,7 +732,7 @@ class _Linalg:
             if d == 0.0:
                 return 0.0
             logdet = logdet + math.log(d)
-        return sign * math.exp(logdet)
+        return sign * _math(logdet, "exp")
 
     def solve(self, a, b):
         lu, order, swaps = _lu(a)
@@ -733,6 +765,10 @@ linalg = _Linalg()
 
 # Printing, to NumPy's rules: every item formatted alike, padded to one
 # width, lines wrapped at 75 characters.
+
+def _not_finite(v):
+    return "nan" if v != v else ("inf" if v > 0 else "-inf")
+
 
 def _float_words(xs):
     finite = []
@@ -780,12 +816,17 @@ def _float_words(xs):
             wr = len(rights[k])
         if len(tails[k]) > wt:
             wt = len(tails[k])
+    # nan and inf take the whole width of a number, and widen it if need be.
+    for v in xs:
+        if not math.isfinite(v):
+            need = len(_not_finite(v)) - wr - wt - 1
+            if need > wl:
+                wl = need
     words = []
     for k in range(len(xs)):
         v = xs[k]
         if not math.isfinite(v):
-            word = "nan" if v != v else ("inf" if v > 0 else "-inf")
-            words.append(word.rjust(wl + wr + wt + 1))
+            words.append(_not_finite(v).rjust(wl + wr + wt + 1))
             continue
         tail = tails[k]
         if exp_form and len(tail) < wt:

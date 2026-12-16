@@ -311,6 +311,35 @@ pub const TYPE_FILL_CHAR: Msg = m(
 /// CPython's words.
 pub const TYPE_STRIP_ARG: Msg = m("type.strip-arg", "TypeError: strip arg must be None or str");
 
+/// A `math` function given a number it has no answer for (`math.sqrt(-1.0)`,
+/// `math.log(0.0)`). CPython's words before 3.14, which names the input.
+pub const MATH_DOMAIN: Msg = m("math.domain", "ValueError: math domain error");
+
+/// A `math` function or a float `**` whose answer is past the largest float.
+pub const MATH_RANGE: Msg = m("math.range", "OverflowError: math range error");
+
+/// `int()`, `round()`, `math.floor()`... of an infinite float: CPython's words.
+pub const INT_FROM_INFINITY: Msg = m(
+    "value.int-from-infinity",
+    "OverflowError: cannot convert float infinity to integer",
+);
+
+/// The same of a float that is not a number: CPython's words.
+pub const INT_FROM_NAN: Msg = m(
+    "value.int-from-nan",
+    "ValueError: cannot convert float NaN to integer",
+);
+
+/// `x << n` or `x >> n` with `n` below 0: CPython's words.
+pub const SHIFT_NEGATIVE: Msg = m("value.negative-shift", "ValueError: negative shift count");
+
+/// `(-8.0) ** 0.5`: CPython answers with a complex number, which p2w has no
+/// type for.
+pub const POW_COMPLEX: Msg = m(
+    "arith.pow-complex",
+    "ValueError: a negative number to a fractional power is a complex number, which isn't supported here",
+);
+
 /// Every message above, in order: the registry (`codes.rs`) and its tests
 /// check each is registered with a stable number.
 pub const ALL: &[&Msg] = &[
@@ -364,4 +393,10 @@ pub const ALL: &[&Msg] = &[
     &TYPE_FILL_CHAR,
     &TYPE_STRIP_ARG,
     &INPUT_END,
+    &MATH_DOMAIN,
+    &MATH_RANGE,
+    &INT_FROM_INFINITY,
+    &INT_FROM_NAN,
+    &SHIFT_NEGATIVE,
+    &POW_COMPLEX,
 ];

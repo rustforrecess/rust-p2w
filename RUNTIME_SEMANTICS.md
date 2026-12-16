@@ -234,7 +234,7 @@ A method's last parameters may have defaults, as in CPython: `Sensor('ir')` fill
 
 ## Trigonometry
 
-sin/cos/tan/asin/acos/atan/atan2/hypot/tanh, correctly rounded, from the same CORE-MATH port as exp/log (bit-identical on WASM, native and the Stepper); radians/degrees are CPython's own one multiply by pi/180. Robots need these for heading and distance to x/y, the bearing to a target, and latitude/longitude to metres. `from math import pi` binds a float where the import runs, as in CPython. Known gap: outside a function's domain (asin(2.0), log(-1.0)) CPython raises ValueError; p2w returns nan.
+sin/cos/tan/asin/acos/atan/atan2/hypot/tanh, correctly rounded, from the same CORE-MATH port as exp/log (bit-identical on WASM, native and the Stepper); radians/degrees are CPython's own one multiply by pi/180. Robots need these for heading and distance to x/y, the bearing to a target, and latitude/longitude to metres. `from math import pi` binds a float where the import runs, as in CPython. Outside a function's domain see "Numbers with no answer".
 
 | program | where | result |
 |---|---|---|
@@ -572,3 +572,27 @@ Reading one is a NameError wherever it happens, even when the value is only pass
 | `a global read too early` | trap | `start ⏎  ⏎ NameError: a variable was used before it was given a value` |
 | `a global read too early by a method` | trap | `start ⏎  ⏎ NameError: a variable was used before it was given a value` |
 | `every branch sets it` | value | `one two none` |
+
+## Numbers with no answer
+
+CPython's errors, not nan or a wrapped number: a math function asked for an answer it doesn't have, a float with no whole number, a shift by a negative amount. A whole number past 32 bits is an overflow however it was made. nan and infinity that go in still come out. Float powers are correctly rounded on every surface.
+
+| program | where | result |
+|---|---|---|
+| `float powers, to the last digit` | value | `6.002500000000001 148760548.7272944 0.06799887801851268 ⏎ 171.60999999999999 2.9019986680524635e+23 0.00044482185107275467 ⏎ 96.23610000000001 6.68419567367…` |
+| `0, 1 and -1 to a huge power` | value | `1 -1 1 0` |
+| `inf and nan pass through` | value | `inf 0.0 inf nan inf inf` |
+| `shifts` | value | `1073741824 -2147483648 0 0 -1` |
+| `math.sqrt(-1.0)` | trap | `ValueError: math domain error` |
+| `math.log(0)` | trap | `ValueError: math domain error` |
+| `math.asin(2)` | trap | `ValueError: math domain error` |
+| `math.exp(1000)` | trap | `OverflowError: math range error` |
+| `math.pow(0, -1)` | trap | `ValueError: math domain error` |
+| `0 ** -1` | trap | `ZeroDivisionError: division by zero` |
+| `2 ** 31` | trap | `OverflowError: this calculation went outside the range of whole numbers we can store (-2147483648 to 2147483647)` |
+| `int(inf)` | trap | `OverflowError: cannot convert float infinity to integer` |
+| `round(nan)` | trap | `ValueError: cannot convert float NaN to integer` |
+| `int(3e9)` | trap | `OverflowError: this calculation went outside the range of whole numbers we can store (-2147483648 to 2147483647)` |
+| `1 << 31` | trap | `OverflowError: this calculation went outside the range of whole numbers we can store (-2147483648 to 2147483647)` |
+| `1 << -1` | trap | `ValueError: negative shift count` |
+| `(-8.0) ** 0.5` | trap | `ValueError: a negative number to a fractional power is a complex number, which isn't supported here` |

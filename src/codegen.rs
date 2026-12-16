@@ -1195,10 +1195,16 @@ fn raise_helpers() -> Vec<Func> {
 
     // $raise_pop_empty / $raise_pop_range / $raise_pop_empty_set /
     // $raise_list_remove: the wording CPython uses for `pop` and `remove`,
-    // which it keeps apart from subscript errors. $raise_input_end: input()
-    // with nothing left to read.
+    // which it keeps apart from subscript errors. The rest are messages with
+    // nothing to fill in.
     for (fname, msg) in [
         ("$raise_input_end", &crate::messages::INPUT_END),
+        ("$raise_math_domain", &crate::messages::MATH_DOMAIN),
+        ("$raise_math_range", &crate::messages::MATH_RANGE),
+        ("$raise_int_inf", &crate::messages::INT_FROM_INFINITY),
+        ("$raise_int_nan", &crate::messages::INT_FROM_NAN),
+        ("$raise_shift_neg", &crate::messages::SHIFT_NEGATIVE),
+        ("$raise_pow_complex", &crate::messages::POW_COMPLEX),
         ("$raise_list_remove", &crate::messages::VALUE_LIST_REMOVE),
         ("$raise_pop_empty", &crate::messages::INDEX_POP_EMPTY),
         ("$raise_pop_range", &crate::messages::INDEX_POP_RANGE),
@@ -1322,6 +1328,58 @@ fn raise_helpers() -> Vec<Func> {
     b.push("(i32.wrap_i64 (local.get $r))");
     fs.push(Func {
         signature: "(func $ck32 (param $r i64) (result i32)".into(),
+        locals: vec![],
+        body: b,
+    });
+
+    // $f_to_i: a float toward zero as a whole number, as int() gives it.
+    // Infinity and nan have none, and one past 32 bits is an overflow like
+    // any other whole number that is.
+    let mut b = Body::new();
+    b.push("(if (f64.ne (local.get $x) (local.get $x)) (then (call $raise_int_nan)))");
+    b.push("(if (f64.eq (f64.abs (local.get $x)) (f64.const inf)) (then (call $raise_int_inf)))");
+    b.push("(local.set $x (f64.trunc (local.get $x)))");
+    b.push("(if (i32.or (f64.lt (local.get $x) (f64.const -2147483648)) (f64.gt (local.get $x) (f64.const 2147483647))) (then (call $raise_overflow)))");
+    b.push("(i32.trunc_f64_s (local.get $x))");
+    fs.push(Func {
+        signature: "(func $f_to_i (param $x f64) (result i32)".into(),
+        locals: vec![],
+        body: b,
+    });
+
+    // $math_ck: `r`, a math function's answer for `x`, or the error CPython
+    // raises: nan from a number is a domain error, and infinity from a finite
+    // one is past the range, or at a pole (log(0)) a domain error.
+    let mut b = Body::new();
+    b.push("(if (i32.and (f64.ne (local.get $r) (local.get $r)) (f64.eq (local.get $x) (local.get $x))) (then (call $raise_math_domain)))");
+    b.push("(if (i32.and (f64.eq (f64.abs (local.get $r)) (f64.const inf)) (f64.lt (f64.abs (local.get $x)) (f64.const inf)))");
+    b.push_in(
+        1,
+        "(then (if (local.get $pole) (then (call $raise_math_domain))) (call $raise_math_range)))",
+    );
+    b.push("(local.get $r)");
+    fs.push(Func {
+        signature: "(func $math_ck (param $x f64) (param $r f64) (param $pole i32) (result f64)"
+            .into(),
+        locals: vec![],
+        body: b,
+    });
+
+    // $pow_ck: the same for `r`, x to the power y. `x ** y` ($op 1) and
+    // math.pow (0) call the same trouble by different names.
+    let mut b = Body::new();
+    b.push("(if (i32.and (f64.ne (local.get $r) (local.get $r)) (i32.and (f64.eq (local.get $x) (local.get $x)) (f64.eq (local.get $y) (local.get $y))))");
+    b.push_in(
+        1,
+        "(then (if (local.get $op) (then (call $raise_pow_complex))) (call $raise_math_domain)))",
+    );
+    b.push("(if (i32.and (f64.eq (f64.abs (local.get $r)) (f64.const inf)) (i32.and (f64.lt (f64.abs (local.get $x)) (f64.const inf)) (f64.lt (f64.abs (local.get $y)) (f64.const inf))))");
+    b.push_in(1, "(then");
+    b.push_in(2, "(if (f64.eq (local.get $x) (f64.const 0)) (then (if (local.get $op) (then (call $raise_zero_div))) (call $raise_math_domain)))");
+    b.push_in(2, "(call $raise_math_range)))");
+    b.push("(local.get $r)");
+    fs.push(Func {
+        signature: "(func $pow_ck (param $x f64) (param $y f64) (param $r f64) (param $op i32) (result f64)".into(),
         locals: vec![],
         body: b,
     });
@@ -3877,7 +3935,7 @@ fn runtime_helpers(uses_math: bool) -> Vec<Func> {
     // exactly Python's round()). round(x, n) is $py_round2, in
     // decimal_helpers(): it needs the float's exact value, so the host does it.
     let mut b = Body::new();
-    b.push("(call $box (i32.trunc_sat_f64_s (f64.nearest (call $unbox_f64 (local.get $r)))))");
+    b.push("(call $box (call $f_to_i (f64.nearest (call $unbox_f64 (local.get $r)))))");
     fs.push(Func {
         signature: "(func $py_round1 (param $r (ref null any)) (result (ref null any))".into(),
         locals: vec![],
@@ -3890,7 +3948,7 @@ fn runtime_helpers(uses_math: bool) -> Vec<Func> {
     b.push("(if (ref.test (ref $FLOAT) (local.get $r))");
     b.push_in(
         1,
-        "(then (return (call $box (i32.trunc_sat_f64_s (struct.get $FLOAT 0 (ref.cast (ref $FLOAT) (local.get $r)))))))",
+        "(then (return (call $box (call $f_to_i (struct.get $FLOAT 0 (ref.cast (ref $FLOAT) (local.get $r)))))))",
     );
     b.push(")");
     b.push("(if (call $is_str (local.get $r))");
@@ -4165,78 +4223,59 @@ fn runtime_helpers(uses_math: bool) -> Vec<Func> {
         "(if (call $obj_has (local.get $b) {n}) (then (return (call $obj_call1 (local.get $b) (local.get $a) {n}))))",
         n = str_lit("__rpow__")
     ));
-    // A FLOAT EXPONENT OF EXACTLY 0.5 IS A SQUARE ROOT, and `f64.sqrt` is a
-    // WASM instruction — so `x ** 0.5` is not merely possible, it is one op.
-    // It is also the only fractional power a student reaches for: RMS error,
-    // distance, standard deviation. Leaving it broken while `math.sqrt(x)`
-    // worked meant one value had two spellings and one of them trapped.
-    //
-    // Checked at runtime rather than on a literal, so a COMPUTED 0.5 works too.
+    // A float exponent. `x ** 0.5` is one f64.sqrt instruction, the same bits
+    // as the correctly rounded pow for a positive x (a computed 0.5 counts
+    // too). Anything else is src/crmath_core.rs's pow. A module whose every
+    // `**` is sure not to need it never splices it, and the trap stands in so
+    // the symbol always resolves.
+    let cr_pow = |y: &str| {
+        if uses_math {
+            format!("(call $mw_m_pow (local.get $base) {y})")
+        } else {
+            "(block (result f64) (call $raise_pow_float) (unreachable))".to_string()
+        }
+    };
     b.push("(if (ref.test (ref $FLOAT) (local.get $b))");
     b.push_in(1, "(then");
+    b.push_in(2, "(local.set $base (call $unbox_f64 (local.get $a)))");
+    b.push_in(2, "(local.set $y (call $unbox_f64 (local.get $b)))");
+    b.push_in(2, "(if (i32.and (f64.eq (local.get $y) (f64.const 0.5)) (f64.gt (local.get $base) (f64.const 0))) (then (return (struct.new $FLOAT (f64.sqrt (local.get $base))))))");
     b.push_in(
         2,
-        "(if (f64.eq (call $unbox_f64 (local.get $b)) (f64.const 0.5))",
+        format!(
+            "(return (struct.new $FLOAT (call $pow_ck (local.get $base) (local.get $y) {} (i32.const 1))))",
+            cr_pow("(local.get $y)")
+        ),
     );
-    b.push_in(
-        3,
-        "(then (return (struct.new $FLOAT (f64.sqrt (call $unbox_f64 (local.get $a)))))))",
-    );
-    // Any other fractional power: the correctly rounded pow
-    // (src/crmath_core.rs) when the module carries the
-    // vendored math. A module whose every `**` exponent is a literal int
-    // never splices it, and this branch is unreachable there — the trap
-    // stays for that case so the symbol always resolves.
-    if uses_math {
-        b.push_in(
-            2,
-            "(return (struct.new $FLOAT (call $mw_m_pow (call $unbox_f64 (local.get $a)) (call $unbox_f64 (local.get $b)))))",
-        );
-    } else {
-        b.push_in(2, "(call $raise_pow_float)");
-    }
     b.push_in(1, ")");
     b.push(")");
     b.push("(local.set $e (call $unbox (local.get $b)))");
-    b.push("(if (i32.lt_s (local.get $e) (i32.const 0))");
+    // A float base, or a negative exponent: a float. Powers 0, 1, 2 and -1
+    // are one exact-or-correctly-rounded step; multiplying any further would
+    // round at each step and drift from CPython's answer.
+    b.push("(if (i32.or (i32.lt_s (local.get $e) (i32.const 0)) (ref.test (ref $FLOAT) (local.get $a)))");
     b.push_in(1, "(then");
     b.push_in(2, "(local.set $base (call $unbox_f64 (local.get $a)))");
-    b.push_in(
-        2,
-        "(if (f64.eq (local.get $base) (f64.const 0)) (then (call $raise_zero_div)))",
-    );
-    b.push_in(2, "(local.set $facc (f64.const 1))");
-    b.push_in(2, "(local.set $i (i32.const 0))");
-    b.push_in(2, "(block $d (loop $l");
+    b.push_in(2, "(local.set $y (f64.convert_i32_s (local.get $e)))");
+    b.push_in(2, "(local.set $facc");
     b.push_in(
         3,
-        "(br_if $d (i32.ge_s (local.get $i) (i32.sub (i32.const 0) (local.get $e))))",
+        "(if (result f64) (i32.eqz (local.get $e)) (then (f64.const 1))",
     );
     b.push_in(
         3,
-        "(local.set $facc (f64.mul (local.get $facc) (local.get $base)))",
+        "(else (if (result f64) (i32.eq (local.get $e) (i32.const 1)) (then (local.get $base))",
     );
-    b.push_in(3, "(local.set $i (i32.add (local.get $i) (i32.const 1)))");
-    b.push_in(3, "(br $l)))");
-    b.push_in(
-        2,
-        "(return (struct.new $FLOAT (f64.div (f64.const 1) (local.get $facc))))))",
-    );
-    // non-negative exponent, float base
-    b.push("(if (ref.test (ref $FLOAT) (local.get $a))");
-    b.push_in(1, "(then");
-    b.push_in(2, "(local.set $base (call $unbox_f64 (local.get $a)))");
-    b.push_in(2, "(local.set $facc (f64.const 1))");
-    b.push_in(2, "(local.set $i (i32.const 0))");
-    b.push_in(2, "(block $d2 (loop $l2");
-    b.push_in(3, "(br_if $d2 (i32.ge_s (local.get $i) (local.get $e)))");
-    b.push_in(
-        3,
-        "(local.set $facc (f64.mul (local.get $facc) (local.get $base)))",
-    );
-    b.push_in(3, "(local.set $i (i32.add (local.get $i) (i32.const 1)))");
-    b.push_in(3, "(br $l2)))");
-    b.push_in(2, "(return (struct.new $FLOAT (local.get $facc)))))");
+    b.push_in(3, "(else (if (result f64) (i32.eq (local.get $e) (i32.const 2)) (then (f64.mul (local.get $base) (local.get $base)))");
+    b.push_in(3, "(else (if (result f64) (i32.eq (local.get $e) (i32.const -1)) (then (f64.div (f64.const 1) (local.get $base)))");
+    b.push_in(3, format!("(else {}))))))))", cr_pow("(local.get $y)")));
+    b.push_in(2, ")");
+    b.push_in(2, "(return (struct.new $FLOAT (call $pow_ck (local.get $base) (local.get $y) (local.get $facc) (i32.const 1))))))");
+    // 0, 1 and -1 never grow, so they need no loop; any other base overflows
+    // within 31 steps.
+    b.push("(local.set $n (call $unbox (local.get $a)))");
+    b.push("(if (i32.le_u (i32.add (local.get $n) (i32.const 1)) (i32.const 2))");
+    b.push_in(1, "(then (if (i32.gt_s (local.get $e) (i32.const 2)) (then (local.set $e (i32.sub (i32.const 2) (i32.and (local.get $e) (i32.const 1))))))))");
     // non-negative exponent, integer base
     b.push("(local.set $acc (i32.const 1))");
     b.push("(local.set $i (i32.const 0))");
@@ -4244,7 +4283,7 @@ fn runtime_helpers(uses_math: bool) -> Vec<Func> {
     b.push_in(1, "(br_if $d3 (i32.ge_s (local.get $i) (local.get $e)))");
     b.push_in(
         1,
-        "(local.set $acc (call $ck32 (i64.mul (i64.extend_i32_s (local.get $acc)) (i64.extend_i32_s (call $unbox (local.get $a))))))",
+        "(local.set $acc (call $ck32 (i64.mul (i64.extend_i32_s (local.get $acc)) (i64.extend_i32_s (local.get $n)))))",
     );
     b.push_in(1, "(local.set $i (i32.add (local.get $i) (i32.const 1)))");
     b.push_in(1, "(br $l3)))");
@@ -4257,8 +4296,10 @@ fn runtime_helpers(uses_math: bool) -> Vec<Func> {
             "(local $e i32)".into(),
             "(local $i i32)".into(),
             "(local $acc i32)".into(),
+            "(local $n i32)".into(),
             "(local $facc f64)".into(),
             "(local $base f64)".into(),
+            "(local $y f64)".into(),
         ],
         body: b,
     });
@@ -4757,25 +4798,34 @@ fn runtime_helpers(uses_math: bool) -> Vec<Func> {
         body: b,
     });
 
-    // $py_shl / $py_shr: integer bit shifts. WASM masks the shift count mod 32,
-    // which matches viper's machine-word semantics and the native i32 backend;
-    // `>>` is arithmetic (signed) shift.
+    // $py_shl / $py_shr: integer bit shifts. Past 32 bits `<<` is an overflow,
+    // as in any other whole-number arithmetic, and `>>` has shifted every bit
+    // out, leaving the sign.
     let mut b = Body::new();
-    b.push("(call $box (i32.shl (call $unbox (local.get $a)) (call $unbox (local.get $b))))");
+    b.push("(local.set $n (call $unbox (local.get $b)))");
+    b.push("(local.set $x (call $unbox (local.get $a)))");
+    b.push("(if (i32.lt_s (local.get $n) (i32.const 0)) (then (call $raise_shift_neg)))");
+    b.push("(if (i32.eqz (local.get $x)) (then (return (call $box (i32.const 0)))))");
+    b.push("(if (i32.gt_s (local.get $n) (i32.const 31)) (then (call $raise_overflow)))");
+    b.push("(call $box (call $ck32 (i64.shl (i64.extend_i32_s (local.get $x)) (i64.extend_i32_s (local.get $n)))))");
     fs.push(Func {
         signature:
             "(func $py_shl (param $a (ref null any)) (param $b (ref null any)) (result (ref null any))"
                 .into(),
-        locals: vec![],
+        locals: vec!["(local $n i32)".into(), "(local $x i32)".into()],
         body: b,
     });
     let mut b = Body::new();
-    b.push("(call $box (i32.shr_s (call $unbox (local.get $a)) (call $unbox (local.get $b))))");
+    b.push("(local.set $n (call $unbox (local.get $b)))");
+    b.push("(local.set $x (call $unbox (local.get $a)))");
+    b.push("(if (i32.lt_s (local.get $n) (i32.const 0)) (then (call $raise_shift_neg)))");
+    b.push("(if (i32.gt_s (local.get $n) (i32.const 31)) (then (local.set $n (i32.const 31))))");
+    b.push("(call $box (i32.shr_s (local.get $x) (local.get $n)))");
     fs.push(Func {
         signature:
             "(func $py_shr (param $a (ref null any)) (param $b (ref null any)) (result (ref null any))"
                 .into(),
-        locals: vec![],
+        locals: vec!["(local $n i32)".into(), "(local $x i32)".into()],
         body: b,
     });
 
@@ -8450,6 +8500,13 @@ impl Gen {
             self.uses_math = true;
             let a0 = self.value_expr(cx, &args[0])?;
             let a1 = self.value_expr(cx, &args[1])?;
+            if method == "pow" {
+                let (x, y) = (cx.scratch_local("f64"), cx.scratch_local("f64"));
+                return Ok(format!(
+                    "(struct.new $FLOAT (call $pow_ck (local.tee ${x} (call $unbox_f64 {a0})) (local.tee ${y} (call $unbox_f64 {a1})) (call $mw_m_pow (local.get ${x}) (local.get ${y})) (i32.const 0)))"
+                ));
+            }
+            // CPython gives infinity, not an error, for a hypot too large.
             return Ok(format!(
                 "(struct.new $FLOAT (call $mw_m_{method} (call $unbox_f64 {a0}) (call $unbox_f64 {a1})))"
             ));
@@ -8462,12 +8519,23 @@ impl Gen {
         }
         let x = self.value_expr(cx, &args[0])?;
         let float = |op: &str| format!("(struct.new $FLOAT ({op} (call $unbox_f64 {x})))");
-        let to_int =
-            |op: &str| format!("(call $box (i32.trunc_sat_f64_s ({op} (call $unbox_f64 {x}))))");
+        let to_int = |op: &str| format!("(call $box (call $f_to_i ({op} (call $unbox_f64 {x}))))");
         match method {
-            "sqrt" => Ok(float("f64.sqrt")),
-            "exp" | "log" | "log2" | "log10" | "sin" | "cos" | "tan" | "asin" | "acos" | "atan"
-            | "tanh" => {
+            // Checked: an input they have no answer for is an error.
+            "sqrt" | "exp" | "log" | "log2" | "log10" | "sin" | "cos" | "tan" | "asin" | "acos" => {
+                let op = if method == "sqrt" {
+                    "f64.sqrt".to_string()
+                } else {
+                    self.uses_math = true;
+                    format!("call $mw_m_{method}")
+                };
+                let pole = i32::from(method.starts_with("log"));
+                let t = cx.scratch_local("f64");
+                Ok(format!(
+                    "(struct.new $FLOAT (call $math_ck (local.tee ${t} (call $unbox_f64 {x})) ({op} (local.get ${t})) (i32.const {pole})))"
+                ))
+            }
+            "atan" | "tanh" => {
                 self.uses_math = true;
                 Ok(float(&format!("call $mw_m_{method}")))
             }
@@ -9378,14 +9446,30 @@ impl Gen {
                 Ok(format!("(call $py_matmul {lhs} {rhs})"))
             }
             ExprKind::Bin(BinOp::Pow, a, b) => {
-                // An exponent that could be fractional at runtime needs
-                // the vendored pow; only a literal int exponent (optionally
-                // negated) provably cannot be. `x ** 0.5` still takes
-                // $py_pow's one-instruction f64.sqrt path first.
-                match &b.kind {
-                    ExprKind::Int(_) => {}
-                    ExprKind::Unary(UnOp::Neg, inner) if matches!(inner.kind, ExprKind::Int(_)) => {
-                    }
+                // $py_pow does whole-number bases, and powers 0, 1, 2 and -1,
+                // by itself; anything that might be another needs the
+                // vendored pow.
+                let literal = match &b.kind {
+                    ExprKind::Int(n) => Some(*n),
+                    ExprKind::Unary(UnOp::Neg, inner) => match inner.kind {
+                        ExprKind::Int(n) => Some(-n),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                let int_base = || {
+                    let look = |n: &str| {
+                        if cx.vars.contains_key(n) {
+                            cx.reprs.get(n).copied()
+                        } else {
+                            cx.greprs.get(n).copied()
+                        }
+                    };
+                    crate::repr::infer_expr_repr(a, &look, &cx.rets) == Some(Repr::Int)
+                };
+                match literal {
+                    Some(-1..=2) => {}
+                    Some(3..) if int_base() => {}
                     _ => self.uses_math = true,
                 }
                 let lhs = self.value_expr(cx, a)?;

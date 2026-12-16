@@ -653,9 +653,8 @@ pub fn groups() -> Vec<Group> {
                    by pi/180. Robots need these for heading and distance to \
                    x/y, the bearing to a target, and latitude/longitude to \
                    metres. `from math import pi` binds a float where the \
-                   import runs, as in CPython. Known gap: outside a \
-                   function's domain (asin(2.0), log(-1.0)) CPython raises \
-                   ValueError; p2w returns nan.",
+                   import runs, as in CPython. Outside a function's domain \
+                   see \"Numbers with no answer\".",
             probes: vec![
                 p(
                     "math.sin(math.radians(30))",
@@ -1296,6 +1295,50 @@ pub fn groups() -> Vec<Group> {
                     "every branch sets it",
                     "def f(a):\n    if a == 1:\n        x = 'one'\n    elif a == 2:\n        x = 'two'\n    else:\n        return 'none'\n    return x\nprint(f(1), f(2), f(3))\n",
                 ),
+            ],
+        },
+        Group {
+            title: "Numbers with no answer",
+            note: "CPython's errors, not nan or a wrapped number: a math function asked for an answer it doesn't have, a float with no whole number, a shift by a negative amount. A whole number past 32 bits is an overflow however it was made. nan and infinity that go in still come out. Float powers are correctly rounded on every surface.",
+            probes: vec![
+                p(
+                    "float powers, to the last digit",
+                    "for b in [2.45, 13.1, 9.81, 0.6]:\n    print(b ** 2, b ** 21, b ** -3)\nprint(10.0 ** -320, 2 ** -3)\n",
+                ),
+                p(
+                    "0, 1 and -1 to a huge power",
+                    "n = 2000000001\nprint(1 ** n, (-1) ** n, (-1) ** (n + 1), 0 ** n)\n",
+                ),
+                p(
+                    "inf and nan pass through",
+                    "import math\nx = 1e308 * 10\nn = x - x\nprint(math.sqrt(x), math.exp(-x), math.log(x), math.sqrt(n), x ** 2, math.hypot(1.7e308, 1.7e308))\n",
+                ),
+                p(
+                    "shifts",
+                    "print(1 << 30, -1 << 31, 0 << 99, 5 >> 40, -5 >> 40)\n",
+                ),
+                p(
+                    "math.sqrt(-1.0)",
+                    "import math\nx = -1.0\nprint(math.sqrt(x))\n",
+                ),
+                p("math.log(0)", "import math\nx = 0\nprint(math.log(x))\n"),
+                p("math.asin(2)", "import math\nx = 2\nprint(math.asin(x))\n"),
+                p(
+                    "math.exp(1000)",
+                    "import math\nx = 1000\nprint(math.exp(x))\n",
+                ),
+                p(
+                    "math.pow(0, -1)",
+                    "import math\nx = 0\nprint(math.pow(x, -1))\n",
+                ),
+                p("0 ** -1", "x = 0\nn = -1\nprint(x ** n)\n"),
+                p("2 ** 31", "n = 31\nprint(2 ** n)\n"),
+                p("int(inf)", "x = 1e308 * 10\nprint(int(x))\n"),
+                p("round(nan)", "x = 1e308 * 10\nprint(round(x - x))\n"),
+                p("int(3e9)", "x = 3e9\nprint(int(x))\n"),
+                p("1 << 31", "n = 31\nprint(1 << n)\n"),
+                p("1 << -1", "n = -1\nprint(1 << n)\n"),
+                p("(-8.0) ** 0.5", "x = -8.0\nprint(x ** 0.5)\n"),
             ],
         },
     ]
