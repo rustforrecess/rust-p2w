@@ -1,0 +1,480 @@
+# Exceptions: what `try` / `except` means in p2w
+
+**Status (2026-12-15): groundwork steps 1 to 3 done, `try` not built.** This
+is step 1 of the review in `SUBSET_POLICY.md` ("Reviewed 2026-12-07"). Step 2
+is `tests/exceptions/`: the rules as programs, with CPython's output.
+Step 3 is "The Wasm exceptions spike" below. `raise` without `try` has
+shipped.
+
+The rule behind every section: **a program p2w accepts does what CPython
+does.** Where that is too much, p2w refuses the program at compile time. It
+never runs it with a different meaning. The exceptions to that rule are
+listed under "Where p2w differs".
+
+"Measured" means run on 2026-12-15: in CPython 3.12.10 and 3.14.2, in the
+browser backend (`p2w run`, wasmtime) and in the native backend (clang and
+the real runtime).
+
+## The forms
+
+```python
+try:
+    reading = int(text)
+except ValueError as e:
+    print("not a number:", e)
+except (KeyError, IndexError):
+    reading = 0
+else:
+    print("read", reading)
+finally:
+    print("done")
+```
+
+- `try` with one or more `except` clauses, or with `finally`, or both.
+- `except Name`, `except Name as e`, `except (Name, Name)`,
+  `except (Name, Name) as e`.
+- `else`, only after at least one `except`.
+- `raise` alone, inside an `except` clause.
+- Allowed anywhere a statement is, nested to any depth.
+
+## Which errors can be caught
+
+### The classes
+
+One table holds each class and its parent, and `raise` and `except` both
+read it. It extends `BUILTIN_ERRORS` in `src/parser.rs`. The parents are
+CPython's (measured).
+
+| Class | Parent | Catches |
+|---|---|---|
+| `ArithmeticError` | `Exception` | its children |
+| `ZeroDivisionError` | `ArithmeticError` | dividing by zero |
+| `OverflowError` | `ArithmeticError` | `round()` too large; not whole-number overflow (below) |
+| `LookupError` | `Exception` | its children |
+| `IndexError` | `LookupError` | a position past the end |
+| `KeyError` | `LookupError` | a missing key |
+| `ValueError` | `Exception` | `int("x1")`, unpacking the wrong number of values |
+| `TypeError` | `Exception` | the wrong kind of value |
+| `AttributeError` | `Exception` | a missing attribute |
+| `NameError` | `Exception` | a variable used before it has a value |
+| `OSError` | `Exception` | its children |
+| `FileNotFoundError` | `OSError` | `open()` of a missing file |
+| `RuntimeError` | `Exception` | its child, and your own `raise` |
+| `NotImplementedError` | `RuntimeError` | your own `raise` |
+| `AssertionError` | `Exception` | nothing: it can't be named in `except` (below) |
+| `EOFError` | `Exception` | `input()` with no input left |
+| `StopIteration` | `Exception` | `next()` with nothing left |
+
+- A clause catches its class and every class below it.
+- `Exception` can be raised but not named in `except`, so nothing catches
+  `raise Exception("...")`.
+- `AssertionError` can be raised but not named in `except` either. It is
+  what a broken contract raises (docs/CONTRACTS.md), and a broken contract
+  is a mistake to fix: catching it would hide the one report that says
+  where.
+- `NameError`, `StopIteration` and `EOFError` are new to the table.
+  `except` accepts them; `raise` refuses them.
+- The table must be able to grow while a program compiles: `class
+  Jammed(Exception): pass` is the likely next step, and would also give
+  NumPy's `LinAlgError` its name.
+- `ConnectionError`, `TimeoutError` and `PermissionError` (parent `OSError`)
+  and `json.JSONDecodeError` (parent `ValueError`) join with the modules
+  that raise them (docs/AUTOMATION.md, and "Errors from the host" below).
+- A class name in `except` is fixed when the program compiles. A program
+  that defines its own `ValueError` can't also use the name in `except`.
+
+### The layers
+
+`ERROR_CODES.md` gives every runtime error a layer, and the layer decides:
+
+| Layer | Catchable | Why |
+|---|---|---|
+| `Python` | yes, as the class in the table | CPython raises it too |
+| p2w only: `arith.int-overflow`, `iter.needs-exceptions`, `type.packed-element` | no | CPython runs these programs without an error |
+| subset refusal: `type.str-unsupported`, `type.method-as-value`, `type.pow-fractional` | no | CPython runs these too |
+| internal | no | a bug in p2w |
+| an address outside the program's allow-list | no | CPython has no allow-list, and trying again never helps (rule 32) |
+| out of memory, calls nested too deep, out of fuel, the Stop button | no | the program can't be relied on to continue |
+
+**An error that can't be caught stops the program at once.** It prints its
+message as today. No `except`, `else`, `finally` or `__exit__` runs.
+
+`arith.int-overflow` prints `OverflowError: ...`, but `except OverflowError`
+does not catch it. In CPython `2147483647 + 1` is just a bigger number
+(measured), so a handler that ran here would be a path CPython never takes.
+
+## How it runs
+
+Each rule is CPython's behaviour, measured, unless it says "refused". The
+numbers are for the oracle programs of step 2.
+
+**Choosing a handler**
+
+1. Clauses are tried in order and the first match runs, even if a later one
+   is more exact.
+2. `else` runs only if the `try` body reached its end. `return`, `break` or
+   `continue` in the body skips it.
+3. The clauses guard only the `try` body. An error in `else` or in a handler
+   is not offered to the clauses beside it.
+4. An error no clause matches carries on outward, through function calls,
+   to the next enclosing `try`.
+
+**What an error holds**
+
+Not a rule a program can see, but every backend keeps to it. An error is its
+class, its message code, the values that fill the message, and the line that
+raised it. The text is made only when something prints it. So raising needs
+little memory on the Pico, and a message can be translated later. The line
+is the one that first failed: `raise` alone and `finally` don't change it,
+and an uncaught error reports it. Today `p2w run` reports no line at all.
+
+**`as e`**
+
+5. `e` can be printed, passed to `str()`, or put in an f-string. Any other
+   use is refused, including `repr(e)`, `e.args`, storing it and passing it
+   to a function.
+6. Its text is what p2w prints after `Name: `. For `KeyError` that is the
+   key's `repr()`, so `print(e)` shows `'lunch'` with its quotes. With no
+   message it is empty.
+7. CPython deletes `e` when the clause ends, even if `e` had a value before
+   the `try`. So `e` belongs to its clause: using that name for anything
+   else in the same function is refused. Other clauses may use it as their
+   own error name.
+
+**Raising again**
+
+8. `raise` alone repeats the error of the `except` clause it is written in,
+   even after another error was raised and handled inside that clause.
+9. `raise` alone is refused anywhere else: outside a clause, in a function
+   defined inside one, or in a `finally` inside one. CPython allows it in a
+   function the handler calls, which can't be checked by reading the code.
+10. A new error raised in a handler replaces the old one.
+
+**`finally`**
+
+11. It runs exactly once on every way out: reaching the end, a handled
+    error, an error on its way outward, `return`, `break` and `continue`.
+12. The value in `return value` is worked out before `finally` runs.
+    Giving the variable a new value in `finally` doesn't change it;
+    changing the list it names does.
+13. An error raised in `finally` replaces one already on its way out.
+14. `return`, `break` or `continue` that leaves a `finally` is refused: in
+    CPython it silently discards the error, and 3.14 warns about it. A
+    `break` whose loop is inside the `finally` is fine.
+
+**An uncaught error**
+
+15. Every `finally` and `__exit__` on the way out runs first. Then the
+    message prints once, and the program stops.
+
+**What has already happened stays**
+
+16. Nothing is undone. Earlier changes to variables, lists and dicts
+    remain, and text already printed remains: `print("a", x)` has printed
+    `a ` when `x`'s `__repr__` raises.
+17. An assignment whose right side raises leaves the old value. Unpacking
+    the wrong number of values assigns none of them. In `a, xs[5] = 1, 2`,
+    `a` is assigned before `xs[5]` raises.
+18. A list, dict or set operation that raises leaves its container as
+    CPython does. A failed `sort()` leaves the list as it was. CPython did
+    in both cases measured, but doesn't promise to.
+
+## `with`
+
+`with` already exists, as straight-line code: `__enter__`, the body,
+`__exit__`. With `try` it has to mean what CPython means:
+
+19. `__exit__` runs exactly once on every way out of the body: the same list
+    as rule 11, and in the same order around `return value`.
+20. If `__enter__` raises, `__exit__` does not run.
+21. An error raised in `__exit__` replaces the one on its way out.
+22. `__exit__`'s three arguments are `None` when there was no error and not
+    `None` when there was. The only use allowed is `is None` or
+    `is not None`; anything else is refused.
+23. In CPython a true result from `__exit__` hides the error, whatever it
+    was. That is `except Exception: pass` in another form, so `__exit__`
+    may return only nothing, `None` or `False`.
+
+Rules 22 and 23 refuse some programs that compile today.
+
+## An error in a callback
+
+A callback is a function the host calls: `every`, `on_frame`, `on_click`,
+`on_tilt`, `on_tag`.
+
+24. An error the callback doesn't catch **stops the whole program**: the
+    message prints once and no callback runs again, on every target.
+25. An error in the main program stops it before any timer starts.
+26. A `try` around `every(...)` guards the registration, not the later
+    calls.
+27. Whenever an error stops the program, the host stops the robot's motors.
+    This is the host's job, because an error that can't be caught runs no
+    student code.
+
+Today the targets disagree. A board halts at the first error. The IDE
+discards the failure (`let _ = d.call1(...)` in `acornstem-ide/src/runner.rs`)
+and calls the callback again, so a broken `on_frame` prints its error on
+every frame. `docs/AUTOMATION.md` had said an error ends only that callback;
+stopping is safer, because the callback may have left its variables half
+changed. A program that should survive an error catches it.
+
+The boards' `robot_stop` is an empty stand-in today, so rule 27 is a
+requirement on the motor driver when it is written.
+
+## Errors from the host: WASI 0.3
+
+WASI has no exceptions. A WASI 0.3 function that can fail returns
+`result<T, error-code>`, and the component model turns a Wasm exception that
+reaches a component's edge into a trap (Canonical ABI,
+`call_and_trap_on_throw`). It leaves each language to map `result` to its
+own exceptions. This is p2w's mapping, from the WIT of release 0.3.0; the
+file and HTTP error lists are the same in 0.3.3.
+
+28. **No exception crosses the edge of a component, in either direction.**
+    Inside the program an error is an exception; at the edge it is a
+    `result` or a trap. Components are built by the native backend, whose
+    errors are a flag and a return, so they contain no Wasm exceptions.
+    Only the browser backend uses those, and its module is not a component.
+
+**Calling the host**
+
+29. An `error` result raises a Python error at the call, catchable like any
+    other.
+30. A result that arrives later, as `future<result<...>>` beside a stream,
+    is waited for by the call that uses the stream. If it is an error, that
+    call raises. A reply that was cut short is never returned as if it were
+    whole.
+31. `wasi:filesystem` and `wasi:cli` name a POSIX error for almost every
+    code, or share the name of one that does. The class is the one CPython
+    gives that POSIX error, measured for each:
+
+    | WASI code | Class |
+    |---|---|
+    | `no-entry` | `FileNotFoundError` |
+    | `access`, `not-permitted` | `PermissionError` |
+    | `exist` | `FileExistsError` |
+    | `is-directory` / `not-directory` | `IsADirectoryError` / `NotADirectoryError` |
+    | `pipe` | `BrokenPipeError` (parent `ConnectionError`) |
+    | `already`, `in-progress` | `BlockingIOError` |
+    | `interrupted` | `InterruptedError` |
+    | every other code, and `other` | `OSError` |
+
+32. `wasi:http` codes have no POSIX names, so this table is p2w's choice:
+
+    | WASI code | Class |
+    |---|---|
+    | `DNS-timeout`, `connection-timeout`, `connection-read-timeout`, `connection-write-timeout`, `HTTP-response-timeout` | `TimeoutError` |
+    | `connection-refused`, `connection-terminated` | `ConnectionError` |
+    | `HTTP-request-denied`, `destination-IP-prohibited` | none: it stops the program |
+    | every other code, and `internal-error` | `OSError` |
+
+    So `except OSError` catches every network failure. A blocked address is
+    not one: if it were caught, a display would say "offline" when someone
+    has to fix the address or the list. It can't be caught, and says: "This
+    program isn't allowed to reach `example.com`. Ask your teacher to add it
+    to the list." A reply such as
+    "404 not found" is a successful `result` in WASI. Whether `http.get`
+    raises for it is decided with the `http` module.
+33. A code p2w doesn't know becomes `OSError`. The text WASI attaches to
+    `other` and `internal-error` is not shown as the message: WASI says not
+    to depend on it.
+34. A class joins the table in "The classes" with the first module that can
+    raise it.
+
+**Being called by the host**
+
+35. An uncaught error in an export declared with a `result` becomes its
+    `error` case, after every `finally` and `__exit__` has run. The error is
+    handed to the caller, as it is between two functions, and the program
+    can be called again. For `wasi:cli/run`, whose `result` carries nothing,
+    the message is printed first.
+36. An uncaught error in any other export prints its message and traps. This
+    is rule 24: a callback's host has nowhere to receive the error.
+37. An error that can't be caught always traps, even where the export has a
+    `result`. After a trap the component can't be entered again, so the host
+    starts a new one.
+
+**Both targets**
+
+38. The Pico has no WASI, so its host modules report failures with the same
+    codes and go through the same tables. Without that, `except
+    TimeoutError` would work in the browser and not on the board.
+39. `except`, `else` and `finally` bodies, and any `__exit__`, count when
+    the compiler works out what a program can reach. A host call made only
+    in a handler still appears in `capabilities()`, and still makes its
+    export `async` if the call is.
+
+Today's code has two gaps. `open()` gets only `-1` from the host, so every
+failure reads as `FileNotFoundError`; it needs a code. And `WitType` in
+`src/component.rs` has no `result`, so every export falls under rule 36
+until one is added with the first 0.3 interface.
+
+## What the compiler checks
+
+- **A variable set in the `try` body** may have no value in a handler, in
+  `finally`, or after the statement. The existing "may not have a value"
+  checks treat the body as if it could stop before any of its lines.
+- **Types:** in a handler, a variable can have any type it had anywhere in
+  the `try` body.
+- **A function that must return:** a `try` counts as returning if every
+  handler does and either the body or the `else` does, or if `finally`
+  always raises.
+- **A clause that can never run**, such as `except KeyError` after
+  `except LookupError`, is a teaching warning. CPython runs the program the
+  same way, so it isn't refused.
+
+## What is refused, and what it says
+
+| Program | Message |
+|---|---|
+| `except:`, `except Exception:`, also inside a tuple | Which error do you expect here? Name it, like `except ValueError:`. Catching everything would also hide mistakes you didn't expect. |
+| `except AssertionError:` | This error means a promise in the program was broken. Fix the line it names; catching it would hide the mistake. |
+| a handler that is only `pass` | If this goes wrong, your program will carry on as if it had worked. Show a message, use another value, or try again. |
+| `except MyError:` | `MyError` isn't one of Python's built-in errors that `except` can use here. (with "did you mean" when one is close) |
+| `except ValueError, KeyError:` | To catch either error, put them in brackets: `except (ValueError, KeyError):`. |
+| `raise` outside a clause | `raise` on its own repeats the error being handled, so it only works inside `except`. Name an error, like `raise ValueError("too big")`. |
+| `raise e` | To raise the same error again, write `raise` on its own. |
+| `e.args`, `x = e`, `f(e)` | `e` is the error itself. To use its message, write `str(e)`. |
+| `e` used for anything else in the function | Python throws `e` away when this `except` ends. Give the error a name you don't use anywhere else. |
+| `return` in `finally` | A `return` here would hide any error that is on its way out. Put it after the `try`. |
+| `return True` in `__exit__` | This would hide every error in the `with` block. Use `try` and `except` to handle the one you expect. |
+| `except*`, `raise ... from ...` | not supported |
+
+All are valid Python, so each is a `not-supported` refusal, never a syntax
+error. `except ValueError, KeyError:` is valid only from Python 3.14.
+
+## Where p2w differs
+
+### The words of a message
+
+The class always matches CPython's. The words often don't: p2w's are
+written for students, and CPython's change between versions. So `print(e)`
+can show different text in the two, and a program should not compare
+`str(e)` with fixed words.
+
+Of the errors measured, the text differs from both CPython versions for
+codes 101, 102, 107, 109, 110, 113, 122, 126, 127, 128, 130, 132 and 134,
+and for some cases of 121 (tuples, assigning), 131 (`0 ** -1`) and 136
+(text). Code 106 matches only 3.12. The rest of 131 matches 3.14; in 3.12
+only `/` between whole numbers does.
+Native also prints different words from the browser for 113, 115, 116, 135
+and 140, where it doesn't know the class or attribute name.
+
+An oracle program may print `e` only for its own `raise`, or for an error
+whose text is the same in CPython 3.12, 3.14 and both backends.
+
+`NameError` is the one difference in class: CPython raises
+`UnboundLocalError`, its child, for a local variable. `except NameError`
+catches both.
+
+### Errors CPython raises and p2w doesn't
+
+In these, p2w carries on with a value, so an `except` around them would
+never run. That is a different meaning, not a missing feature. Measured:
+
+| Program | CPython | Browser | Native |
+|---|---|---|---|
+| a local variable with no value yet | `UnboundLocalError` | `NameError` | `0` |
+| `0 ** -1` | `ZeroDivisionError` | `ZeroDivisionError` | `inf` |
+| `math.sqrt(-1.0)` | `ValueError` | `nan` | `nan` |
+| `math.log(0.0)` | `ValueError` | `-inf` | `-inf` |
+| `math.exp(1000.0)`, `10.0 ** 400` | `OverflowError` | `inf` | `inf` |
+| `int()` of infinity | `OverflowError` | `2147483647` | `-1` |
+| `int()` of nan | `ValueError` | `0` | `0` |
+| `1 << -1` | `ValueError` | `-2147483648` | `0` |
+| `d[[2]] = 1` | `TypeError` | accepted | accepted |
+| `"ab".split("")` | `ValueError` | `['ab']` | `['ab']` |
+| `input()` with no input left | `EOFError` | `""` | `""` |
+| a dict that grows while looped over | `RuntimeError` | carries on | carries on |
+
+All but the last must raise CPython's class on both targets before `try`
+ships; the last stays a recorded difference. `input()` matters most: the
+program that asks again until `int(input())` works would never end once the
+input ran out, and in a browser nothing stops it.
+
+### Errors with no class
+
+A handler needs a class to match, and these have none today:
+
+- Native errors written as plain text in `runtime/src/lib.rs`, outside
+  `src/messages.rs`. The ones a student can reach include a missing method
+  or wrong argument count (`method not supported in the native backend
+  yet`, which the browser reports as `AttributeError` or `TypeError`),
+  `join()` of things that aren't text, `update()` without a dict, `abs()`,
+  `round()` and `~` of a non-number, and `__len__` returning a non-number.
+- `",".join([1, 2])` in the browser, which stops with a Wasm error and no
+  message.
+
+Each needs an entry in `src/messages.rs`. This is part of step 5, the audit
+of error sites.
+
+## The Wasm exceptions spike
+
+`tools/spikes/wasm_exceptions/` is what the browser backend would emit for
+`try`, written by hand. Run 2026-12-15 under wasmtime 50.0.3 (fuel on, both
+garbage collectors), Chrome 159, Firefox 162 and WebKit 27.2 (Playwright's
+build: Safari's engine, not Safari). Every check passed in all of them:
+
+- **One tag carries every error**, as a struct of class, message code, value
+  and line. It arrives intact through calls.
+- **`try_table` catches that tag only**, with no `exnref` and no
+  `catch_all`. `raise` alone and `finally` throw the same struct again, and
+  the line stays the first one.
+- **Nothing else is caught:** a trap, a division trap, recursion too deep, a
+  failing host call, and (wasmtime only) running out of fuel all go past the
+  handler. That is the rule for errors that can't be caught, with no code
+  written for it.
+- **A class test is one range comparison.** Classes are numbered so that a
+  class and everything below it are consecutive.
+- **An uncaught error is caught at the entry point** (`_start` and
+  `__dispatch`), which prints it and then traps. `finally` blocks have run
+  by then, so rule 15 holds.
+
+Time for each, on one desktop computer:
+
+| | wasmtime | Chrome | Firefox | WebKit |
+|---|---|---|---|---|
+| a call, no `try` | 6 to 8 ns | 5 ns | 5 ns | 2 ns |
+| the same inside a `try` | 9 ns | 4 ns | 7 ns | 1 ns |
+| an error raised and caught | 0.7 to 0.9 µs | 0.2 µs | 9 µs | 1.6 µs |
+
+So a `try` that doesn't fail costs almost nothing, and one that does is cheap
+enough for a retry or a bad reading. It is too slow to end every loop with:
+`for` must keep stopping without an exception.
+
+A program without `try` needs none of this and compiles as it does today. A
+browser older than Wasm exceptions can't load a program with `try`, so the
+IDE must check first and say so.
+
+Not tested: Safari itself, or an iPad. `run.sh` says how to open the page on
+a device.
+
+## Wrong today, without any `try`
+
+Found while measuring. Catching errors makes both easier to notice.
+
+- **`break` and `continue` out of a `with` skip `__exit__`**, on both
+  backends. `return` as the last line of the body is refused with a
+  misleading message about a missing return value. Rule 19 covers all
+  three.
+- **`xs[i()] += v()` calls `i` twice**, on both backends and in different
+  orders (browser `i v i`, native `i i v`; CPython `i v`).
+
+## Decided 2026-12-15
+
+The review left these open, or they change something already written down:
+
+1. An uncaught error in a callback stops the program (rule 24), where
+   `docs/AUTOMATION.md` had it end only the callback.
+2. `finally` is in the first version, with jumps out of it refused
+   (rule 14).
+3. `e` is only its text (rule 5) and its name is reserved (rule 7).
+4. `__exit__` can't hide an error (rule 23).
+5. A `finally` does not run for an error that can't be caught, whole-number
+   overflow included.
+6. The errors in "Errors CPython raises and p2w doesn't" are fixed before
+   `try` ships.
+7. `input()` raises `EOFError` when there is no input left, and
+   `AssertionError` can't be caught.
+8. The `wasi:http` table (rule 32), which has no CPython answer to copy. A
+   blocked address stops the program.

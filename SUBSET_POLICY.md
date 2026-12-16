@@ -284,11 +284,16 @@ cost understated and named what must come before any compiler code:
    internal errors and the subset refusals stay uncatchable), what
    `except ... as e` shows, and what an uncaught error in a callback does.
    Refuse `except Exception:` as well as a bare `except:`.
+   **Written 2026-12-15: `docs/EXCEPTIONS.md`**, including how errors cross
+   a WASI 0.3 boundary.
 2. Write the CPython oracle programs first: nesting, re-raise, `else`,
    `finally` ordering, `return` inside `try`, `with` plus raise.
+   **Written 2026-12-15: `tests/exceptions/`.**
 3. A Wasm exceptions spike: one tag carrying the error, `try_table` only
    around `try` regions (no `exnref`, never `catch_all`, so fuel traps pass
    through), under wasmtime and in Chrome, Firefox and Safari.
+   **Done 2026-12-15: it works** (`docs/EXCEPTIONS.md`, "The Wasm
+   exceptions spike"); Safari's engine was tested, not Safari.
 4. Measure the Pico's code size on a program that uses `try`. A program
    without one compiles exactly as today, so the robot programs would
    measure nothing.

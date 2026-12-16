@@ -330,6 +330,10 @@ What follows from it:
   component has to run somewhere we do not control" is the PXC demo server
   and the automation hub. That is the forcing reason the summary below
   waited for.
+- **Failures cross as `result<T, error-code>`, never as an exception.** The
+  component model traps on a Wasm exception that reaches a component's edge.
+  `docs/EXCEPTIONS.md`, "Errors from the host", maps each code to the Python
+  error a program can catch.
 - **The Pico has no WASI.** Its host modules (Wi-Fi, HTTP GET, display)
   are bespoke `hostmod` modules with the same WIT shapes, so a program
   means the same thing on both targets.
