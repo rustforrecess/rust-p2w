@@ -139,9 +139,6 @@ therefore leak-free). The browser backend uses WASM-GC and is unaffected.
   default (`def f(xs=[])`) CPython shares ONE list across calls (the classic
   footgun); we give each call a fresh one. Deliberately kinder; noted for
   honesty.
-- **`input()` at end-of-input returns `""`** instead of raising `EOFError`
-  (no exceptions in the subset; friendlier on a device stream). The reference
-  p2w has no `input()` at all.
 
 ## Classes (native v1)
 

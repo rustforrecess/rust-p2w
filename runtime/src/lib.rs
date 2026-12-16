@@ -4800,10 +4800,9 @@ pub extern "C" fn p2w_write_char(c: i32) {
 
 /// `input(prompt)` — write the prompt (no newline), then read one line from
 /// the platform byte source into a fresh heap string. The trailing newline is
-/// stripped (and `\r` ignored, for CRLF hosts); end-of-input yields whatever
-/// was read so far (an empty string at immediate EOF — a friendlier device
-/// behavior than CPython's EOFError, noted in PYTHON_COMPAT.md). BORROWS
-/// `prompt` (`V_NONE` for none); returns an owned string.
+/// stripped (and `\r` ignored, for CRLF hosts). End-of-input ends the last
+/// line; with nothing read at all it is CPython's EOFError. (A board waits for
+/// its serial line instead, so it never gets there.) BORROWS `prompt` (`V_NONE` for none); returns an owned string.
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_input(prompt: Value) -> Value {
     if is_heap(prompt) && obj_tag(prompt) == T_STR {
@@ -4821,6 +4820,10 @@ pub extern "C" fn p2w_input(prompt: Value) -> Value {
     let mut n = 0usize;
     loop {
         let c = unsafe { p2w_getc() };
+        if c < 0 && n == 0 {
+            p2w_release(p as Value);
+            trap(messages::INPUT_END.text);
+        }
         if c < 0 || c == i32::from(b'\n') {
             break;
         }

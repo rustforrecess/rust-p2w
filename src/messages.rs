@@ -216,6 +216,10 @@ pub const VALUE_NOT_IN_SEQUENCE: Msg = m(
     "ValueError: value is not in the sequence",
 );
 
+/// `input()` with nothing left to read, not even an empty line: CPython's
+/// words.
+pub const INPUT_END: Msg = m("input.end", "EOFError: EOF when reading a line");
+
 /// `xs.remove(x)` with no element equal to `x`: CPython's own words.
 pub const VALUE_LIST_REMOVE: Msg = m(
     "value.list-remove",
@@ -359,4 +363,5 @@ pub const ALL: &[&Msg] = &[
     &TYPE_ITER_NON_ITERATOR,
     &TYPE_FILL_CHAR,
     &TYPE_STRIP_ARG,
+    &INPUT_END,
 ];

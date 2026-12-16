@@ -171,14 +171,14 @@ _run_case() {
 # prints the message and halts (it spins: there is no process to exit), so
 # the run must time out, and everything printed, the message included, must
 # match. It links the flushing shim, so nothing printed is lost in the buffer
-# when the run is stopped. No leak check: a halted program frees nothing.
+# when the run is stopped. There is nothing to read on stdin. No leak check: a halted program frees nothing.
 _run_case_trap() {
   local name="$1" src="$2" want="$3"
   printf '%b' "$src" | "$EMIT" > "$OUT/$name.ll" 2>"$OUT/$name.err" || {
     echo "FAIL [$name]: emit"; cat "$OUT/$name.err"; return 1; }
   clang -Wno-override-module "$OUT/$name.ll" "$OUT/putc_flush.o" "$LIB" -o "$OUT/$name.exe" \
     2>"$OUT/$name.err" || { echo "FAIL [$name]: build"; cat "$OUT/$name.err"; return 1; }
-  timeout 5 "$OUT/$name.exe" > "$OUT/$name.out" 2>/dev/null
+  timeout 5 "$OUT/$name.exe" < /dev/null > "$OUT/$name.out" 2>/dev/null
   local code=$?
   local got; got=$(tr -d '\r' < "$OUT/$name.out")
   if [ "$code" -ne 124 ]; then
@@ -785,7 +785,8 @@ run_case shift_aug 'x = 3\nx <<= 4\nx >>= 1\nprint(x)\n' '24' || fails=$((fails+
 run_case bitwise_ints 'print(5 | 2)\nprint(6 & 3)\nprint(5 ^ 3)\n' '7\n2\n6' || fails=$((fails+1))
 run_case_in input_line 'x = input()\nprint("got " + x)\n' 'got hello' 'hello\n' || fails=$((fails+1))
 run_case_in input_prompt 'name = input("Who? ")\nprint("Hi " + name)\n' 'Who? Hi Ana' 'Ana\n' || fails=$((fails+1))
-run_case_in input_eof 'x = input()\nprint(len(x))\n' '0' '' || fails=$((fails+1))
+run_case_in input_last_line_unended 'x = input()\ny = input()\nprint(len(x), y)\n' '0 end' '\nend' || fails=$((fails+1))
+run_case_trap input_eof 'print("hi")\nx = input()\nprint(len(x))\n' 'hi\n\nEOFError: EOF when reading a line' || fails=$((fails+1))
 run_case_in input_loop 'a = input()\nb = input()\nprint(b + a)\n' 'ba' 'a\nb\n' || fails=$((fails+1))
 # math + random: expected strings are the WASM-GC backend's output for the
 # SAME programs (p2w run, seed 42) — cross-backend parity, bit for bit.

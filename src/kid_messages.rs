@@ -169,6 +169,11 @@ const TABLE: &[Kid] = &[
         "Check what's in the text.",
     ),
     kid(
+        &msg::INPUT_END,
+        "Your program asked for input, but there was nothing left to read.",
+        "Give it one line of input for each input() it runs.",
+    ),
+    kid(
         &msg::VALUE_LIST_REMOVE,
         "You asked to remove something that isn't in the list.",
         "Check with `in` first, like `if x in items:`.",

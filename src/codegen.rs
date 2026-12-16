@@ -1201,8 +1201,10 @@ fn raise_helpers() -> Vec<Func> {
 
     // $raise_pop_empty / $raise_pop_range / $raise_pop_empty_set /
     // $raise_list_remove: the wording CPython uses for `pop` and `remove`,
-    // which it keeps apart from subscript errors.
+    // which it keeps apart from subscript errors. $raise_input_end: input()
+    // with nothing left to read.
     for (fname, msg) in [
+        ("$raise_input_end", &crate::messages::INPUT_END),
         ("$raise_list_remove", &crate::messages::VALUE_LIST_REMOVE),
         ("$raise_pop_empty", &crate::messages::INDEX_POP_EMPTY),
         ("$raise_pop_range", &crate::messages::INDEX_POP_RANGE),
@@ -7206,7 +7208,8 @@ fn class_helpers() -> Vec<Func> {
 
 /// `$read_line`: read bytes from the `env.read_char` host import until a
 /// newline or EOF (-1), returning a string with the newline stripped (a stray
-/// `\r` is dropped, so `\r\n` input works). Emitted only when `input()` is used.
+/// `\r` is dropped, so `\r\n` input works). EOF before any character is
+/// CPython's EOFError. Emitted only when `input()` is used.
 fn read_line_helper() -> Func {
     let mut b = Body::new();
     b.push("(local.set $cap (i32.const 16))");
@@ -7246,6 +7249,7 @@ fn read_line_helper() -> Func {
     b.push_in(2, "(br $next)");
     b.push_in(1, ")");
     b.push(")");
+    b.push("(if (i32.and (i32.lt_s (local.get $c) (i32.const 0)) (i32.eqz (local.get $len))) (then (call $raise_input_end)))");
     // Trim to exactly $len.
     b.push("(local.set $out (array.new_default $U16S (local.get $len)))");
     b.push("(call $scopy (local.get $out) (i32.const 0) (local.get $buf) (i32.const 0) (local.get $len))");

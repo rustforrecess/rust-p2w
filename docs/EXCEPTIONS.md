@@ -385,13 +385,10 @@ never run. That is a different meaning, not a missing feature. Measured:
 | `1 << -1` | `ValueError` | `-2147483648` | `0` |
 | `d[[2]] = 1` | `TypeError` | accepted | accepted |
 | `"ab".split("")` | `ValueError` | `['ab']` | `['ab']` |
-| `input()` with no input left | `EOFError` | `""` | `""` |
 | a dict that grows while looped over | `RuntimeError` | carries on | carries on |
 
 All but the last must raise CPython's class on both targets before `try`
-ships; the last stays a recorded difference. `input()` matters most: the
-program that asks again until `int(input())` works would never end once the
-input ran out, and in a browser nothing stops it.
+ships; the last stays a recorded difference.
 
 ### Errors with no class
 
@@ -464,7 +461,8 @@ The review left these open, or they change something already written down:
    overflow included.
 6. The errors in "Errors CPython raises and p2w doesn't" are fixed before
    `try` ships.
-7. `input()` raises `EOFError` when there is no input left, and
+7. `input()` raises `EOFError` when there is no input left (built: without
+   it, asking again until `int(input())` works would never end), and
    `AssertionError` can't be caught.
 8. The `wasi:http` table (rule 32), which has no CPython answer to copy. A
    blocked address stops the program.

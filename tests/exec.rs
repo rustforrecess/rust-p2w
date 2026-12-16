@@ -3106,3 +3106,27 @@ fn diagnostics_never_show_the_parsers_own_names() {
         assert!(!l.message.contains("`."), "{}", l.message);
     }
 }
+
+/// CPython's rule: EOFError only when nothing at all is left. A blank line is
+/// `""`, and a last line without its newline still counts.
+#[test]
+fn input_with_nothing_left_is_an_eof_error() {
+    assert_io("print(len(input()), input())", "\nend", "0 end\n");
+    let src = "print(input())\nprint(input())";
+    let common::Outcome::Trap(out) = common::probe("print(\"hi\")\nx = input()\nprint(x)") else {
+        panic!("input() with no input should stop the program");
+    };
+    assert_eq!(out, "hi\n\nEOFError: EOF when reading a line");
+    let mut vm = rust_p2w::Vm::new(src).expect("compiles");
+    vm.set_stdin("only one");
+    while vm.is_paused() {
+        vm.step();
+    }
+    assert_eq!(vm.output(), "only one\n");
+    assert!(
+        matches!(vm.status(), rust_p2w::Status::Error { message, .. }
+            if message == "EOFError: EOF when reading a line"),
+        "{:?}",
+        vm.status()
+    );
+}

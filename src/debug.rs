@@ -4437,11 +4437,13 @@ impl Vm {
             Ok(())
         } else if name == "input" {
             // Host INPUT capability in the debugger: print the optional prompt,
-            // then serve a pre-supplied line (set_stdin), or "" when exhausted.
+            // then serve a pre-supplied line (set_stdin); none left is EOFError.
             if let [Value::Str(p)] = args.as_slice() {
                 self.output.push_str(p);
             }
-            let line = self.stdin.pop_front().unwrap_or_default();
+            let Some(line) = self.stdin.pop_front() else {
+                return Err(crate::messages::INPUT_END.text.into());
+            };
             self.push_op(Value::Str(line));
             Ok(())
         } else if name == "open" {
