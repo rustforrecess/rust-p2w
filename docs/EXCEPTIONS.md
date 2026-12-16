@@ -181,8 +181,9 @@ and an uncaught error reports it. Today `p2w run` reports no line at all.
 
 ## `with`
 
-`with` already exists, as straight-line code: `__enter__`, the body,
-`__exit__`. With `try` it has to mean what CPython means:
+`with` already exists, and runs `__exit__` at the end of the body and before
+a `return`, `break` or `continue` that leaves it. An error in the body still
+stops the program without it. With `try` it has to mean what CPython means:
 
 19. `__exit__` runs exactly once on every way out of the body: the same list
     as rule 11, and in the same order around `return value`.
@@ -448,17 +449,6 @@ IDE must check first and say so.
 
 Not tested: Safari itself, or an iPad. `run.sh` says how to open the page on
 a device.
-
-## Wrong today, without any `try`
-
-Found while measuring. Catching errors makes both easier to notice.
-
-- **`break` and `continue` out of a `with` skip `__exit__`**, on both
-  backends. `return` as the last line of the body is refused with a
-  misleading message about a missing return value. Rule 19 covers all
-  three.
-- **`xs[i()] += v()` calls `i` twice**, on both backends and in different
-  orders (browser `i v i`, native `i i v`; CPython `i v`).
 
 ## Decided 2026-12-15
 

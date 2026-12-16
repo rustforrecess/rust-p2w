@@ -654,8 +654,9 @@ impl<'a> Parser<'a> {
             ));
         }
         // Augmented assignment `target OP= rhs` desugars to `target = target OP
-        // rhs` (the target is read once textually; a side-effecting index is
-        // re-evaluated — a documented v1 simplification). `+=`, `*=`, `-=`,
+        // rhs`. Python works out the parts of the target once, before `rhs`;
+        // `target_once` stores them where reading them again could differ.
+        // `+=`, `*=`, `-=`,
         // `|=`, `&=`, `^=` keep their own in-place operators (IAdd, ...): on
         // a list or set they change that object, which `target = target OP
         // rhs` must not.
@@ -684,39 +685,47 @@ impl<'a> Parser<'a> {
                         span: (0, 0),
                     })
                 }
-                ExprKind::Index(target, index) => {
+                ExprKind::Index(mut target, mut index) => {
+                    let stored = self.target_once([&mut *target, &mut *index], &rhs);
                     let read = Expr {
                         kind: ExprKind::Index(target.clone(), index.clone()),
                         line,
                         span: (0, 0),
                         full_span: (0, 0),
                     };
-                    Ok(Stmt {
-                        kind: StmtKind::SetIndex {
-                            target: *target,
-                            index: *index,
-                            value: combined(read, rhs),
+                    Ok(self.after(
+                        stored,
+                        Stmt {
+                            kind: StmtKind::SetIndex {
+                                target: *target,
+                                index: *index,
+                                value: combined(read, rhs),
+                            },
+                            line,
+                            span: (0, 0),
                         },
-                        line,
-                        span: (0, 0),
-                    })
+                    ))
                 }
-                ExprKind::Attr(obj, attr) => {
+                ExprKind::Attr(mut obj, attr) => {
+                    let stored = self.target_once([&mut *obj], &rhs);
                     let read = Expr {
                         kind: ExprKind::Attr(obj.clone(), attr.clone()),
                         line,
                         span: (0, 0),
                         full_span: (0, 0),
                     };
-                    Ok(Stmt {
-                        kind: StmtKind::SetAttr {
-                            obj: *obj,
-                            attr,
-                            value: combined(read, rhs),
+                    Ok(self.after(
+                        stored,
+                        Stmt {
+                            kind: StmtKind::SetAttr {
+                                obj: *obj,
+                                attr,
+                                value: combined(read, rhs),
+                            },
+                            line,
+                            span: (0, 0),
                         },
-                        line,
-                        span: (0, 0),
-                    })
+                    ))
                 }
                 _ => Err(CompileError::at(
                     line,
@@ -1246,18 +1255,18 @@ impl<'a> Parser<'a> {
     }
 
     /// `with EXPR as NAME: BODY` desugars to:
-    /// `.with0 = EXPR; NAME = .with0.__enter__(); BODY; .with0.__exit__(None, None, None)`
-    /// — real Python desugars through `try`/`finally` so `__exit__` still runs
-    /// if the body raises, but this subset has no `raise`/`try` yet (nothing
-    /// can trap and keep running afterward regardless), so the plain
-    /// sequential form is faithful to everything p2w can currently do; this
-    /// is worth revisiting the day exceptions land. `__enter__`/`__exit__`
-    /// are ordinary method calls here — whatever dispatches `.append()` to a
-    /// builtin list or a user class's own method handles these the same way,
-    /// so this works for any object implementing the protocol, not just a
-    /// compiler-special-cased one. `as NAME` is required for now (every
-    /// context manager this subset ships wants the bound value); bare
-    /// `with EXPR:` can be added if a real case needs it.
+    /// `.u0 = EXPR; NAME = .u0.__enter__(); BODY; .u0.__exit__(None, None, None)`
+    /// with the same `__exit__` call before every `return`, `break` and
+    /// `continue` that leaves BODY ([`Self::exit_before_jumps`]), and none at
+    /// the end of a BODY that never gets there. Python runs `__exit__` when
+    /// the body raises, too; with no `try` yet a raise ends the program, so
+    /// nothing could see the difference except what `__exit__` itself prints
+    /// (docs/EXCEPTIONS.md, rule 19). `__enter__`/`__exit__` are ordinary
+    /// method calls here: whatever dispatches `.append()` to a builtin list
+    /// or a user class's own method handles these the same way, so this works
+    /// for any object implementing the protocol. `as NAME` is required for
+    /// now (every context manager this subset ships wants the bound value);
+    /// bare `with EXPR:` can be added if a real case needs it.
     fn with_stmt(&mut self) -> Result<Stmt> {
         let line = self.line();
         self.eat_keyword("with")?;
@@ -1308,8 +1317,6 @@ impl<'a> Parser<'a> {
             span: (0, 0),
         });
 
-        self.pending.extend(body);
-
         let exit_call = Expr {
             kind: ExprKind::MethodCall(
                 Box::new(tmp_ref()),
@@ -1320,13 +1327,72 @@ impl<'a> Parser<'a> {
             span: (0, 0),
             full_span: (0, 0),
         };
-        self.pending.push(Stmt {
+        let exit = Stmt {
             kind: StmtKind::Expr(exit_call),
             line,
             span: (0, 0),
-        });
+        };
+        let ends = body.iter().any(never_finishes);
+        let body = self.exit_before_jumps(body, &exit, false);
+        self.pending.extend(body);
+        if !ends {
+            self.pending.push(exit);
+        }
 
         Ok(primary)
+    }
+
+    /// `body` with `exit` (a `with`'s `__exit__` call) before each statement
+    /// that jumps out of it. `return value` works the value out first, as
+    /// Python does. A `break` or `continue` of a loop inside the body stays
+    /// inside it (`in_loop`), so it gets none. With one `with` inside
+    /// another, the inner one is already done: its exit comes first.
+    fn exit_before_jumps(&mut self, body: Vec<Stmt>, exit: &Stmt, in_loop: bool) -> Vec<Stmt> {
+        let mut out = Vec::with_capacity(body.len());
+        for mut s in body {
+            match &mut s.kind {
+                StmtKind::Return(value) => {
+                    if let Some(v) = value.take() {
+                        let tmp = self.fresh_tmp();
+                        let at = |kind| Expr {
+                            kind,
+                            line: v.line,
+                            span: v.span,
+                            full_span: v.full_span,
+                        };
+                        *value = Some(at(ExprKind::Name(tmp.clone())));
+                        out.push(Stmt {
+                            kind: StmtKind::Assign(tmp, v),
+                            line: s.line,
+                            span: (0, 0),
+                        });
+                    }
+                    out.push(exit.clone());
+                }
+                StmtKind::Break | StmtKind::Continue if !in_loop => out.push(exit.clone()),
+                StmtKind::If {
+                    body,
+                    elifs,
+                    else_body,
+                    ..
+                } => {
+                    for b in std::iter::once(body)
+                        .chain(elifs.iter_mut().map(|(_, b)| b))
+                        .chain(else_body.iter_mut())
+                    {
+                        *b = self.exit_before_jumps(std::mem::take(b), exit, in_loop);
+                    }
+                }
+                StmtKind::While { body, .. }
+                | StmtKind::For { body, .. }
+                | StmtKind::ForEach { body, .. } => {
+                    *body = self.exit_before_jumps(std::mem::take(body), exit, true);
+                }
+                _ => {}
+            }
+            out.push(s);
+        }
+        out
     }
 
     fn for_stmt(&mut self) -> Result<Stmt> {
@@ -1440,6 +1506,84 @@ impl<'a> Parser<'a> {
             }
             other => Err(self.err(format!("expected a loop variable, found {other:?}"))),
         }
+    }
+
+    /// Store the parts of an augmented assignment's target in temporaries,
+    /// returning the assignments, when reading a part a second time could do
+    /// something again or give something else: it makes a call, or `rhs` makes
+    /// one that could change what it reads (an attribute, an item, a variable
+    /// some function declares `global`). All parts are stored or none, so they
+    /// keep their order. Plain targets such as `xs[i] += 1` are left as they
+    /// are, the shape the block view and the native fast paths look for.
+    fn target_once<const N: usize>(&mut self, parts: [&mut Expr; N], rhs: &Expr) -> Vec<Stmt> {
+        let rhs_calls = contains_call(rhs);
+        if !parts
+            .iter()
+            .any(|p| contains_call(p) || (rhs_calls && self.a_call_could_change(p)))
+        {
+            return Vec::new();
+        }
+        let mut stored = Vec::new();
+        for part in parts {
+            if matches!(part.kind, ExprKind::Int(_) | ExprKind::Str(_)) {
+                continue;
+            }
+            let tmp = self.fresh_tmp();
+            let name = Expr {
+                kind: ExprKind::Name(tmp.clone()),
+                line: part.line,
+                span: part.span,
+                full_span: part.full_span,
+            };
+            let line = part.line;
+            stored.push(Stmt {
+                kind: StmtKind::Assign(tmp, std::mem::replace(part, name)),
+                line,
+                span: (0, 0),
+            });
+        }
+        stored
+    }
+
+    /// Could a call made between two readings of `e` change its value? Not
+    /// for a literal, nor for a variable no function declares `global`.
+    fn a_call_could_change(&self, e: &Expr) -> bool {
+        match &e.kind {
+            ExprKind::Int(_)
+            | ExprKind::Float(_)
+            | ExprKind::Bool(_)
+            | ExprKind::NoneLit
+            | ExprKind::Str(_) => false,
+            ExprKind::Name(n) => self.declared_global(n),
+            ExprKind::Unary(_, a) => self.a_call_could_change(a),
+            ExprKind::Bin(_, a, b) => self.a_call_could_change(a) || self.a_call_could_change(b),
+            _ => true,
+        }
+    }
+
+    /// Is `name` listed in a `global` statement anywhere in the program?
+    fn declared_global(&self, name: &str) -> bool {
+        let mut in_global = false;
+        self.toks.iter().any(|t| {
+            match &t.tok {
+                Tok::Newline => in_global = false,
+                Tok::Name(n) if n == "global" => in_global = true,
+                Tok::Name(n) => return in_global && n == name,
+                _ => {}
+            }
+            false
+        })
+    }
+
+    /// `last` as one statement's result, after the statements in `first`.
+    fn after(&mut self, mut first: Vec<Stmt>, last: Stmt) -> Stmt {
+        if first.is_empty() {
+            return last;
+        }
+        let primary = first.remove(0);
+        self.pending.extend(first);
+        self.pending.push(last);
+        primary
     }
 
     fn fresh_tmp(&mut self) -> String {
@@ -2744,6 +2888,23 @@ fn set_lines(e: &mut Expr, line: usize) {
 }
 
 /// Whether the expression contains a function call (side effects possible).
+/// Does control never get past `s`? It jumps away, or loops forever.
+fn never_finishes(s: &Stmt) -> bool {
+    match &s.kind {
+        StmtKind::Return(_) | StmtKind::Break | StmtKind::Continue => true,
+        StmtKind::If {
+            body,
+            elifs,
+            else_body: Some(else_body),
+            ..
+        } => {
+            let ends = |b: &[Stmt]| b.iter().any(never_finishes);
+            ends(body) && elifs.iter().all(|(_, b)| ends(b)) && ends(else_body)
+        }
+        _ => crate::check::diverges(s),
+    }
+}
+
 fn contains_call(e: &Expr) -> bool {
     match &e.kind {
         ExprKind::Call(..) | ExprKind::MethodCall(..) => true,
@@ -3164,9 +3325,7 @@ mod tests {
     #[test]
     fn with_statement_desugars_to_enter_body_exit() {
         // `with ctx() as x: body` -> `.u0 = ctx(); x = .u0.__enter__(); body;
-        // .u0.__exit__(None, None, None)` — no try/finally (this subset has
-        // no raise/try yet, so nothing can trap and keep running afterward
-        // regardless; see the doc comment on `with_stmt`).
+        // .u0.__exit__(None, None, None)`.
         let stmts = parse_src("with ctx() as x:\n    use(x)\n").unwrap();
         assert_eq!(stmts.len(), 4, "{stmts:?}");
         // .u0 = ctx()

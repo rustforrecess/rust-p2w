@@ -3064,3 +3064,45 @@ fn define_host_stand_ins(linker: &mut Linker<Io>, engine: &Engine) {
         }
     }
 }
+
+/// The probes of these groups (tests/common) in the Stepper: the parser
+/// expands `with` and `+=`, so every surface must print the same.
+#[test]
+fn leaving_a_with_and_augmented_targets_match_in_the_stepper() {
+    let mut ran = 0;
+    for g in common::groups() {
+        if ![
+            "Leaving a with",
+            "Augmented assignment works out its target once",
+        ]
+        .contains(&g.title)
+        {
+            continue;
+        }
+        for p in g.probes {
+            let common::Outcome::Value(want) = common::probe(p.src) else {
+                panic!("{}: did not run to the end", p.shown);
+            };
+            let mut vm = rust_p2w::Vm::new(p.src).expect("compiles");
+            while vm.is_paused() {
+                vm.step();
+            }
+            assert_eq!(*vm.status(), rust_p2w::Status::Finished, "{}", p.shown);
+            assert_eq!(vm.output().trim_end(), want.trim_end(), "{}", p.shown);
+            ran += 1;
+        }
+    }
+    assert_eq!(ran, 10);
+}
+
+/// The parser stores parts of `with` and `+=` under names no program can
+/// write. A diagnostic must never show one to a student.
+#[test]
+fn diagnostics_never_show_the_parsers_own_names() {
+    let src = "def at(n):\n    return n\ndef f():\n    xs = [1]\n    with open(\"a\") as g:\n        xs[at(0)] += at(1)\n        return xs\nprint(f())\n";
+    let (_, lints) = rust_p2w::analyze(src);
+    assert!(!lints.is_empty(), "the program should have some advice");
+    for l in lints {
+        assert!(!l.message.contains("`."), "{}", l.message);
+    }
+}

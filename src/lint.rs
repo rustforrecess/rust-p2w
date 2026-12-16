@@ -1987,8 +1987,9 @@ fn decl_scope(
 ) {
     for s in stmts {
         match &s.kind {
+            // A name starting with `.` is the parser's own (`with`, `+=`).
             StmtKind::Assign(name, value) => {
-                if seen.insert(name.clone()) {
+                if !name.starts_with('.') && seen.insert(name.clone()) {
                     let msg = match literal_type_name(value) {
                         Some(ty) => format!(
                             "first time `{name}` is created in this scope — spelling it \

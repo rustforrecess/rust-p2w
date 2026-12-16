@@ -519,3 +519,27 @@ A function's `global` names are the module's variables: assigning one sets the m
 | `nested` | value | `1 15` |
 | `unpack` | value | `1 2` |
 | `toplevel` | value | `3` |
+
+## Leaving a with
+
+`__exit__` runs once on every way out of the body, after a `return`'s value is worked out, as in CPython (docs/EXCEPTIONS.md, rule 19). The parser places the calls, so both backends agree by construction.
+
+| program | where | result |
+|---|---|---|
+| `break and continue` | value | `in 0 ⏎ body 0 ⏎ out 0 ⏎ in 1 ⏎ out 1 ⏎ in 2 ⏎ out 2 ⏎ end` |
+| `return t(5): the value, then __exit__` | value | `in a ⏎ t 5 ⏎ out a ⏎ 5` |
+| `nested, inner first` | value | `in a ⏎ in b ⏎ out b ⏎ out a ⏎ end ⏎ in a ⏎ in b ⏎ out b ⏎ out a ⏎ r ⏎ in a ⏎ in b ⏎ out b ⏎ between ⏎ out a ⏎ in a ⏎ in b ⏎ ou…` |
+| `a loop inside keeps its own break` | value | `in a ⏎ 0 ⏎ 1 ⏎ body ⏎ out a` |
+| `returns a list[int]` | value | `in a ⏎ out a ⏎ [3] [9, 9]` |
+
+## Augmented assignment works out its target once
+
+`xs[f()] += g()` calls `f` once, before `g`, as in CPython. The parser stores the parts of the target whenever reading them again could differ.
+
+| program | where | result |
+|---|---|---|
+| `xs[t(1)] += t(5)` | value | `t 1 ⏎ t 5 ⏎ [1, 7]` |
+| `b[t(1)][t(0)] += t(10)` | value | `t 1 ⏎ t 0 ⏎ t 10 ⏎ [[1, 2], [13, 4]]` |
+| `c[q.pop()] += 1` | value | `[1, 2] []` |
+| `the right side changes self.i` | value | `[15, 20] 1` |
+| `the right side changes a global index` | value | `[15, 20]` |

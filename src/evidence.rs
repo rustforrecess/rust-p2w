@@ -97,6 +97,8 @@ impl Counter {
     fn walk_stmt(&mut self, s: &Stmt) {
         match &s.kind {
             StmtKind::Expr(e) => self.walk_expr(e),
+            // The parser's own temporary (`with`, `+=`), not the student's.
+            StmtKind::Assign(name, e) if name.starts_with('.') => self.walk_expr(e),
             StmtKind::Assign(_, e) | StmtKind::AnnAssign { value: e, .. } => {
                 self.bump("variable");
                 self.walk_expr(e);

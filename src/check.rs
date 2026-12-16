@@ -1127,7 +1127,7 @@ fn falls_off_the_end(stmts: &[Stmt]) -> bool {
 /// is fine — that path returns a value; the point is only that control never
 /// reaches the statement after the loop. A `raise` diverges too: with no
 /// `try` yet it ends the program, so nothing after it runs.
-fn diverges(s: &Stmt) -> bool {
+pub(crate) fn diverges(s: &Stmt) -> bool {
     if matches!(s.kind, StmtKind::Raise { .. }) {
         return true;
     }

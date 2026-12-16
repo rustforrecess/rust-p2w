@@ -1174,6 +1174,58 @@ pub fn groups() -> Vec<Group> {
                 p("toplevel", "global q\nq = 3\nprint(q)\n"),
             ],
         },
+        Group {
+            title: "Leaving a with",
+            note: "`__exit__` runs once on every way out of the body, after a `return`'s value is worked out, as in CPython (docs/EXCEPTIONS.md, rule 19). The parser places the calls, so both backends agree by construction.",
+            probes: vec![
+                p(
+                    "break and continue",
+                    "class G:\n    def __init__(self, n):\n        self.n = n\n    def __enter__(self):\n        print('in', self.n)\n        return self\n    def __exit__(self, a, b, c):\n        print('out', self.n)\nfor i in range(4):\n    with G(i) as g:\n        if i == 1:\n            continue\n        if i == 2:\n            break\n        print('body', i)\nprint('end')\n",
+                ),
+                p(
+                    "return t(5): the value, then __exit__",
+                    "class G:\n    def __init__(self, n):\n        self.n = n\n    def __enter__(self):\n        print('in', self.n)\n        return self\n    def __exit__(self, a, b, c):\n        print('out', self.n)\ndef t(x):\n    print('t', x)\n    return x\ndef f():\n    with G('a') as g:\n        return t(5)\nprint(f())\n",
+                ),
+                p(
+                    "nested, inner first",
+                    "class G:\n    def __init__(self, n):\n        self.n = n\n    def __enter__(self):\n        print('in', self.n)\n        return self\n    def __exit__(self, a, b, c):\n        print('out', self.n)\ndef f(n):\n    for i in range(2):\n        with G('a') as a:\n            with G('b') as b:\n                if n == 0:\n                    break\n                if n == 1:\n                    return 'r'\n            print('between')\n    return 'end'\nfor n in range(3):\n    print(f(n))\n",
+                ),
+                p(
+                    "a loop inside keeps its own break",
+                    "class G:\n    def __init__(self, n):\n        self.n = n\n    def __enter__(self):\n        print('in', self.n)\n        return self\n    def __exit__(self, a, b, c):\n        print('out', self.n)\nwith G('a') as a:\n    for i in range(5):\n        if i == 2:\n            break\n        print(i)\n    print('body')\n",
+                ),
+                p(
+                    "returns a list[int]",
+                    "class G:\n    def __init__(self, n):\n        self.n = n\n    def __enter__(self):\n        print('in', self.n)\n        return self\n    def __exit__(self, a, b, c):\n        print('out', self.n)\ndef f(n: int) -> list[int]:\n    xs: list[int] = [n]\n    with G('a') as g:\n        return xs\na = f(3)\nb = [9, 9]\nprint(a, b)\n",
+                ),
+            ],
+        },
+        Group {
+            title: "Augmented assignment works out its target once",
+            note: "`xs[f()] += g()` calls `f` once, before `g`, as in CPython. The parser stores the parts of the target whenever reading them again could differ.",
+            probes: vec![
+                p(
+                    "xs[t(1)] += t(5)",
+                    "def t(x):\n    print('t', x)\n    return x\nxs = [1, 2]\nxs[t(1)] += t(5)\nprint(xs)\n",
+                ),
+                p(
+                    "b[t(1)][t(0)] += t(10)",
+                    "def t(x):\n    print('t', x)\n    return x\nb = [[1, 2], [3, 4]]\nb[t(1)][t(0)] += t(10)\nprint(b)\n",
+                ),
+                p(
+                    "c[q.pop()] += 1",
+                    "q = [0, 1, 1]\nc = [0, 0]\nwhile len(q) > 0:\n    c[q.pop()] += 1\nprint(c, q)\n",
+                ),
+                p(
+                    "the right side changes self.i",
+                    "class P:\n    def __init__(self):\n        self.i = 0\n        self.xs = [10, 20]\n    def step(self):\n        self.i = 1\n        return 5\n    def go(self):\n        self.xs[self.i] += self.step()\np = P()\np.go()\nprint(p.xs, p.i)\n",
+                ),
+                p(
+                    "the right side changes a global index",
+                    "i = 0\nxs = [10, 20]\ndef step():\n    global i\n    i = 1\n    return 5\nxs[i] += step()\nprint(xs)\n",
+                ),
+            ],
+        },
     ]
 }
 
