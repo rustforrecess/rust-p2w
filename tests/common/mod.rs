@@ -1384,6 +1384,28 @@ pub fn groups() -> Vec<Group> {
                 ),
             ],
         },
+        Group {
+            title: "repr() and str() ask once",
+            note: "A class's `__repr__` runs once each time its text is wanted, as in CPython. Native used to ask twice, once for the length and once for the text, and wrote past its memory when the second was longer.",
+            probes: vec![
+                p(
+                    "repr runs once",
+                    "class R:\n    def __init__(self):\n        self.n = 0\n    def __repr__(self):\n        print('asked')\n        self.n = self.n + 1\n        return 'R' * self.n\nr = R()\nprint(str([r]), repr(r), f'{(r, 1)}')\nprint([r])\n",
+                ),
+                p(
+                    "a container's text comes whole",
+                    "class R:\n    def __repr__(self):\n        print('asked')\n        return 'R'\nr = R()\nprint({'a': r})\nprint('x', [r, (r, 1)], {1: [r]}, 'y')\nclass B:\n    def __repr__(self):\n        raise ValueError('no repr')\nprint('before', [1, B()])\n",
+                ),
+                p(
+                    "repr that grows",
+                    "class G:\n    def __init__(self):\n        self.n = 1\n    def __repr__(self):\n        self.n = self.n * 40\n        return 'g' * self.n\ng = G()\nkeep = ['before']\ns = str([g])\nafter = ['after']\nprint(len(s), len(repr(g)), keep, after)\n",
+                ),
+                p(
+                    "str of text is itself",
+                    "a = 'hi'\nb = str(a)\nb += '!'\nprint(a, b, str(12), str('é' * 40) == 'é' * 40)\n",
+                ),
+            ],
+        },
     ]
 }
 

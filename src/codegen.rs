@@ -7178,6 +7178,17 @@ fn class_helpers() -> Vec<Func> {
         body: b,
     });
 
+    // $print_whole: print one value, a container as finished text.
+    let mut b = Body::new();
+    b.push("(if (i32.or (i32.or (ref.test (ref $LIST) (local.get $r)) (ref.test (ref $TUPLE) (local.get $r))) (i32.or (ref.test (ref $SET) (local.get $r)) (ref.test (ref $DICT) (local.get $r))))");
+    b.push_in(1, "(then (call $print_str (call $to_str (local.get $r))))");
+    b.push_in(1, "(else (call $print_value (local.get $r))))");
+    fs.push(Func {
+        signature: "(func $print_whole (param $r (ref null any))".into(),
+        locals: vec![],
+        body: b,
+    });
+
     // $object_display: print an instance via its string form ($object_to_str
     // builds it — __str__/__repr__ result or the `<Name object>` default).
     let mut b = Body::new();
@@ -8060,7 +8071,14 @@ impl Gen {
                     Some(local) => local,
                     None => self.value_expr(cx, arg)?,
                 };
-                out.push(format!("(call $print_value {v})"));
+                // With classes, a container's text can come from a `__repr__`
+                // that prints or raises: make all of it first, as CPython does.
+                let print = if self.classes.is_empty() {
+                    "$print_value"
+                } else {
+                    "$print_whole"
+                };
+                out.push(format!("(call {print} {v})"));
             }
         }
         emit_char(out, b'\n');

@@ -616,3 +616,14 @@ A dict key or set member can't be a list, a dict, a set, or a tuple holding one,
 | `a method text doesn't have` | trap | `1 ⏎  ⏎ AttributeError: 'str' object has no attribute 'pop'` |
 | `a method with too few arguments` | trap | `TypeError: method called with the wrong number of arguments` |
 | `d.update(5)` | trap | `TypeError: 'int' object is not iterable` |
+
+## repr() and str() ask once
+
+A class's `__repr__` runs once each time its text is wanted, as in CPython. Native used to ask twice, once for the length and once for the text, and wrote past its memory when the second was longer.
+
+| program | where | result |
+|---|---|---|
+| `repr runs once` | value | `asked ⏎ asked ⏎ asked ⏎ [R] RR (RRR, 1) ⏎ asked ⏎ [RRRR]` |
+| `a container's text comes whole` | trap | `asked ⏎ {'a': R} ⏎ x asked ⏎ asked ⏎ [R, (R, 1)] asked ⏎ {1: [R]} y ⏎ before  ⏎ ValueError: no repr` |
+| `repr that grows` | value | `42 1600 ['before'] ['after']` |
+| `str of text is itself` | value | `hi hi! 12 True` |

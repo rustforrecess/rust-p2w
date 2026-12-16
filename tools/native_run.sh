@@ -27,6 +27,7 @@ cargo rustc --manifest-path runtime/Cargo.toml --release \
   echo "FAIL: runtime staticlib build"; exit 1; }
 LIB=$(cargo metadata --manifest-path runtime/Cargo.toml --format-version 1 --no-deps \
   | sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p')/release/p2w_rt.lib
+[ -f "$LIB" ] || LIB=$(dirname "$LIB")/libp2w_rt.a # its name on Linux and macOS
 [ -f "$LIB" ] || { echo "FAIL: staticlib not found at $LIB"; exit 1; }
 
 # The emitter, built once and run directly: one build for the whole run, so
@@ -832,6 +833,11 @@ run_case augmented_pop_index 'q = [0, 1, 1]\nc = [0, 0]\nwhile len(q) > 0:\n    
 run_case augmented_attr_moves 'class P:\n    def __init__(self):\n        self.i = 0\n        self.xs = [10, 20]\n    def step(self):\n        self.i = 1\n        return 5\n    def go(self):\n        self.xs[self.i] += self.step()\np = P()\np.go()\nprint(p.xs, p.i)\n' "[15, 20] 1" || fails=$((fails+1))
 run_case augmented_global_moves 'i = 0\nxs = [10, 20]\ndef step():\n    global i\n    i = 1\n    return 5\nxs[i] += step()\nprint(xs)\n' "[15, 20]" || fails=$((fails+1))
 run_case return_alias_of_typed_list 'def g(n: int) -> list[int]:\n    xs: list[int] = [n]\n    y = xs\n    return y\na = g(3)\nb = [9, 9]\nprint(a, b)\n' "[3] [9, 9]" || fails=$((fails+1))
+# __repr__ runs once (values from CPython).
+run_case repr_once 'class R:\n    def __init__(self):\n        self.n = 0\n    def __repr__(self):\n        print("asked")\n        self.n = self.n + 1\n        return "R" * self.n\nr = R()\nprint(str([r]), repr(r), f"{(r, 1)}")\nprint([r])\n' 'asked\nasked\nasked\n[R] RR (RRR, 1)\nasked\n[RRRR]' || fails=$((fails+1))
+run_case_trap repr_whole 'class R:\n    def __repr__(self):\n        print("asked")\n        return "R"\nr = R()\nprint({"a": r})\nprint("x", [r, (r, 1)], {1: [r]}, "y")\nclass B:\n    def __repr__(self):\n        raise ValueError("no repr")\nprint("before", [1, B()])\n' "asked\n{'a': R}\nx asked\nasked\n[R, (R, 1)] asked\n{1: [R]} y\nbefore \nValueError: no repr" || fails=$((fails+1))
+run_case repr_grows 'class G:\n    def __init__(self):\n        self.n = 1\n    def __repr__(self):\n        self.n = self.n * 40\n        return "g" * self.n\ng = G()\nkeep = ["before"]\ns = str([g])\nafter = ["after"]\nprint(len(s), len(repr(g)), keep, after)\n' '42 1600 ['\''before'\''] ['\''after'\'']' || fails=$((fails+1))
+run_case str_of_text 'a = "hi"\nb = str(a)\nb += "!"\nprint(a, b, str(12), str("é" * 40) == "é" * 40)\n' 'hi hi! 12 True' || fails=$((fails+1))
 # Keys, and errors that name their class (values from CPython).
 run_case hash_ok 'd = {}\nk = (1, (2, "a"))\nd[k] = 1\ns = {1, (2, 3)}\nprint(d[k], k in d, (2, 3) in s, {1} in s)\n' '1 True True False' || fails=$((fails+1))
 run_case dict_literal 'def t(x):\n    print(x)\n    return x\nd = {t("a"): t(1), t("b"): t(2), t("a"): t(3)}\nprint(d, len(d))\n' 'a\n1\nb\n2\na\n3\n{'\''a'\'': 3, '\''b'\'': 2} 2' || fails=$((fails+1))

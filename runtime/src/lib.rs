@@ -500,20 +500,12 @@ pub extern "C" fn p2w_str_of(v: Value) -> Value {
 }
 
 fn try_str_of(v: Value) -> R<Value> {
-    let mut n = 0usize;
-    write_value(v, &mut |_| n += 1)?;
-    let p = alloc(12 + n);
-    wr(p, T_STR);
-    wr(p + 4, 1);
-    live_inc();
-    let out = Held(p as Value);
-    wr(p + 8, n as u32);
-    let mut i = 0usize;
-    write_value(v, &mut |b| {
-        wr_byte(p + 12 + i, b);
-        i += 1;
-    })?;
-    Ok(out.give())
+    if is_heap(v) && obj_tag(v) == T_STR {
+        return Ok(owned(v)); // text is its own str()
+    }
+    let mut text = Text::new();
+    write_value(v, &mut |b| text.push(b))?;
+    Ok(text.finish())
 }
 
 /// `repr(v)` as a fresh string: `write_repr`, the form containers print
@@ -524,20 +516,9 @@ pub extern "C" fn p2w_repr_of(v: Value) -> Value {
 }
 
 fn try_repr_of(v: Value) -> R<Value> {
-    let mut n = 0usize;
-    write_repr(v, &mut |_| n += 1)?;
-    let p = alloc(12 + n);
-    wr(p, T_STR);
-    wr(p + 4, 1);
-    live_inc();
-    let out = Held(p as Value);
-    wr(p + 8, n as u32);
-    let mut i = 0usize;
-    write_repr(v, &mut |b| {
-        wr_byte(p + 12 + i, b);
-        i += 1;
-    })?;
-    Ok(out.give())
+    let mut text = Text::new();
+    write_repr(v, &mut |b| text.push(b))?;
+    Ok(text.finish())
 }
 
 /// Resolve Python slice bounds against `len`: apply the `V_NONE` defaults and
@@ -5346,7 +5327,7 @@ pub extern "C" fn p2w_print(v: Value) {
 }
 
 fn try_print(v: Value) -> R<()> {
-    write_value(v, &mut |c| unsafe { p2w_putc(c) })?;
+    try_write(v)?;
     unsafe { p2w_putc(b'\n') };
     Ok(())
 }
@@ -5360,8 +5341,25 @@ pub extern "C" fn p2w_write(v: Value) {
 }
 
 fn try_write(v: Value) -> R<()> {
-    write_value(v, &mut |c| unsafe { p2w_putc(c) })?;
-    Ok(())
+    // A program's own `__repr__` can print, or raise, so the whole text is made
+    // before any of it is written, as in CPython.
+    let text = Held(if holds_object(v) { try_str_of(v)? } else { 0 });
+    let v = if text.0 != 0 { text.0 } else { v };
+    write_value(v, &mut |c| unsafe { p2w_putc(c) })
+}
+
+/// Does this list, tuple, set or dict hold an instance, at any depth?
+fn holds_object(v: Value) -> bool {
+    if !is_heap(v) {
+        return false;
+    }
+    let o = v as usize;
+    let inside = |v: Value| is_obj(v) || holds_object(v);
+    match obj_tag(v) {
+        T_LIST | T_TUPLE | T_SET => (0..coll_len(o)).any(|i| inside(list_get(o, i))),
+        T_DICT => (0..coll_len(o)).any(|i| inside(dict_key(o, i)) || inside(dict_val(o, i))),
+        _ => false,
+    }
 }
 
 /// Emit a single byte (a `print` separator space or the closing newline).
@@ -5401,47 +5399,15 @@ fn try_input(prompt: Value) -> R<Value> {
             unsafe { p2w_putc(str_byte(prompt, i)) };
         }
     }
-    // Grow-by-doubling heap string (no_std: no Vec) — same consume-and-copy
-    // shape as p2w_add_assign's grow path.
-    let mut cap = 32usize;
-    let mut p = alloc(12 + cap);
-    wr(p, T_STR);
-    wr(p + 4, 1);
-    live_inc();
-    let mut n = 0usize;
+    let mut line = Text::new();
     loop {
-        let c = unsafe { p2w_getc() };
-        if c < 0 && n == 0 {
-            p2w_release(p as Value);
-            return Err(raise(&messages::INPUT_END));
+        match unsafe { p2w_getc() } {
+            c if c < 0 && line.len == 0 => return Err(raise(&messages::INPUT_END)),
+            c if c < 0 || c == i32::from(b'\n') => return Ok(line.finish()),
+            c if c == i32::from(b'\r') => {}
+            c => line.push(c as u8),
         }
-        if c < 0 || c == i32::from(b'\n') {
-            break;
-        }
-        if c == i32::from(b'\r') {
-            continue;
-        }
-        if n == cap {
-            cap *= 2;
-            let np = alloc(12 + cap);
-            if np == 0 {
-                stop("out of memory");
-            }
-            wr(np, T_STR);
-            wr(np + 4, 1);
-            live_inc();
-            wr(np + 8, n as u32);
-            for i in 0..n {
-                wr_byte(np + 12 + i, rd_byte(p + 12 + i));
-            }
-            p2w_release(p as Value);
-            p = np;
-        }
-        wr_byte(p + 12 + n, c as u8);
-        n += 1;
     }
-    wr(p + 8, n as u32);
-    Ok(p as Value)
 }
 
 /// `format(v, spec)` with the spec pre-parsed by the compiler (same contract
@@ -5934,6 +5900,51 @@ impl Held {
 impl Drop for Held {
     fn drop(&mut self) {
         p2w_release(self.0);
+    }
+}
+
+/// Text written a byte at a time, growing as it goes. One pass matters: the
+/// text can come from a program's own `__repr__`, which must run once, and
+/// could be longer if it ran again.
+struct Text {
+    buf: Held,
+    cap: usize,
+    len: usize,
+}
+impl Text {
+    fn new() -> Text {
+        let mut text = Text {
+            buf: Held(0), // nothing yet: releasing 0 does nothing
+            cap: 0,
+            len: 0,
+        };
+        text.grow(32);
+        text
+    }
+    fn grow(&mut self, cap: usize) {
+        let p = alloc(12 + cap);
+        wr(p, T_STR);
+        wr(p + 4, 1);
+        live_inc();
+        for i in 0..self.len {
+            wr_byte(p + 12 + i, str_byte(self.buf.0, i));
+        }
+        wr(p + 8, self.len as u32);
+        self.buf = Held(p as Value); // releases the old one
+        self.cap = cap;
+    }
+    fn push(&mut self, b: u8) {
+        if self.len == self.cap {
+            self.grow(self.cap * 2);
+        }
+        let p = self.buf.0 as usize;
+        wr_byte(p + 12 + self.len, b);
+        self.len += 1;
+        wr(p + 8, self.len as u32);
+    }
+    /// The finished string, in no more memory than it needs.
+    fn finish(self) -> Value {
+        str_alloc_sized(self.len, |i| str_byte(self.buf.0, i))
     }
 }
 

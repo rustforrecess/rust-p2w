@@ -220,7 +220,8 @@ changed. A program that should survive an error catches it.
 
 ## How native carries an error out
 
-The design for step 1 of `try` (2026-12-16, not built).
+The design for step 1 of `try` (2026-12-16). The runtime's half is built: its
+errors come back as results. Compiled code doesn't check for them yet.
 
 - **Raising asks one question: is anything catching?** A counter goes up on
   entering a `try` and down on leaving it. At 0, raising makes the program
@@ -239,6 +240,13 @@ The design for step 1 of `try` (2026-12-16, not built).
   `try` body, and in functions that code running in one can reach. On an
   error it releases what it holds and goes to the handler, or returns 0.
 - **The current error** is in fixed memory, not on the heap.
+- **The checks are added by a pass over the finished function**, not by each
+  of the 130 or so places that emit a call. One table says, for each runtime
+  function, whether it can fail, which arguments it takes over, and whether
+  its result is ours to release. From that the pass works out what is held at
+  every call, adds the check, and releases exactly that on the way out. A
+  function that still holds something at its normal end is a bug the pass
+  reports, so it also checks the code that was there before.
 
 ## When a program stops
 

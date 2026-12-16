@@ -3078,6 +3078,7 @@ fn control_flow_probes_match_in_the_stepper() {
             "Variables with no value yet",
             "Numbers with no answer",
             "Keys, and errors that name their class",
+            "repr() and str() ask once",
         ]
         .contains(&g.title)
         {
@@ -3115,7 +3116,7 @@ fn control_flow_probes_match_in_the_stepper() {
             ran += 1;
         }
     }
-    assert_eq!(ran, 55);
+    assert_eq!(ran, 59);
 }
 
 /// The parser stores parts of `with` and `+=` under names no program can

@@ -2446,6 +2446,10 @@ enum Task {
     RandomCall(String, usize),
     /// Pop `n` values and print them (space-joined + newline).
     Print(usize),
+    /// Print the values left, the next one last; true for the first.
+    PrintRest(Vec<Value>, bool),
+    /// Pop a value ready for display and write it.
+    WriteTop,
     /// Discard the top operand (an expression statement's result).
     Pop,
     /// Pop `argc` args and call `name` (user function -> new frame; else builtin).
@@ -2970,9 +2974,6 @@ impl Vm {
                 {
                     self.push_task(Task::Print(args.len()));
                     for a in args.iter().rev() {
-                        // Instances display via __str__/__repr__ (a frame
-                        // call), so convert each argument after evaluating it.
-                        self.push_task(Task::ToDisplay);
                         self.push_task(Task::Eval(Rc::new(a.clone())));
                     }
                 } else {
@@ -3335,10 +3336,27 @@ impl Vm {
                 for _ in 0..n {
                     vals.push(self.pop_op()?);
                 }
-                vals.reverse();
-                let parts: Vec<String> = vals.iter().map(Value::py_str).collect();
-                self.output.push_str(&parts.join(" "));
-                self.output.push('\n');
+                // Popped last first, so the next to print is at the end.
+                self.push_task(Task::PrintRest(vals, true));
+            }
+            Task::PrintRest(mut vals, first) => {
+                let Some(v) = vals.pop() else {
+                    self.output.push('\n');
+                    return Ok(());
+                };
+                if !first {
+                    self.output.push(' ');
+                }
+                // Each is written as soon as its text is ready: a later one's
+                // `__repr__` can print, or raise.
+                self.push_task(Task::PrintRest(vals, false));
+                self.push_task(Task::WriteTop);
+                self.push_task(Task::ToDisplay);
+                self.push_op(v);
+            }
+            Task::WriteTop => {
+                let text = self.pop_op()?.py_str();
+                self.output.push_str(&text);
             }
             Task::Pop => {
                 self.pop_op()?;
