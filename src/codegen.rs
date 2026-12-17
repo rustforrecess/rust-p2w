@@ -12007,6 +12007,8 @@ fn all_paths_return(body: &[Stmt]) -> bool {
                     && (all_paths_return(body) || all_paths_return(else_body))
             }
             StmtKind::TryFinally { body, .. } => all_paths_return(body),
+            // The clause a `with` watches for errors with.
+            StmtKind::Reraise => true,
             // Loops may run zero times; anything else doesn't return.
             _ => false,
         },

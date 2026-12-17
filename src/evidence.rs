@@ -199,7 +199,9 @@ impl Counter {
             }
             StmtKind::Return(Some(e)) | StmtKind::Raise { message: e, .. } => self.walk_expr(e),
             StmtKind::Try { .. } | StmtKind::TryFinally { .. } => {
-                self.bump("exception");
+                if s.span != (0, 0) {
+                    self.bump("exception"); // not a `with`
+                }
                 for b in s.try_blocks() {
                     self.walk_stmts(b);
                 }

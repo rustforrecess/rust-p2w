@@ -1462,14 +1462,24 @@ impl<'a> Parser<'a> {
         })
     }
 
-    /// `with EXPR as NAME: BODY` desugars to:
-    /// `.u0 = EXPR; NAME = .u0.__enter__(); BODY; .u0.__exit__(None, None, None)`
-    /// with the same `__exit__` call before every `return`, `break` and
-    /// `continue` that leaves BODY ([`Self::exit_before_jumps`]), and none at
-    /// the end of a BODY that never gets there. Python runs `__exit__` when
-    /// the body raises, too; with no `try` yet a raise ends the program, so
-    /// nothing could see the difference except what `__exit__` itself prints
-    /// (docs/EXCEPTIONS.md, rule 19). `__enter__`/`__exit__` are ordinary
+    /// `with EXPR as NAME: BODY` means, as in Python:
+    ///
+    /// ```python
+    /// .u0 = EXPR
+    /// NAME = .u0.__enter__()
+    /// .u1 = None
+    /// try:
+    ///     try:
+    ///         BODY
+    ///     except Exception:      # any error
+    ///         .u1 = True
+    ///         raise
+    /// finally:
+    ///     .u0.__exit__(.u1, .u1, .u1)
+    /// ```
+    ///
+    /// `__exit__` may only ask whether its arguments are `None`, and can't
+    /// hide the error (`tries.rs`). `__enter__`/`__exit__` are ordinary
     /// method calls here: whatever dispatches `.append()` to a builtin list
     /// or a user class's own method handles these the same way, so this works
     /// for any object implementing the protocol. `as NAME` is required for
@@ -1493,114 +1503,47 @@ impl<'a> Parser<'a> {
         self.expect(&Tok::Newline, "a new line")?;
         let body = self.block()?;
 
-        let tmp = self.fresh_tmp();
-        let none = || Expr {
-            kind: ExprKind::NoneLit,
+        let expr = |kind| Expr {
+            kind,
             line,
             span: (0, 0),
             full_span: (0, 0),
         };
-        let tmp_ref = || Expr {
-            kind: ExprKind::Name(tmp.clone()),
-            line,
-            span: (0, 0),
-            full_span: (0, 0),
-        };
-
-        let primary = Stmt {
-            kind: StmtKind::Assign(tmp.clone(), ctx_expr),
+        let stmt = |kind| Stmt {
+            kind,
             line,
             span: (0, 0),
         };
-
-        let enter_call = Expr {
-            kind: ExprKind::MethodCall(Box::new(tmp_ref()), "__enter__".into(), Vec::new()),
-            line,
-            span: (0, 0),
-            full_span: (0, 0),
+        let manager = self.fresh_tmp();
+        let failed = self.fresh_tmp();
+        let call = |method: &str, args| {
+            expr(ExprKind::MethodCall(
+                Box::new(expr(ExprKind::Name(manager.clone()))),
+                method.into(),
+                args,
+            ))
         };
-        self.pending.push(Stmt {
-            kind: StmtKind::Assign(name, enter_call),
-            line,
-            span: (0, 0),
+        let set_failed = |v| stmt(StmtKind::Assign(failed.clone(), expr(v)));
+        let told = || expr(ExprKind::Name(failed.clone()));
+        let watched = stmt(StmtKind::Try {
+            body,
+            handlers: vec![Handler {
+                classes: vec![CLASSES[0].name.to_string()],
+                body: vec![set_failed(ExprKind::Bool(true)), stmt(StmtKind::Reraise)],
+                line,
+            }],
+            else_body: Vec::new(),
         });
-
-        let exit_call = Expr {
-            kind: ExprKind::MethodCall(
-                Box::new(tmp_ref()),
-                "__exit__".into(),
-                vec![none(), none(), none()],
-            ),
-            line,
-            span: (0, 0),
-            full_span: (0, 0),
-        };
-        let exit = Stmt {
-            kind: StmtKind::Expr(exit_call),
-            line,
-            span: (0, 0),
-        };
-        let ends = body.iter().any(never_finishes);
-        let body = self.exit_before_jumps(body, &exit, false);
-        self.pending.extend(body);
-        if !ends {
-            self.pending.push(exit);
-        }
-
-        Ok(primary)
-    }
-
-    /// `body` with `exit` (a `with`'s `__exit__` call) before each statement
-    /// that jumps out of it. `return value` works the value out first, as
-    /// Python does. A `break` or `continue` of a loop inside the body stays
-    /// inside it (`in_loop`), so it gets none. With one `with` inside
-    /// another, the inner one is already done: its exit comes first.
-    fn exit_before_jumps(&mut self, body: Vec<Stmt>, exit: &Stmt, in_loop: bool) -> Vec<Stmt> {
-        let mut out = Vec::with_capacity(body.len());
-        for mut s in body {
-            match &mut s.kind {
-                StmtKind::Return(value) => {
-                    if let Some(v) = value.take() {
-                        let tmp = self.fresh_tmp();
-                        let at = |kind| Expr {
-                            kind,
-                            line: v.line,
-                            span: v.span,
-                            full_span: v.full_span,
-                        };
-                        *value = Some(at(ExprKind::Name(tmp.clone())));
-                        out.push(Stmt {
-                            kind: StmtKind::Assign(tmp, v),
-                            line: s.line,
-                            span: (0, 0),
-                        });
-                    }
-                    out.push(exit.clone());
-                }
-                StmtKind::Break | StmtKind::Continue if !in_loop => out.push(exit.clone()),
-                StmtKind::If {
-                    body,
-                    elifs,
-                    else_body,
-                    ..
-                } => {
-                    for b in std::iter::once(body)
-                        .chain(elifs.iter_mut().map(|(_, b)| b))
-                        .chain(else_body.iter_mut())
-                    {
-                        *b = self.exit_before_jumps(std::mem::take(b), exit, in_loop);
-                    }
-                }
-                StmtKind::While { body, .. }
-                | StmtKind::For { body, .. }
-                | StmtKind::ForEach { body, .. } => {
-                    *body = self.exit_before_jumps(std::mem::take(body), exit, true);
-                }
-                _ => {}
-            }
-            out.push(s);
-        }
-        out
+        let exit = call("__exit__", vec![told(), told(), told()]);
+        self.pending.extend([
+            stmt(StmtKind::Assign(name, call("__enter__", Vec::new()))),
+            set_failed(ExprKind::NoneLit),
+            stmt(StmtKind::TryFinally {
+                body: vec![watched],
+                finally: vec![stmt(StmtKind::Expr(exit))],
+            }),
+        ]);
+        Ok(stmt(StmtKind::Assign(manager.clone(), ctx_expr)))
     }
 
     fn for_stmt(&mut self) -> Result<Stmt> {
@@ -3526,55 +3469,43 @@ mod tests {
     }
 
     #[test]
-    fn with_statement_desugars_to_enter_body_exit() {
-        // `with ctx() as x: body` -> `.u0 = ctx(); x = .u0.__enter__(); body;
-        // .u0.__exit__(None, None, None)`.
+    fn with_statement_is_a_try_finally() {
         let stmts = parse_src("with ctx() as x:\n    use(x)\n").unwrap();
-        assert_eq!(stmts.len(), 4, "{stmts:?}");
-        // .u0 = ctx()
-        let StmtKind::Assign(tmp, ctx_call) = &stmts[0].kind else {
-            panic!("expected .u0 = ctx(), got {:?}", stmts[0].kind);
+        let name = |e: &Expr| match &e.kind {
+            ExprKind::Name(n) => n.clone(),
+            other => panic!("expected a name, got {other:?}"),
         };
-        assert!(tmp.starts_with(".u"));
-        assert_eq!(ctx_call.kind, ExprKind::Call("ctx".into(), vec![]));
-        // x = .u0.__enter__()
-        let StmtKind::Assign(name, enter) = &stmts[1].kind else {
-            panic!("expected x = .u0.__enter__(), got {:?}", stmts[1].kind);
+        // .u0 = ctx(); x = .u0.__enter__(); .u1 = None; the try
+        let [made, entered, unfailed, rest] = stmts.as_slice() else {
+            panic!("{stmts:?}");
         };
-        assert_eq!(name, "x");
-        let ExprKind::MethodCall(recv, m, args) = &enter.kind else {
-            panic!("expected a method call");
+        let StmtKind::Assign(manager, _) = &made.kind else {
+            panic!("{made:?}");
         };
-        assert_eq!(m, "__enter__");
-        assert_eq!(recv.kind, ExprKind::Name(tmp.clone()));
-        assert!(args.is_empty());
-        // use(x) — the body, verbatim
-        let StmtKind::Expr(body_call) = &stmts[2].kind else {
-            panic!("expected the body statement");
+        let StmtKind::Assign(x, enter) = &entered.kind else {
+            panic!("{entered:?}");
         };
-        assert_eq!(
-            body_call.kind,
-            ExprKind::Call(
-                "use".into(),
-                vec![Expr {
-                    kind: ExprKind::Name("x".into()),
-                    line: 0,
-                    span: (0, 0),
-                    full_span: (0, 0),
-                }]
-            )
-        );
-        // .u0.__exit__(None, None, None)
-        let StmtKind::Expr(exit) = &stmts[3].kind else {
-            panic!("expected the exit call");
+        assert_eq!(x, "x");
+        assert!(matches!(&enter.kind, ExprKind::MethodCall(m, f, a)
+            if name(m) == *manager && f == "__enter__" && a.is_empty()));
+        let StmtKind::Assign(failed, none) = &unfailed.kind else {
+            panic!("{unfailed:?}");
         };
-        let ExprKind::MethodCall(recv, m, args) = &exit.kind else {
-            panic!("expected a method call");
+        assert_eq!(none.kind, ExprKind::NoneLit);
+        // The body is as written, and __exit__ is told by the variable.
+        assert_eq!(rest.with_body().map(Vec::len), Some(1));
+        let StmtKind::TryFinally { finally, .. } = &rest.kind else {
+            panic!("{rest:?}");
         };
-        assert_eq!(m, "__exit__");
-        assert_eq!(recv.kind, ExprKind::Name(tmp.clone()));
-        assert_eq!(args.len(), 3);
-        assert!(args.iter().all(|a| a.kind == ExprKind::NoneLit));
+        let StmtKind::Expr(exit) = &finally[0].kind else {
+            panic!("{finally:?}");
+        };
+        assert!(matches!(&exit.kind, ExprKind::MethodCall(m, f, a)
+            if name(m) == *manager && f == "__exit__" && a.len() == 3
+                && a.iter().all(|e| name(e) == *failed)));
+        // A `try` the program wrote isn't taken for one.
+        let own = parse_src("try:\n    f()\nfinally:\n    g()\n").unwrap();
+        assert!(own[0].with_body().is_none());
         // `as NAME` is required for now.
         assert!(parse_src("with ctx():\n    pass\n").is_err());
     }

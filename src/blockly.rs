@@ -600,6 +600,7 @@ impl Builder {
             StmtKind::ClassDef { .. } => unsupported("classes"),
             StmtKind::Global(_) => unsupported("`global` statements"),
             StmtKind::Raise { .. } | StmtKind::Reraise => unsupported("`raise`"),
+            StmtKind::TryFinally { .. } if s.with_body().is_some() => unsupported("`with`"),
             StmtKind::Try { .. } | StmtKind::TryFinally { .. } => unsupported("`try`"),
             StmtKind::Return(value) => {
                 let inputs = match value {

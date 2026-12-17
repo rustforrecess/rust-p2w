@@ -2814,10 +2814,29 @@ impl Vm {
 
     /// Run library code through to the next student statement, as one step.
     fn skip_library(&mut self) {
-        while self.is_paused() && self.in_library() {
+        while self.is_paused() && (self.in_library() || self.in_with_machinery()) {
             self.exec_current_statement();
             self.settle();
         }
+    }
+
+    /// Is the next statement one the parser made of a `with`, which the
+    /// student never wrote? Not the calls of `__enter__` and `__exit__`.
+    fn in_with_machinery(&self) -> bool {
+        let Some(Task::Next(stmts, idx)) = self.frames.last().and_then(|f| f.work.last()) else {
+            return false;
+        };
+        stmts.get(*idx).is_some_and(|s| {
+            s.span == (0, 0)
+                && match &s.kind {
+                    StmtKind::Try { .. } | StmtKind::TryFinally { .. } | StmtKind::Reraise => true,
+                    StmtKind::Assign(name, e) => {
+                        name.starts_with('.')
+                            && matches!(e.kind, ExprKind::NoneLit | ExprKind::Bool(_))
+                    }
+                    _ => false,
+                }
+        })
     }
 
     /// The line to blame for an error: the innermost frame that is the

@@ -196,7 +196,16 @@ impl Builder {
     /// the block: anything after it is unreachable.
     fn block(&mut self, stmts: &[Stmt]) -> BlockOutcome {
         let mut chain: Option<(NodeId, NodeId)> = None;
-        for s in stmts {
+        // A `with` draws as its body.
+        let mut flat: Vec<&Stmt> = Vec::with_capacity(stmts.len());
+        let mut next: Vec<&Stmt> = stmts.iter().rev().collect();
+        while let Some(s) = next.pop() {
+            match s.with_body() {
+                Some(body) => next.extend(body.iter().rev()),
+                None => flat.push(s),
+            }
+        }
+        for s in flat {
             if let Some((entry, tail)) = self.stmt(s) {
                 chain = match chain {
                     None => Some((entry, tail)),

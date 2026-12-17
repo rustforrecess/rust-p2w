@@ -152,6 +152,20 @@ pub struct Handler {
 }
 
 impl Stmt {
+    /// The body of a `with`, if this is the `try` the parser makes of one
+    /// (`Parser::with_stmt`): a `try` the program wrote has its source span.
+    pub fn with_body(&self) -> Option<&Vec<Stmt>> {
+        match &self.kind {
+            StmtKind::TryFinally { body, .. } if self.span == (0, 0) => {
+                body.first().and_then(|s| match &s.kind {
+                    StmtKind::Try { body, .. } if s.span == (0, 0) => Some(body),
+                    _ => None,
+                })
+            }
+            _ => None,
+        }
+    }
+
     /// The blocks of a `try` statement, in the order written; none for any
     /// other statement.
     pub fn try_blocks(&self) -> Vec<&Vec<Stmt>> {
