@@ -333,7 +333,8 @@ ORDER=()
 declare -A SEEN
 launch() {
   local name="$2"
-  [[ "$name" =~ ${ONLY:-} ]] || return 0
+  # An empty pattern is an error in bash, which would skip every case.
+  [[ "$name" =~ ${ONLY:-.} ]] || return 0
   if [ -n "${SEEN[$name]:-}" ]; then
     echo "FAIL [$name]: two cases share this name" > "$OUT/$name.dup"
     ORDER+=("$name.dup")
@@ -1055,8 +1056,12 @@ done
 
 finish
 echo "---"
+if [ "${#ORDER[@]}" -eq 0 ]; then
+  echo "FAIL: no case ran"
+  exit 1
+fi
 if [ "$fails" -eq 0 ]; then
-  echo "all native-run cases passed"
+  echo "all ${#ORDER[@]} native-run cases passed"
 else
   echo "$fails case(s) FAILED"
 fi
