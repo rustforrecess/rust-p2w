@@ -923,7 +923,7 @@ impl Stepper {
                 let stop = self.eval_int(end, "range() stop")?;
                 let step = self.eval_int(step, "range() step")?;
                 if step == 0 {
-                    return Err("range() step must not be zero".to_string());
+                    return Err("ValueError: range() step must not be zero".to_string());
                 }
                 self.stack.push(Cont::ForRange {
                     var: var.clone(),
@@ -1037,7 +1037,7 @@ impl Stepper {
 
     fn eval_int(&mut self, e: &Expr, what: &str) -> Result<i64, String> {
         let v = self.eval(e)?;
-        as_int(&v).ok_or_else(|| format!("{what} must be an integer"))
+        as_int(&v).ok_or_else(|| format!("TypeError: {what} must be an integer"))
     }
 
     /// What a for-each walks: the list itself (so the loop sees appends and
@@ -1079,7 +1079,7 @@ impl Stepper {
             ExprKind::Name(n) => scope
                 .get(n)
                 .cloned()
-                .ok_or_else(|| format!("name '{n}' is not defined")),
+                .ok_or_else(|| format!("NameError: name '{n}' is not defined")),
             ExprKind::Unary(op, inner) => {
                 let v = Self::eval_in(funcs, scope, out, inner)?;
                 match op {
@@ -1093,7 +1093,10 @@ impl Stepper {
                     UnOp::Invert => match v {
                         Value::Int(n) => Ok(Value::Int(!n)),
                         Value::Bool(b) => Ok(Value::Int(!(b as i64))),
-                        _ => Err(format!("bad operand type for unary ~: '{}'", type_name(&v))),
+                        _ => Err(format!(
+                            "TypeError: bad operand type for unary ~: '{}'",
+                            type_name(&v)
+                        )),
                     },
                 }
             }
@@ -1147,8 +1150,9 @@ impl Stepper {
                     |b: &Option<Box<Expr>>, what: &str| -> Result<Option<i64>, String> {
                         match b {
                             Some(e) => Ok(Some(
-                                as_int(&Self::eval_in(funcs, scope, out, e)?)
-                                    .ok_or_else(|| format!("slice {what} must be an integer"))?,
+                                as_int(&Self::eval_in(funcs, scope, out, e)?).ok_or_else(|| {
+                                    format!("TypeError: slice {what} must be an integer")
+                                })?,
                             )),
                             None => Ok(None),
                         }
@@ -1585,13 +1589,14 @@ impl Stepper {
                 body,
                 ..
             } => {
-                let int =
-                    |v: Value, what: &str| as_int(&v).ok_or(format!("{what} must be an integer"));
+                let int = |v: Value, what: &str| {
+                    as_int(&v).ok_or(format!("TypeError: {what} must be an integer"))
+                };
                 let mut next = int(Self::eval_in(funcs, scope, out, start)?, "range() start")?;
                 let stop = int(Self::eval_in(funcs, scope, out, end)?, "range() stop")?;
                 let step = int(Self::eval_in(funcs, scope, out, step)?, "range() step")?;
                 if step == 0 {
-                    return Err("range() step must not be zero".to_string());
+                    return Err("ValueError: range() step must not be zero".to_string());
                 }
                 while (step > 0 && next < stop) || (step < 0 && next > stop) {
                     scope.insert(var.clone(), Value::Int(next));
@@ -2374,6 +2379,56 @@ struct VmFunc {
 /// with `None` condition meaning the `else`.
 type Branches = Rc<Vec<(Option<Expr>, Rc<Vec<Stmt>>)>>;
 
+/// An error a `try` can catch, on its way out or being handled.
+#[derive(Clone)]
+struct Caught {
+    /// Its number in `messages::CLASSES`.
+    class: usize,
+    /// `Class: message`, as it is printed if nothing catches it.
+    text: String,
+    /// The line that raised it, whatever raises it again.
+    line: Option<usize>,
+}
+
+impl Caught {
+    /// What `print(e)` shows.
+    fn message(&self) -> &str {
+        self.text.split_once(": ").map_or("", |(_, m)| m)
+    }
+}
+
+/// The class of an error from its text, if `except` can catch it: not what
+/// the subset refuses, nor the debugger's own limits (docs/EXCEPTIONS.md,
+/// "The layers").
+fn catchable_class(text: &str) -> Option<usize> {
+    let name = match text.split(':').next().unwrap_or("") {
+        "UnboundLocalError" => "NameError", // its child in CPython
+        name => name,
+    };
+    let fatal = crate::messages::ALL
+        .iter()
+        .any(|m| !m.catchable && crate::kid_messages::match_template(m.text, text).is_some());
+    if fatal {
+        return None;
+    }
+    crate::messages::class_number(name)
+}
+
+/// The `except` clauses and `else` of a `try`.
+struct Clauses {
+    handlers: Vec<(Vec<String>, Rc<Vec<Stmt>>)>,
+    else_body: Rc<Vec<Stmt>>,
+}
+
+/// Where a `finally` goes when it is done.
+enum After {
+    Nothing,
+    Raise(Caught),
+    Break,
+    Continue,
+    Return(Value),
+}
+
 /// One unit of pending work on a frame's continuation stack. Popped from the
 /// back (top). Expression tasks push their result onto the operand stack.
 enum Task {
@@ -2483,6 +2538,15 @@ enum Task {
     Break,
     Continue,
     Return,
+    /// Below a `try` body: an error in it looks for its clause here, and the
+    /// operands above this many are dropped. Reached when the body ends.
+    Try(Rc<Clauses>, usize),
+    /// Below a clause's body: the error it is handling.
+    Handling(Caught),
+    /// Below a `try` body with a `finally`, which every way out runs.
+    Finally(Rc<Vec<Stmt>>, usize),
+    /// Below that `finally`: carry on to where the body was going.
+    AfterFinally(After),
     /// Pop `n` values and build a list.
     BuildList(usize),
     /// Pop `n` values and build a tuple.
@@ -2563,6 +2627,22 @@ enum Task {
     /// Pop a value; store it as class `0`'s class variable `1`
     /// (`Counter.count = v` — resolved to the owning class at lowering).
     StoreClassVar(String, String),
+}
+
+impl Clauses {
+    /// The body of the first clause that catches `e`.
+    fn clause_for(&self, e: &Caught) -> Option<Rc<Vec<Stmt>>> {
+        self.handlers
+            .iter()
+            .find(|(classes, _)| {
+                classes.iter().any(|c| {
+                    crate::messages::class_number(c).is_some_and(|n| {
+                        (n..=n + crate::messages::CLASSES[n].below).contains(&e.class)
+                    })
+                })
+            })
+            .map(|(_, body)| body.clone())
+    }
 }
 
 impl Task {
@@ -2664,6 +2744,9 @@ pub struct Vm {
     /// $rnd helpers. Seeded 42 like the test hosts' env.seed, so the Vm and
     /// the compiled module produce the SAME sequence under test.
     rnd: u64,
+    /// The error being raised again: its first line and class, which its text
+    /// can't say.
+    again: Option<Caught>,
 }
 
 impl Vm {
@@ -2703,6 +2786,7 @@ impl Vm {
             file_sources: HashMap::new(),
             open_files: Vec::new(),
             rnd: rnd_seed(42),
+            again: None,
         };
         vm.settle();
         vm.skip_library();
@@ -2945,9 +3029,7 @@ impl Vm {
                 return;
             }
             if let Err(msg) = self.pump_one() {
-                let line = self.student_line();
-                self.status = Status::Error { line, message: msg };
-                return;
+                self.raise(msg);
             }
         }
     }
@@ -2963,10 +3045,86 @@ impl Vm {
         frame.line = stmt.line;
         frame.work.push(Task::Next(stmts, idx + 1));
         if let Err(msg) = self.expand_stmt(&stmt) {
-            self.status = Status::Error {
-                line: self.student_line().or(Some(stmt.line)),
-                message: msg,
-            };
+            self.raise(msg);
+        }
+    }
+
+    /// An error: on to the clause or `finally` it reaches first, or, if there
+    /// is none, stop with everything as it is, for the student to look at.
+    fn raise(&mut self, text: String) {
+        let caught = self.again.take().or_else(|| {
+            Some(Caught {
+                class: catchable_class(&text)?,
+                line: self.student_line(),
+                text: text.clone(),
+            })
+        });
+        let (line, guarded) = match &caught {
+            Some(c) => (c.line, self.first_guard(c)),
+            None => (self.student_line(), false),
+        };
+        match caught {
+            Some(c) if guarded => self.unwind(c),
+            _ => {
+                self.status = Status::Error {
+                    line,
+                    message: text,
+                }
+            }
+        }
+    }
+
+    /// Is there a clause for this error, or any `finally`, around this point?
+    fn first_guard(&self, e: &Caught) -> bool {
+        self.frames.iter().flat_map(|f| &f.work).any(|t| match t {
+            Task::Try(c, _) => c.clause_for(e).is_some(),
+            Task::Finally(..) => true,
+            _ => false,
+        })
+    }
+
+    /// Drop the work above the first clause or `finally` for `e`, and run it.
+    fn unwind(&mut self, e: Caught) {
+        while let Some(frame) = self.frames.last_mut() {
+            while let Some(task) = frame.work.pop() {
+                match task {
+                    Task::Try(clauses, operands) => {
+                        if let Some(body) = clauses.clause_for(&e) {
+                            frame.operands.truncate(operands);
+                            frame.work.push(Task::Handling(e));
+                            frame.work.push(Task::Next(body, 0));
+                            return;
+                        }
+                    }
+                    Task::Finally(body, operands) => {
+                        frame.operands.truncate(operands);
+                        frame.work.push(Task::AfterFinally(After::Raise(e)));
+                        frame.work.push(Task::Next(body, 0));
+                        return;
+                    }
+                    // A comprehension's names were only borrowed.
+                    Task::CompFinish { saved, .. } => comp_restore(&mut frame.scope, saved),
+                    _ => {}
+                }
+            }
+            self.frames.pop();
+        }
+    }
+
+    /// Leave for where `way` goes, if a `finally` is in between: run that
+    /// first. `is_end` says where the way out stops looking.
+    fn leaves_through_finally(&mut self, is_end: fn(&Task) -> bool) -> Option<Rc<Vec<Stmt>>> {
+        let work = &mut self.top().work;
+        let at = work
+            .iter()
+            .rposition(|t| is_end(t) || matches!(t, Task::Finally(..)))?;
+        if !matches!(work[at], Task::Finally(..)) {
+            return None;
+        }
+        work.truncate(at + 1);
+        match work.pop() {
+            Some(Task::Finally(body, _)) => Some(body),
+            _ => None,
         }
     }
 
@@ -3041,8 +3199,32 @@ impl Vm {
                 };
                 self.push_task(Task::Eval(Rc::new(e)));
             }
-            StmtKind::Reraise | StmtKind::Try { .. } | StmtKind::TryFinally { .. } => {
-                return Err("`try` isn't in the step debugger yet".to_string());
+            StmtKind::Reraise => {
+                let e = self.handled().ok_or("`raise` outside `except`")?;
+                let text = e.text.clone();
+                self.again = Some(e);
+                return Err(text);
+            }
+            StmtKind::Try {
+                body,
+                handlers,
+                else_body,
+            } => {
+                let clauses = Clauses {
+                    handlers: handlers
+                        .iter()
+                        .map(|h| (h.classes.clone(), Rc::new(h.body.clone())))
+                        .collect(),
+                    else_body: Rc::new(else_body.clone()),
+                };
+                let operands = self.top().operands.len();
+                self.push_task(Task::Try(Rc::new(clauses), operands));
+                self.push_task(Task::Next(Rc::new(body.clone()), 0));
+            }
+            StmtKind::TryFinally { body, finally } => {
+                let operands = self.top().operands.len();
+                self.push_task(Task::Finally(Rc::new(finally.clone()), operands));
+                self.push_task(Task::Next(Rc::new(body.clone()), 0));
             }
             StmtKind::Raise { class, message } => {
                 self.push_task(Task::Raise(class.clone()));
@@ -3428,11 +3610,14 @@ impl Vm {
                 }
             }
             Task::ForSetup(var, body) => {
-                let step = as_int(&self.pop_op()?).ok_or("range() step must be an integer")?;
-                let stop = as_int(&self.pop_op()?).ok_or("range() stop must be an integer")?;
-                let next = as_int(&self.pop_op()?).ok_or("range() start must be an integer")?;
+                let step =
+                    as_int(&self.pop_op()?).ok_or("TypeError: range() step must be an integer")?;
+                let stop =
+                    as_int(&self.pop_op()?).ok_or("TypeError: range() stop must be an integer")?;
+                let next =
+                    as_int(&self.pop_op()?).ok_or("TypeError: range() start must be an integer")?;
                 if step == 0 {
-                    return Err("range() step must not be zero".to_string());
+                    return Err("ValueError: range() step must not be zero".to_string());
                 }
                 self.push_task(Task::ForHead {
                     var,
@@ -3462,7 +3647,34 @@ impl Vm {
                     self.push_task(Task::Next(body, 0));
                 }
             }
+            Task::Try(clauses, _) => {
+                self.push_task(Task::Next(clauses.else_body.clone(), 0));
+            }
+            Task::Handling(_) => {}
+            Task::Finally(body, _) => {
+                self.push_task(Task::AfterFinally(After::Nothing));
+                self.push_task(Task::Next(body, 0));
+            }
+            Task::AfterFinally(after) => match after {
+                After::Nothing => {}
+                After::Raise(e) => {
+                    let text = e.text.clone();
+                    self.again = Some(e);
+                    return Err(text);
+                }
+                After::Break => self.push_task(Task::Break),
+                After::Continue => self.push_task(Task::Continue),
+                After::Return(v) => {
+                    self.push_op(v);
+                    self.push_task(Task::Return);
+                }
+            },
             Task::Break => {
+                if let Some(body) = self.leaves_through_finally(Task::is_loop) {
+                    self.push_task(Task::AfterFinally(After::Break));
+                    self.push_task(Task::Next(body, 0));
+                    return Ok(());
+                }
                 while let Some(t) = self.top().work.pop() {
                     if t.is_loop() {
                         break;
@@ -3470,6 +3682,11 @@ impl Vm {
                 }
             }
             Task::Continue => {
+                if let Some(body) = self.leaves_through_finally(Task::is_loop) {
+                    self.push_task(Task::AfterFinally(After::Continue));
+                    self.push_task(Task::Next(body, 0));
+                    return Ok(());
+                }
                 while let Some(t) = self.top().work.last() {
                     if t.is_loop() {
                         break;
@@ -3479,6 +3696,11 @@ impl Vm {
             }
             Task::Return => {
                 let v = self.pop_op().unwrap_or(Value::None);
+                if let Some(body) = self.leaves_through_finally(|_| false) {
+                    self.push_task(Task::AfterFinally(After::Return(v)));
+                    self.push_task(Task::Next(body, 0));
+                    return Ok(());
+                }
                 self.return_value(v);
             }
             Task::BuildList(n) => {
@@ -3603,7 +3825,7 @@ impl Vm {
                 if let Value::Object(o) = &obj {
                     let (owner, _) = self
                         .resolve_method(&o.class, "__getitem__")
-                        .ok_or("this object can't be indexed (no __getitem__)")?;
+                        .ok_or("TypeError: this object can't be indexed (no __getitem__)")?;
                     self.call_method_frame(&owner, "__getitem__", obj.clone(), vec![idx])?;
                 } else {
                     self.push_op(index_get(&obj, &idx)?);
@@ -3631,7 +3853,7 @@ impl Vm {
                 if let Value::Object(o) = &target {
                     let (owner, _) = self
                         .resolve_method(&o.class, "__getitem__")
-                        .ok_or("this object can't be indexed (no __getitem__)")?;
+                        .ok_or("TypeError: this object can't be indexed (no __getitem__)")?;
                     let fields = HashMap::from([
                         ("start".to_string(), start),
                         ("stop".to_string(), stop),
@@ -3647,11 +3869,9 @@ impl Vm {
                 let int = |v: Value, what: &str| -> Result<Option<i64>, String> {
                     match v {
                         Value::None => Ok(None),
-                        v => {
-                            Ok(Some(as_int(&v).ok_or_else(|| {
-                                format!("slice {what} must be an integer")
-                            })?))
-                        }
+                        v => Ok(Some(as_int(&v).ok_or_else(|| {
+                            format!("TypeError: slice {what} must be an integer")
+                        })?)),
                     }
                 };
                 let (start, stop, step) =
@@ -3675,7 +3895,7 @@ impl Vm {
                             .resolve_method(&o.class, &method)
                             .map(|(w, _)| w)
                             .ok_or_else(|| {
-                                format!("this object has no method '{method}' (or wrong arguments)")
+                                format!("AttributeError: this object has no method '{method}' (or wrong arguments)")
                             })?,
                         _ => unreachable!(),
                     };
@@ -3896,7 +4116,9 @@ impl Vm {
                     return Ok(());
                 };
                 let (owner, _) = self.resolve_method(&o.class, &method).ok_or_else(|| {
-                    format!("this object has no method '{method}' (or wrong arguments)")
+                    format!(
+                        "AttributeError: this object has no method '{method}' (or wrong arguments)"
+                    )
                 })?;
                 self.call_method_frame(&owner, &method, recv.clone(), args)?;
             }
@@ -4008,6 +4230,10 @@ impl Vm {
                 self.push_task(Task::Bin(*op));
                 self.push_task(Task::Eval(Rc::new((**b).clone())));
                 self.push_task(Task::Eval(Rc::new((**a).clone())));
+            }
+            ExprKind::Call(name, _) if name == crate::parser::ERROR_TEXT => {
+                let e = self.handled().ok_or("no error is being handled")?;
+                self.push_op(Value::Str(e.message().to_string()));
             }
             ExprKind::Call(name, args) => {
                 // `sorted(seq, reverse=<expr>)`: evaluate seq (bottom) then the
@@ -4134,7 +4360,9 @@ impl Vm {
                         }
                         cur = c.base.clone();
                     }
-                    return Err(format!("class '{cn}' has no attribute '{attr}'"));
+                    return Err(format!(
+                        "AttributeError: class '{cn}' has no attribute '{attr}'"
+                    ));
                 }
                 self.push_task(Task::AttrGet(attr.clone()));
                 self.push_task(Task::Eval(Rc::new((**obj).clone())));
@@ -4274,6 +4502,14 @@ impl Vm {
         Ok(())
     }
 
+    /// The error the innermost clause around this point is handling.
+    fn handled(&self) -> Option<Caught> {
+        self.frames.last()?.work.iter().rev().find_map(|t| match t {
+            Task::Handling(e) => Some(e.clone()),
+            _ => None,
+        })
+    }
+
     /// Resolve a name: current frame, then module globals (read fallback) —
     /// except a function's own variable, which never falls back.
     fn lookup(&self, name: &str) -> Option<Value> {
@@ -4303,9 +4539,9 @@ impl Vm {
     fn unbound(&self, name: &str) -> String {
         match self.frames.last() {
             Some(top) if self.frames.len() > 1 && top.locals.contains(name) => format!(
-                "cannot access local variable '{name}' where it is not associated with a value"
+                "UnboundLocalError: cannot access local variable '{name}' where it is not associated with a value"
             ),
-            _ => format!("name '{name}' is not defined"),
+            _ => format!("NameError: name '{name}' is not defined"),
         }
     }
 
@@ -4533,19 +4769,19 @@ impl Vm {
             // for the embedder, independent of this in-run commit.
             let filename = match args.first() {
                 Some(Value::Str(s)) => s.clone(),
-                _ => return Err("open() needs a text filename".to_string()),
+                _ => return Err("TypeError: open() needs a text filename".to_string()),
             };
             let mode_str = match args.get(1) {
                 Some(Value::Str(m)) => m.as_str(),
                 None => "r",
-                Some(_) => return Err("open()'s mode must be text".to_string()),
+                Some(_) => return Err("TypeError: open()'s mode must be text".to_string()),
             };
             let (mode, content) = match mode_str {
                 "r" => {
                     let Some(content) = self.file_sources.get(&filename) else {
-                        return Err(format!(
-                            "can't open '{filename}' — it isn't one of this program's \
-                             available files"
+                        return Err(fill_msg(
+                            &crate::messages::FILE_NOT_FOUND,
+                            &[("name", &filename)],
                         ));
                     };
                     (FileMode::Read, content.clone())
@@ -4928,7 +5164,7 @@ impl Vm {
             ExprKind::NoneLit => Ok(Value::None),
             ExprKind::Name(n) => self
                 .lookup(n)
-                .ok_or_else(|| format!("name '{n}' is not defined")),
+                .ok_or_else(|| format!("NameError: name '{n}' is not defined")),
             ExprKind::Unary(op, inner) => apply_unary(*op, self.watch_eval(inner)?),
             ExprKind::Bin(BinOp::And, a, b) => {
                 let l = self.watch_eval(a)?;
@@ -5177,7 +5413,7 @@ fn slice_value(
 ) -> Result<Value, String> {
     let step = step.unwrap_or(1);
     if step == 0 {
-        return Err("slice step cannot be zero".to_string());
+        return Err("ValueError: slice step cannot be zero".to_string());
     }
     // Clamp one bound the way CPython's PySlice_AdjustIndices does.
     let adjust = |idx: i64, n: i64| -> i64 {
@@ -5350,8 +5586,8 @@ fn math_call(func: &str, args: &[Value]) -> Result<Value, String> {
         let [a, b] = args else {
             return Err(format!("math.{func}() takes two arguments"));
         };
-        let x = as_num(a).ok_or_else(|| format!("math.{func}() needs numbers"))?;
-        let y = as_num(b).ok_or_else(|| format!("math.{func}() needs numbers"))?;
+        let x = as_num(a).ok_or_else(|| format!("TypeError: math.{func}() needs numbers"))?;
+        let y = as_num(b).ok_or_else(|| format!("TypeError: math.{func}() needs numbers"))?;
         return Ok(Value::Float(match func {
             "pow" => {
                 let domain = &crate::messages::MATH_DOMAIN;
@@ -5364,7 +5600,7 @@ fn math_call(func: &str, args: &[Value]) -> Result<Value, String> {
     let [arg] = args else {
         return Err(format!("math.{func}() takes one argument"));
     };
-    let x = as_num(arg).ok_or_else(|| format!("math.{func}() needs a number"))?;
+    let x = as_num(arg).ok_or_else(|| format!("TypeError: math.{func}() needs a number"))?;
     let r = match func {
         "sqrt" => Value::Float(x.sqrt()),
         "exp" => Value::Float(crate::crmath::cr_exp(x)),
@@ -5536,8 +5772,9 @@ fn builtin_extra(name: &str, args: &[Value]) -> Result<Option<Value>, String> {
     ) {
         return math_call(name, args).map(Some);
     }
-    let int_arg =
-        |v: &Value, what: &str| as_int(v).ok_or_else(|| format!("{what} must be an integer"));
+    let int_arg = |v: &Value, what: &str| {
+        as_int(v).ok_or_else(|| format!("TypeError: {what} must be an integer"))
+    };
     let v = match (name, args) {
         ("range", a) if (1..=3).contains(&a.len()) => {
             let (start, stop, step) = match a {
@@ -5551,7 +5788,7 @@ fn builtin_extra(name: &str, args: &[Value]) -> Result<Option<Value>, String> {
                 _ => unreachable!(),
             };
             if step == 0 {
-                return Err("range() step must not be zero".to_string());
+                return Err("ValueError: range() step must not be zero".to_string());
             }
             let mut out = Vec::new();
             let mut i = start;
@@ -5618,7 +5855,7 @@ fn min_max_values(args: &[Value], want_min: bool) -> Result<Value, String> {
     }
     best.ok_or_else(|| {
         format!(
-            "{}() arg is an empty sequence",
+            "ValueError: {}() arg is an empty sequence",
             if want_min { "min" } else { "max" }
         )
     })
@@ -5695,7 +5932,8 @@ fn format_value(v: &Value, spec: &str) -> Result<Value, String> {
 }
 
 fn round_value(v: &Value, ndigits: Option<i64>) -> Result<Value, String> {
-    let x = as_num(v).ok_or_else(|| format!("round() needs a number, not {}", type_name(v)))?;
+    let x = as_num(v)
+        .ok_or_else(|| format!("TypeError: round() needs a number, not {}", type_name(v)))?;
     match ndigits {
         None => float_to_int(x.round_ties_even()),
         // The float's exact value, rounded (decimal.rs): the same code as the
@@ -5820,7 +6058,7 @@ fn set_subset(a: &Value, b: &Value) -> Result<bool, String> {
             let (x, y) = (x.borrow(), y.borrow());
             Ok(x.iter().all(|e| y.iter().any(|f| py_eq(f, e))))
         }
-        _ => Err("issubset/issuperset need a set argument".to_string()),
+        _ => Err("TypeError: issubset/issuperset need a set argument".to_string()),
     }
 }
 
@@ -6251,7 +6489,10 @@ fn apply_unary(op: UnOp, v: Value) -> Result<Value, String> {
         UnOp::Invert => match v {
             Value::Int(n) => Ok(Value::Int(!n)),
             Value::Bool(b) => Ok(Value::Int(!(b as i64))),
-            _ => Err(format!("bad operand type for unary ~: '{}'", type_name(&v))),
+            _ => Err(format!(
+                "TypeError: bad operand type for unary ~: '{}'",
+                type_name(&v)
+            )),
         },
     }
 }
@@ -6407,14 +6648,17 @@ fn container_method(recv: &mut Value, method: &str, args: Vec<Value>) -> Result<
                     Ok(items.remove(real as usize))
                 }
                 // Stable insertion sort via `py_lt` — same shape as `sorted()`.
+                // On a copy: if two can't be compared, the list stays as it was.
                 ("sort", []) => {
-                    for i in 1..items.len() {
+                    let mut sorted = items.clone();
+                    for i in 1..sorted.len() {
                         let mut j = i;
-                        while j > 0 && py_lt(&items[j], &items[j - 1])? {
-                            items.swap(j, j - 1);
+                        while j > 0 && py_lt(&sorted[j], &sorted[j - 1])? {
+                            sorted.swap(j, j - 1);
                             j -= 1;
                         }
                     }
+                    *items = sorted;
                     Ok(Value::None)
                 }
                 ("reverse", []) => {

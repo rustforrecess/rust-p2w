@@ -331,7 +331,10 @@ const TABLE: &[Kid] = &[
 ];
 
 /// Match `line` against a `{slot}` template, returning each slot's value.
-fn match_template<'a>(template: &'a str, line: &'a str) -> Option<Vec<(&'a str, &'a str)>> {
+pub(crate) fn match_template<'a>(
+    template: &'a str,
+    line: &'a str,
+) -> Option<Vec<(&'a str, &'a str)>> {
     let mut slots = Vec::new();
     let mut rest = line;
     let mut parts = template.split('{');

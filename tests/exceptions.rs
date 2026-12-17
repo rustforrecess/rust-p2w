@@ -129,3 +129,37 @@ fn what_is_refused_says_what_to_do() {
         }
     }
 }
+
+/// The step debugger, stepped to the end: what it printed, and the message it
+/// stopped with.
+fn stepped(src: &str) -> (String, Option<String>) {
+    let mut vm = rust_p2w::Vm::new(src).expect("compiles");
+    let mut steps = 0;
+    while vm.is_paused() && steps < 100_000 {
+        vm.step();
+        steps += 1;
+    }
+    let stopped = match vm.status() {
+        rust_p2w::Status::Error { message, .. } => Some(message.clone()),
+        _ => None,
+    };
+    (vm.output().to_string(), stopped)
+}
+
+#[test]
+fn the_step_debugger_runs_them_too() {
+    let mut wrong = Vec::new();
+    for folder in [".", "missing_errors", "errors"] {
+        for (name, path, src) in programs(folder) {
+            let (out, stopped) = stepped(&src);
+            let got = match stopped {
+                Some(m) => format!("{out}\n{m}"),
+                None => out,
+            };
+            if got.trim() != expected(&path).trim() {
+                wrong.push(format!("{name}: {got}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n---\n"));
+}
