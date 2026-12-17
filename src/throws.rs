@@ -19,7 +19,10 @@ const VALUES: usize = 3;
 /// Catch `$error` around `body`: it arrives on `$caught`.
 pub(crate) fn tried(body: Body, result: &str, n: impl std::fmt::Display, depth: usize) -> Body {
     let mut b = Body::new();
-    b.push_in(depth, format!("(try_table{result} (catch $error $caught{n})"));
+    b.push_in(
+        depth,
+        format!("(try_table{result} (catch $error $caught{n})"),
+    );
     b.append(body, depth + 1);
     b.push_in(depth, ")");
     b

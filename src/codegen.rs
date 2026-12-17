@@ -8140,9 +8140,8 @@ impl Gen {
             out.push(format!("(br $finally{n})"));
             return Ok(());
         }
-        let outside = |what| {
-            CompileError::at(line, format!("'{what}' can only be used inside a loop"))
-        };
+        let outside =
+            |what| CompileError::at(line, format!("'{what}' can only be used inside a loop"));
         out.push(match (way, cx.loops.last()) {
             (Way::Return, _) => format!("(return (local.get ${RETURNED}))"),
             (Way::Break, Some((brk, _))) => format!("(br {brk})"),
@@ -8167,7 +8166,9 @@ impl Gen {
         cx.locals.push((e.clone(), "(ref null $ERROR)".to_string()));
         let mut b = Body::new();
         self.stmts(cx, body, &mut b)?;
-        out.push(format!("(local.set ${e} (block $caught{n} (result (ref $ERROR))"));
+        out.push(format!(
+            "(local.set ${e} (block $caught{n} (result (ref $ERROR))"
+        ));
         out.append(crate::throws::tried(b, "", n, 1), 0);
         out.push_in(1, format!("{after}))"));
         Ok(e)
@@ -8207,7 +8208,9 @@ impl Gen {
             out.push_in(2, format!("(br $tryend{n})))"));
         }
         // No clause is for it: on outward.
-        out.push(format!("(throw $error (ref.as_non_null (local.get ${e}))))"));
+        out.push(format!(
+            "(throw $error (ref.as_non_null (local.get ${e}))))"
+        ));
         let mut b = Body::new();
         self.stmts(cx, else_body, &mut b)?;
         out.append(b, 0);

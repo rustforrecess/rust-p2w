@@ -1,6 +1,7 @@
 //! What `try` / `except` must do, as programs (docs/EXCEPTIONS.md). The native
-//! backend runs them (tools/native_run.sh). The browser refuses `try` so far,
-//! so this records that it runs none of them, and fails when that changes.
+//! backend runs them too (tools/native_run.sh). This records which ones the
+//! browser gets right, and fails when that changes. Missing: those with a
+//! `with`, and `missing_file`, as the host here has no files.
 //!
 //! - `tests/exceptions/*.py` print exactly NAME.out, which
 //!   tools/check_exceptions.py writes by running them under CPython.
@@ -20,7 +21,45 @@ use common::{Outcome, probe};
 use std::path::{Path, PathBuf};
 
 /// Programs the browser already runs as the corpus says, as `folder/name`.
-const MATCHES_TODAY: &[&str] = &[];
+const MATCHES_TODAY: &[&str] = &[
+    "./a_list_rewritten_in_place",
+    "./a_loop_inside_finally",
+    "./a_new_error_replaces_the_old",
+    "./a_variable_the_body_never_set",
+    "./an_error_mid_expression",
+    "./ask_until_it_is_a_number",
+    "./clauses_guard_only_the_body",
+    "./containers_after_a_failure",
+    "./each_class_the_runtime_raises",
+    "./else_runs_when_the_body_ends",
+    "./errors_from_special_methods",
+    "./finally_and_the_return_value",
+    "./finally_nested",
+    "./finally_on_every_way_out",
+    "./first_matching_clause",
+    "./nothing_is_undone",
+    "./one_error_name_many_clauses",
+    "./out_of_deep_recursion",
+    "./printing_stops_partway",
+    "./raise_alone_repeats_the_error",
+    "./the_text_of_an_error",
+    "./travels_out_through_calls",
+    "./try_again_a_few_times",
+    "missing_errors/exp_too_large",
+    "missing_errors/input_at_the_end",
+    "missing_errors/int_of_infinity_and_nan",
+    "missing_errors/join_numbers",
+    "missing_errors/list_as_a_dict_key",
+    "missing_errors/log_of_zero",
+    "missing_errors/negative_shift",
+    "missing_errors/power_too_large",
+    "missing_errors/split_on_nothing",
+    "missing_errors/square_root_of_a_negative",
+    "missing_errors/zero_to_a_negative_power",
+    "errors/finally_then_the_message",
+    "errors/raise_exception_is_not_caught",
+    "errors/raised_again",
+];
 
 fn programs(folder: &str) -> Vec<(String, PathBuf, String)> {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
