@@ -432,23 +432,25 @@ pub fn emit_llvm_ir(stmts: &[Stmt], unwind: Unwind) -> Result<String, String> {
     // on main's stack. A declared global may be assigned only inside a
     // function, so it counts as a module name even if main never assigns it.
     let mut module_names = BTreeSet::new();
+    let mut replaced = BTreeSet::new();
     crate::hoist::assigned_here(stmts, &mut module_names);
     let mut used_by_functions = BTreeSet::new();
     for s in stmts {
         match &s.kind {
             StmtKind::Def { params, body, .. } => {
-                module_names.extend(crate::hoist::declared_globals(body));
+                replaced.extend(crate::hoist::declared_globals(body));
                 used_by_functions.extend(crate::hoist::module_names_used(params, body));
             }
             StmtKind::ClassDef { methods, .. } => {
                 for m in methods {
-                    module_names.extend(crate::hoist::declared_globals(&m.body));
+                    replaced.extend(crate::hoist::declared_globals(&m.body));
                     used_by_functions.extend(crate::hoist::module_names_used(&m.params, &m.body));
                 }
             }
             _ => {}
         }
     }
+    module_names.extend(replaced.iter().cloned());
     let module_globals: BTreeSet<String> = module_names
         .intersection(&used_by_functions)
         .cloned()
@@ -474,6 +476,7 @@ pub fn emit_llvm_ir(stmts: &[Stmt], unwind: Unwind) -> Result<String, String> {
         classes: &classes,
         module_globals: &module_globals,
         early_globals: &crate::unset::globals_read_early(stmts),
+        replaced: &replaced,
         unwind: (unwind != Unwind::Tries || reached.is_some()).then(|| crate::unwind::Program {
             inject: unwind == Unwind::Inject,
             reached: if unwind == Unwind::Tries {
@@ -1281,6 +1284,8 @@ struct Sigs<'a> {
     module_globals: &'a BTreeSet<String>,
     /// The ones a function may read before they are set (`unset.rs`).
     early_globals: &'a HashSet<String>,
+    /// Module variables some function gives a new value (`global x`).
+    replaced: &'a BTreeSet<String>,
     /// Set when an error can come back to this program's functions, which then
     /// check for one and pass it on (`unwind.rs`).
     unwind: Option<crate::unwind::Program>,
@@ -1806,6 +1811,7 @@ struct FuncEmitter<'a> {
     /// `p2w_dispose` owns them, and on a board callbacks still read them
     /// after `main` returns.
     global_slots: BTreeSet<String>,
+    replaced: &'a BTreeSet<String>,
     /// Names this function may read before they have a value (`unset.rs`).
     /// Their slots hold a heap-style value, 0 until set, and reads check.
     maybe_unset: HashSet<String>,
@@ -1870,6 +1876,7 @@ impl<'a> FuncEmitter<'a> {
             dispatchers: Vec::new(),
             borrowed_params: Vec::new(),
             global_slots: BTreeSet::new(),
+            replaced: sigs.replaced,
             maybe_unset: HashSet::new(),
             mixed: HashSet::new(),
             ret_repr: Repr::Boxed,
@@ -2167,7 +2174,12 @@ impl<'a> FuncEmitter<'a> {
     /// result. Used for native loop bounds/counters.
     fn expr_int(&mut self, e: &Expr) -> Result<String, String> {
         let (v, vr) = self.expr_typed(e)?;
-        Ok(match vr {
+        Ok(self.as_int(v, vr))
+    }
+
+    /// A value worked out already, as a raw int. Takes it over.
+    fn as_int(&mut self, v: String, vr: Repr) -> String {
+        match vr {
             Repr::Int => v,
             Repr::Boxed => {
                 let raw = self.coerce(v.clone(), Repr::Boxed, Repr::Int);
@@ -2182,14 +2194,19 @@ impl<'a> FuncEmitter<'a> {
                 self.release(&v);
                 raw
             }
-        })
+        }
     }
 
     /// Evaluate `e` to a raw unboxed `double` (int → `sitofp`, float as-is, boxed
     /// → `p2w_unbox_float` + release). Used for packed float-array elements.
     fn expr_double(&mut self, e: &Expr) -> Result<String, String> {
         let (v, vr) = self.expr_typed(e)?;
-        Ok(match vr {
+        Ok(self.as_double(v, vr))
+    }
+
+    /// A value worked out already, as a raw double. Takes it over.
+    fn as_double(&mut self, v: String, vr: Repr) -> String {
+        match vr {
             Repr::Float => v,
             Repr::Boxed => {
                 let raw = self.promote_double(v.clone(), Repr::Boxed);
@@ -2197,7 +2214,7 @@ impl<'a> FuncEmitter<'a> {
                 raw
             }
             _ => self.promote_double(v, vr), // Int -> sitofp; others trap at runtime
-        })
+        }
     }
 
     /// Build a packed `list[int]` from literal elements (each lowered to a raw
@@ -2613,6 +2630,10 @@ impl<'a> FuncEmitter<'a> {
         if self.borrowed_params.iter().any(|p| p == name) {
             return Ok(false);
         }
+        // Nor one that working out `rhs` may replace.
+        if self.may_be_replaced(name) && !is_plain(rhs) {
+            return Ok(false);
+        }
         // Left-to-right evaluation, same as the normal path: the lhs Name is a
         // pure load; then the rhs.
         let old = self.call_value(&format!("load i32, ptr %v_{name}"));
@@ -2648,7 +2669,7 @@ impl<'a> FuncEmitter<'a> {
         step: &Option<Box<Expr>>,
     ) -> Result<bool, String> {
         // A borrowed param's value belongs to the caller — never consume it.
-        if self.borrowed_params.iter().any(|p| p == src) {
+        if self.borrowed_params.iter().any(|p| p == src) || self.may_be_replaced(src) {
             return Ok(false);
         }
         // Only a Boxed source slot holds a runtime-tagged value the guard can
@@ -3173,11 +3194,15 @@ impl<'a> FuncEmitter<'a> {
             } => {
                 // The target is a reference value, so the runtime mutates the
                 // shared heap object in place — no variable-slot special-casing.
+                // CPython works out the value first, then the target and the
+                // index: `xs[0] = f()` where f replaces xs stores into the new
+                // list.
+                let (v, vr) = self.expr_typed(value)?;
                 let (t, trepr, towned) = self.expr_borrow_typed(target)?;
                 if trepr == Repr::IntArray {
                     // Packed array: raw index + raw value, bounds-checked set.
                     let i = self.expr_int(index)?;
-                    let val = self.expr_int(value)?;
+                    let val = self.as_int(v, vr);
                     self.line(&format!(
                         "call void @p2w_iarray_set(i32 {t}, i32 {i}, i32 {val})"
                     ));
@@ -3186,7 +3211,7 @@ impl<'a> FuncEmitter<'a> {
                 }
                 if trepr == Repr::FloatArray {
                     let i = self.expr_int(index)?;
-                    let val = self.expr_double(value)?;
+                    let val = self.as_double(v, vr);
                     self.line(&format!(
                         "call void @p2w_farray_set(i32 {t}, i32 {i}, double {val})"
                     ));
@@ -3195,7 +3220,7 @@ impl<'a> FuncEmitter<'a> {
                 }
                 let tb = self.as_boxed(t, trepr);
                 let i = self.expr(index)?; // dict: key transferred to the runtime
-                let v = self.expr(value)?; //       value transferred too
+                let v = self.as_boxed(v, vr); //    value transferred too
                 self.line(&format!(
                     "call void @p2w_setindex(i32 {tb}, i32 {i}, i32 {v})"
                 ));
@@ -3784,6 +3809,7 @@ impl<'a> FuncEmitter<'a> {
         if let ExprKind::Name(n) = &iterable.kind
             && self.has_slot(n)
             && !body_reassigns(body, n)
+            && !self.may_be_replaced(n)
         {
             let (t, repr) = self.load_name(n); // borrowed: no retain
             return Ok((t, repr, false));
@@ -4743,8 +4769,12 @@ impl<'a> FuncEmitter<'a> {
                         // value isn't a tagged heap word, so it must be BOXED
                         // for the Boxed param — the box is a fresh temp the
                         // caller releases after the call (the callee borrows).
-                        let (v, vr, _) = self.expr_borrow_typed(a)?;
+                        // And one the function could replace is held meanwhile.
+                        let (v, vr, held) = self.expr_borrow_typed(a)?;
                         if is_heap_repr(vr) {
+                            if held {
+                                to_release.push(v.clone());
+                            }
                             ops.push(format!("i32 {v}"));
                         } else {
                             let b = self.as_boxed(v, vr);
@@ -5531,11 +5561,21 @@ impl<'a> FuncEmitter<'a> {
                 return Err(format!("line {}: name '{name}' is not defined", e.line));
             }
             let (t, repr) = self.load_name(name); // borrowed: no retain
-            return Ok((t, repr, false));
+            let held = is_heap_repr(repr) && self.may_be_replaced(name);
+            if held {
+                self.retain(&t);
+            }
+            return Ok((t, repr, held));
         }
         let (op, repr) = self.expr_typed(e)?;
         let owned = is_heap_repr(repr); // a fresh heap ref (Boxed/IntArray) is owned
         Ok((op, repr, owned))
+    }
+
+    /// Could a call made while a value of `name` is in use give `name` a new
+    /// one, and so free it? Then the value has to be held, not borrowed.
+    fn may_be_replaced(&self, name: &str) -> bool {
+        self.global_slots.contains(name) && self.replaced.contains(name)
     }
 
     /// Release a borrowed operand only if it was actually an owned temp.
@@ -6079,6 +6119,19 @@ fn expr_uses_name(e: &Expr, name: &str) -> bool {
             .any(|(k, v)| expr_uses_name(k, name) || expr_uses_name(v, name)),
         _ => true, // unknown — assume it might reference `name`
     }
+}
+
+/// Can working this out run none of the program's functions?
+fn is_plain(e: &Expr) -> bool {
+    matches!(
+        e.kind,
+        ExprKind::Int(_)
+            | ExprKind::Float(_)
+            | ExprKind::Bool(_)
+            | ExprKind::Str(_)
+            | ExprKind::NoneLit
+            | ExprKind::Name(_)
+    )
 }
 
 /// Whether any statement in `body` rebinds the variable `name` (a plain or

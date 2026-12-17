@@ -1044,9 +1044,15 @@ for ecase in tests/numpy/errors/*.py; do
   run_case_trap "$ename" "$(cat "$ecase")" "$(cat "${ecase%.py}.out")" || fails=$((fails+1))
 done
 
+case_text() { sed 's/\\/\\\\/g' "$1" | tr -d '\r'; }
+
+# Whole programs against what CPython prints (tests/native/NAME.out).
+for pcase in tests/native/*.py; do
+  run_case "program_$(basename "$pcase" .py)" "$(case_text "$pcase")" "$(case_text "${pcase%.py}.out")" || fails=$((fails+1))
+done
+
 # Errors and `try` (tests/exceptions): the first two folders print what CPython
 # prints; `errors/` ends in an error nothing caught.
-case_text() { sed 's/\\/\\\\/g' "$1" | tr -d '\r'; }
 for tcase in tests/exceptions/*.py tests/exceptions/missing_errors/*.py; do
   run_case "try_$(basename "$tcase" .py)" "$(case_text "$tcase")" "$(case_text "${tcase%.py}.out")" || fails=$((fails+1))
 done

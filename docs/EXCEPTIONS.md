@@ -1,9 +1,8 @@
 # Exceptions: what `try` / `except` means in p2w
 
-**Status (2026-12-17): `try`, `except`, `else` and `finally` work on native.**
-The browser and the step debugger refuse them so far, and an error in a `with`
-body doesn't run `__exit__` yet, on any of the three. This
-is step 1 of the review in `SUBSET_POLICY.md` ("Reviewed 2026-12-07"). Step 2
+**Status (2026-12-17): `try`, `except`, `else`, `finally` and `with` work on
+native, in the browser and in the step debugger.** An error doesn't know its
+line yet. This is step 1 of the review in `SUBSET_POLICY.md` ("Reviewed 2026-12-07"). Step 2
 is `tests/exceptions/`: the rules as programs, with CPython's output.
 Step 3 is "The Wasm exceptions spike" below.
 
@@ -182,9 +181,8 @@ and an uncaught error reports it. Today `p2w run` reports no line at all.
 
 ## `with`
 
-`with` already exists, and runs `__exit__` at the end of the body and before
-a `return`, `break` or `continue` that leaves it. An error in the body still
-stops the program without it. With `try` it has to mean what CPython means:
+The parser makes a `with` into a `try`/`finally` whose body notes whether an
+error came out (`Parser::with_stmt`). It means what CPython means:
 
 19. `__exit__` runs exactly once on every way out of the body: the same list
     as rule 11, and in the same order around `return value`.
@@ -197,7 +195,7 @@ stops the program without it. With `try` it has to mean what CPython means:
     was. That is `except Exception: pass` in another form, so `__exit__`
     may return only nothing, `None` or `False`.
 
-Rules 22 and 23 refuse some programs that compile today.
+Rules 22 and 23 refuse some programs that compiled before.
 
 ## An error in a callback
 

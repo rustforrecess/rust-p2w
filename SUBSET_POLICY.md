@@ -276,7 +276,7 @@ words. Not yet decided: how to name errors from the standard library, such
 as NumPy's `LinAlgError`: a table of standard-library errors, or allowing
 the one form `class LinAlgError(Exception): pass`.
 
-**Step B, `try` / `except`: works on native (2026-12-17), browser and Stepper next.** The review found the cleanup
+**Step B, `try` / `except`: SHIPPED 2026-12-17 on native, in the browser and in the Stepper.** The review found the cleanup
 cost understated and named what must come before any compiler code:
 
 1. Write the semantics down: the catchable classes and their hierarchy,
@@ -307,8 +307,9 @@ cost understated and named what must come before any compiler code:
    overwrite the old list before all fallible work is done, so a caught
    error would leave it half rewritten. Turn them off inside `try` (and for
    globals in a program with `try`).
-8. `with` must run `__exit__` when its body raises.
-9. The Stepper's errors become structured (class and message).
+8. `with` must run `__exit__` when its body raises. **Done 2026-12-17.**
+9. The Stepper's errors become structured (class and message). **Done
+   2026-12-17**, from the message's own class (`catchable_class`).
 
 ### First-class functions — passes, and is aligned; the monomorphic case SHIPPED
 

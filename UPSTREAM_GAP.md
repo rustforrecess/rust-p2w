@@ -43,11 +43,11 @@ and gets its front end from the `ast` module for free.
 
 | | note |
 |---|---|
-| ~~`with` / context managers~~ | LANDED: `with EXPR as NAME:` desugars to `__enter__`/`__exit__` calls; sequential, not `try`/`finally`-backed, since this subset has no `try` yet — faithful to what can currently run at all |
+| ~~`with` / context managers~~ | LANDED: `with EXPR as NAME:` desugars to `__enter__`/`__exit__` calls; `__exit__` runs on every way out, errors included |
 | `match` / `case` | |
 | walrus `:=` | |
 | `yield` / generators | generator *expressions* work; generator *functions* do not |
-| `try` / `except` / `finally` | native only so far (docs/EXCEPTIONS.md); `raise` LANDED on all surfaces |
+| ~~`try` / `except` / `finally`, `raise`~~ | LANDED on all surfaces (docs/EXCEPTIONS.md) |
 | `assert` | |
 | ~~`global`~~ | LANDED on both backends and in the debugger |
 | `nonlocal` | nested defs are lambda-lifted and may only read an enclosing local |
