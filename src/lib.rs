@@ -57,6 +57,7 @@ mod repr;
 mod reuse;
 mod roles;
 pub mod sim;
+mod throws;
 mod tries;
 mod unset;
 mod unwind;
@@ -111,19 +112,6 @@ pub fn try_compile(source: &str) -> Result<String, CompileError> {
     // The type checker's promoted rules refuse here, in the shared front-end,
     // before either backend — the same words on every surface.
     check::gate(&stmts)?;
-    let mut first = None;
-    roles::for_each_stmt(&stmts, &mut |s| {
-        if !s.try_blocks().is_empty() && first.is_none() {
-            first = Some(s.line);
-        }
-    });
-    if let Some(line) = first {
-        return Err(CompileError::at(
-            line,
-            "`try` only works on a board so far, not in the browser",
-        )
-        .with_kind(ErrorKind::NotSupported));
-    }
     codegen::generate(&stmts)
 }
 

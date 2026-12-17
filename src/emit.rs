@@ -6,12 +6,18 @@
 //! backend needs (type section, globals, many helper functions); the typed
 //! backend uses the same builders with most sections empty.
 
+use std::ops::Range;
+
+use crate::messages::Msg;
+
 const INDENT: &str = "  ";
 
 /// A buffer of WAT lines, each at a relative indent depth.
 #[derive(Debug, Clone, Default)]
 pub struct Body {
     lines: Vec<(usize, String)>,
+    /// Where it prints an error and stops, and which (`throws.rs`).
+    raises: Vec<(Range<usize>, &'static Msg)>,
 }
 
 impl Body {
@@ -31,9 +37,46 @@ impl Body {
 
     /// Splice another body in, `depth` levels deeper than this body's base.
     pub fn append(&mut self, child: Body, depth: usize) {
+        let base = self.lines.len();
+        for (at, msg) in child.raises {
+            self.raises.push((at.start + base..at.end + base, msg));
+        }
         for (d, text) in child.lines {
             self.lines.push((d + depth, text));
         }
+    }
+
+    pub fn len(&self) -> usize {
+        self.lines.len()
+    }
+
+    /// The lines from `from` on print the error `msg` and stop.
+    pub fn mark_raise(&mut self, from: usize, msg: &'static Msg) {
+        self.raises.push((from..self.lines.len(), msg));
+    }
+
+    /// The next of those places whose message `wanted` picks.
+    pub fn take_raise(
+        &mut self,
+        wanted: impl Fn(&Msg) -> bool,
+    ) -> Option<(Range<usize>, &'static Msg)> {
+        let i = self.raises.iter().position(|(_, m)| wanted(m))?;
+        Some(self.raises.remove(i))
+    }
+
+    pub fn lines_of(&self, at: Range<usize>) -> Vec<(usize, String)> {
+        self.lines[at].to_vec()
+    }
+
+    /// Put one line where those were.
+    pub fn replace(&mut self, at: Range<usize>, line: (usize, String)) {
+        let shorter = at.len() - 1;
+        for (r, _) in &mut self.raises {
+            if r.start >= at.end {
+                *r = r.start - shorter..r.end - shorter;
+            }
+        }
+        self.lines.splice(at, [line]);
     }
 
     pub fn render(&self, base: usize, out: &mut String) {

@@ -139,6 +139,7 @@ pub fn run_with_files(
     let mut config = Config::new();
     config.wasm_gc(true);
     config.wasm_function_references(true);
+    config.wasm_exceptions(true);
     // The whole point: a deterministic budget rather than a wall clock.
     config.consume_fuel(true);
     let engine = match Engine::new(&config) {

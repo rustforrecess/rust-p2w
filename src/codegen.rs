@@ -23,7 +23,7 @@
 //! `FuncCx` holds per-function state (locals, labels, loop stack) — `_start`
 //! is the only function today, but `def` lands as one `FuncCx` per function.
 
-use crate::ast::{BinOp, CompClause, Expr, ExprKind, Stmt, StmtKind, UnOp};
+use crate::ast::{BinOp, CompClause, Expr, ExprKind, Handler, Stmt, StmtKind, UnOp};
 use crate::emit::{Body, Func, Module};
 use crate::error::{CompileError, Fact};
 use crate::lint::{each_child_expr, for_each_child_block, stmt_exprs};
@@ -102,6 +102,7 @@ pub fn generate(stmts: &[Stmt]) -> Result<String> {
         uses_files: program_calls_open(stmts),
         ..Gen::default()
     };
+    crate::roles::for_each_stmt(stmts, &mut |s| g.uses_try |= !s.try_blocks().is_empty());
     g.slot_layouts = crate::attrs::slot_layouts(stmts);
     let all_attrs: std::collections::BTreeSet<&String> =
         g.slot_layouts.values().flatten().collect();
@@ -618,7 +619,7 @@ pub fn generate(stmts: &[Stmt]) -> Result<String> {
     module
         .globals
         .push("(global $mnames (mut (ref null $ITEMS)) (ref.null $ITEMS))".into());
-    for f in raise_helpers() {
+    for f in raise_helpers(g.uses_try) {
         module.funcs.push(f);
     }
     // Scratch page for batched string marshalling: $marshal_str/$get_value/
@@ -964,6 +965,9 @@ pub fn generate(stmts: &[Stmt]) -> Result<String> {
             .imports
             .push(r#"(import "env" "on_frame" (func $on_frame (param i32)))"#.into());
     }
+    if g.uses_try {
+        crate::throws::throw_errors(&mut module, g.uses_error_text, &str_lit(""));
+    }
     // Drain the literal intern table LAST — helpers emitted above (including
     // the conditional blocks: random, floordiv, input …) register literals
     // through push_text/str_lit too, so draining any earlier loses theirs.
@@ -1014,6 +1018,22 @@ fn push_msg(
     }
 }
 
+/// An error: print `m` on a line of its own, then stop. In a program with
+/// `try`, `throws.rs` turns this into throwing it.
+fn push_raise(
+    b: &mut Body,
+    depth: usize,
+    m: &'static crate::messages::Msg,
+    fill: impl FnMut(&mut Body, usize, &str),
+) {
+    let from = b.len();
+    b.push_in(depth, "(call $write_char (i32.const 10))");
+    push_msg(b, depth, m, fill);
+    b.push_in(depth, "(call $write_char (i32.const 10))");
+    b.push_in(depth, "unreachable");
+    b.mark_raise(from, m);
+}
+
 /// `push_msg` filler for messages that have no slots.
 fn no_slots(_: &mut Body, _: usize, slot: &str) {
     unreachable!("message has unexpected slot {{{slot}}}");
@@ -1026,10 +1046,10 @@ fn type_of_r(b: &mut Body, depth: usize, _slot: &str) {
 }
 
 /// The error-raising runtime: each $raise_* prints a Python-style message
-/// (on its own line) through write_char, then traps. Bodies end in
-/// `unreachable`, so call sites in value position add their own trailing
+/// (on its own line) through write_char, then traps (`push_raise`). Bodies end
+/// in `unreachable`, so call sites in value position add their own trailing
 /// `unreachable` to satisfy the validator.
-fn raise_helpers() -> Vec<Func> {
+fn raise_helpers(uses_try: bool) -> Vec<Func> {
     let mut fs = Vec::new();
 
     // $type_name: print the Python type name of a value.
@@ -1106,22 +1126,17 @@ fn raise_helpers() -> Vec<Func> {
     // $raise_type_num: numeric operation on a non-number. A null here means
     // a function local read before assignment — that's a NameError.
     let mut b = Body::new();
-    b.push("(call $write_char (i32.const 10))");
     b.push("(if (ref.is_null (local.get $r))");
     b.push_in(1, "(then");
-    push_msg(
+    push_raise(
         &mut b,
         2,
         &crate::messages::NAME_USE_BEFORE_ASSIGN,
         no_slots,
     );
-    b.push_in(2, "(call $write_char (i32.const 10))");
-    b.push_in(2, "unreachable");
     b.push_in(1, ")");
     b.push(")");
-    push_msg(&mut b, 0, &crate::messages::TYPE_EXPECTED_NUMBER, type_of_r);
-    b.push("(call $write_char (i32.const 10))");
-    b.push("unreachable");
+    push_raise(&mut b, 0, &crate::messages::TYPE_EXPECTED_NUMBER, type_of_r);
     fs.push(Func {
         signature: "(func $raise_type_num (param $r (ref null any))".into(),
         locals: vec![],
@@ -1142,8 +1157,7 @@ fn raise_helpers() -> Vec<Func> {
     // $raise_join_item / $raise_file_text: an item of join()'s list, or a
     // file's name, mode or text, that isn't a string.
     let mut b = Body::new();
-    b.push("(call $write_char (i32.const 10))");
-    push_msg(
+    push_raise(
         &mut b,
         0,
         &crate::messages::TYPE_JOIN_ITEM,
@@ -1152,16 +1166,13 @@ fn raise_helpers() -> Vec<Func> {
             _ => b.push_in(d, "(call $type_name (local.get $r))"),
         },
     );
-    b.push("(call $write_char (i32.const 10))");
-    b.push("unreachable");
     fs.push(Func {
         signature: "(func $raise_join_item (param $r (ref null any)) (param $i i32)".into(),
         locals: vec![],
         body: b,
     });
     let mut b = Body::new();
-    b.push("(call $write_char (i32.const 10))");
-    push_msg(
+    push_raise(
         &mut b,
         0,
         &crate::messages::TYPE_FILE_TEXT,
@@ -1170,8 +1181,6 @@ fn raise_helpers() -> Vec<Func> {
             _ => b.push_in(d, "(call $type_name (local.get $r))"),
         },
     );
-    b.push("(call $write_char (i32.const 10))");
-    b.push("unreachable");
     fs.push(Func {
         signature: "(func $raise_file_text (param $r (ref null any)) (param $what (ref null any))"
             .into(),
@@ -1181,15 +1190,12 @@ fn raise_helpers() -> Vec<Func> {
 
     // $raise_float_dunder: a __float__ method returned something not a float.
     let mut b = Body::new();
-    b.push("(call $write_char (i32.const 10))");
-    push_msg(
+    push_raise(
         &mut b,
         0,
         &crate::messages::TYPE_FLOAT_RETURNED_NON_FLOAT,
         type_of_r,
     );
-    b.push("(call $write_char (i32.const 10))");
-    b.push("unreachable");
     fs.push(Func {
         signature: "(func $raise_float_dunder (param $r (ref null any))".into(),
         locals: vec![],
@@ -1198,8 +1204,7 @@ fn raise_helpers() -> Vec<Func> {
 
     // $raise_matmul: `@` that neither operand's class defines.
     let mut b = Body::new();
-    b.push("(call $write_char (i32.const 10))");
-    push_msg(
+    push_raise(
         &mut b,
         0,
         &crate::messages::TYPE_UNSUPPORTED_OPERAND,
@@ -1209,8 +1214,6 @@ fn raise_helpers() -> Vec<Func> {
             _ => b.push_in(d, "(call $type_name (local.get $b))"),
         },
     );
-    b.push("(call $write_char (i32.const 10))");
-    b.push("unreachable");
     fs.push(Func {
         signature: "(func $raise_matmul (param $a (ref null any)) (param $b (ref null any))".into(),
         locals: vec![],
@@ -1219,8 +1222,7 @@ fn raise_helpers() -> Vec<Func> {
 
     // $raise_index: subscript position out of range.
     let mut b = Body::new();
-    b.push("(call $write_char (i32.const 10))");
-    push_msg(
+    push_raise(
         &mut b,
         0,
         &crate::messages::INDEX_OUT_OF_RANGE,
@@ -1235,8 +1237,6 @@ fn raise_helpers() -> Vec<Func> {
             b.push_in(d, ")");
         },
     );
-    b.push("(call $write_char (i32.const 10))");
-    b.push("unreachable");
     fs.push(Func {
         signature: "(func $raise_index (param $r (ref null any))".into(),
         locals: vec![],
@@ -1263,10 +1263,7 @@ fn raise_helpers() -> Vec<Func> {
         ("$raise_pop_empty_set", &crate::messages::KEY_POP_EMPTY_SET),
     ] {
         let mut b = Body::new();
-        b.push("(call $write_char (i32.const 10))");
-        push_msg(&mut b, 0, msg, no_slots);
-        b.push("(call $write_char (i32.const 10))");
-        b.push("unreachable");
+        push_raise(&mut b, 0, msg, no_slots);
         fs.push(Func {
             signature: format!("(func {fname}"),
             locals: vec![],
@@ -1276,12 +1273,9 @@ fn raise_helpers() -> Vec<Func> {
 
     // $raise_key: dict lookup miss; the key prints in repr form.
     let mut b = Body::new();
-    b.push("(call $write_char (i32.const 10))");
-    push_msg(&mut b, 0, &crate::messages::KEY_MISSING, |b, d, _| {
+    push_raise(&mut b, 0, &crate::messages::KEY_MISSING, |b, d, _| {
         b.push_in(d, "(call $print_repr (local.get $k))");
     });
-    b.push("(call $write_char (i32.const 10))");
-    b.push("unreachable");
     fs.push(Func {
         signature: "(func $raise_key (param $k (ref null any))".into(),
         locals: vec![],
@@ -1290,10 +1284,7 @@ fn raise_helpers() -> Vec<Func> {
 
     // $raise_zero_div
     let mut b = Body::new();
-    b.push("(call $write_char (i32.const 10))");
-    push_msg(&mut b, 0, &crate::messages::ZERO_DIVISION, no_slots);
-    b.push("(call $write_char (i32.const 10))");
-    b.push("unreachable");
+    push_raise(&mut b, 0, &crate::messages::ZERO_DIVISION, no_slots);
     fs.push(Func {
         signature: "(func $raise_zero_div".into(),
         locals: vec![],
@@ -1307,12 +1298,9 @@ fn raise_helpers() -> Vec<Func> {
     // raw (`$print_str`, not `$print_repr`): the message text already quotes
     // the slot itself.
     let mut b = Body::new();
-    b.push("(call $write_char (i32.const 10))");
-    push_msg(&mut b, 0, &crate::messages::FILE_NOT_FOUND, |b, d, _| {
+    push_raise(&mut b, 0, &crate::messages::FILE_NOT_FOUND, |b, d, _| {
         b.push_in(d, "(call $print_str (local.get $name))");
     });
-    b.push("(call $write_char (i32.const 10))");
-    b.push("unreachable");
     fs.push(Func {
         signature: "(func $raise_file_not_found (param $name (ref null any))".into(),
         locals: vec![],
@@ -1324,6 +1312,7 @@ fn raise_helpers() -> Vec<Func> {
     // CPython's traceback for an uncaught raise, then traps. `$name` and
     // `$msg` are strings: the parser already turned the argument into
     // str(argument), or repr() for KeyError.
+    // With `try`, its class number comes first, for a clause to match.
     let mut b = Body::new();
     b.push("(call $write_char (i32.const 10))");
     b.push("(call $print_str (local.get $name))");
@@ -1334,9 +1323,12 @@ fn raise_helpers() -> Vec<Func> {
     );
     b.push("(call $write_char (i32.const 10))");
     b.push("unreachable");
+    b.mark_raise(0, &crate::messages::RAISED);
+    let class = if uses_try { " (param $class i32)" } else { "" };
     fs.push(Func {
-        signature: "(func $raise_user (param $name (ref null any)) (param $msg (ref null any))"
-            .into(),
+        signature: format!(
+            "(func $raise_user{class} (param $name (ref null any)) (param $msg (ref null any))"
+        ),
         locals: vec![],
         body: b,
     });
@@ -1348,10 +1340,7 @@ fn raise_helpers() -> Vec<Func> {
     // no indication. Failing loudly is strictly better; widening to 64 bits (or
     // further) is a separate piece of work tied to the value model.
     let mut b = Body::new();
-    b.push("(call $write_char (i32.const 10))");
-    push_msg(&mut b, 0, &crate::messages::INT_OVERFLOW, no_slots);
-    b.push("(call $write_char (i32.const 10))");
-    b.push("unreachable");
+    push_raise(&mut b, 0, &crate::messages::INT_OVERFLOW, no_slots);
     fs.push(Func {
         signature: "(func $raise_overflow".into(),
         locals: vec![],
@@ -1360,10 +1349,7 @@ fn raise_helpers() -> Vec<Func> {
 
     // $raise_pow_float: `**` with a fractional exponent.
     let mut b = Body::new();
-    b.push("(call $write_char (i32.const 10))");
-    push_msg(&mut b, 0, &crate::messages::TYPE_POW_FRACTIONAL, no_slots);
-    b.push("(call $write_char (i32.const 10))");
-    b.push("unreachable");
+    push_raise(&mut b, 0, &crate::messages::TYPE_POW_FRACTIONAL, no_slots);
     fs.push(Func {
         signature: "(func $raise_pow_float".into(),
         locals: vec![],
@@ -1528,8 +1514,7 @@ fn raise_helpers() -> Vec<Func> {
 
     // $raise_index_type: a list/tuple index that isn't a whole number.
     let mut b = Body::new();
-    b.push("(call $write_char (i32.const 10))");
-    push_msg(
+    push_raise(
         &mut b,
         0,
         &crate::messages::TYPE_INDEX_NOT_INT,
@@ -1538,8 +1523,6 @@ fn raise_helpers() -> Vec<Func> {
             _ => b.push_in(d, "(call $type_name (local.get $k))"),
         },
     );
-    b.push("(call $write_char (i32.const 10))");
-    b.push("unreachable");
     fs.push(Func {
         signature: "(func $raise_index_type (param $r (ref null any)) (param $k (ref null any))"
             .into(),
@@ -1562,10 +1545,7 @@ fn raise_helpers() -> Vec<Func> {
         ("$raise_unhashable", &crate::messages::TYPE_UNHASHABLE),
     ] {
         let mut b = Body::new();
-        b.push("(call $write_char (i32.const 10))");
-        push_msg(&mut b, 0, m, type_of_r);
-        b.push("(call $write_char (i32.const 10))");
-        b.push("unreachable");
+        push_raise(&mut b, 0, m, type_of_r);
         fs.push(Func {
             signature: format!("(func {fname} (param $r (ref null any))"),
             locals: vec![],
@@ -1578,15 +1558,12 @@ fn raise_helpers() -> Vec<Func> {
     // Says what a for loop CAN go through, and offers range() — which is what
     // the student almost always wanted when the value is a number.
     let mut b = Body::new();
-    b.push("(call $write_char (i32.const 10))");
-    push_msg(
+    push_raise(
         &mut b,
         0,
         &crate::messages::TYPE_FOR_NOT_ITERABLE,
         type_of_r,
     );
-    b.push("(call $write_char (i32.const 10))");
-    b.push("unreachable");
     fs.push(Func {
         signature: "(func $raise_not_iterable (param $r (ref null any))".into(),
         locals: vec![],
@@ -1630,10 +1607,7 @@ fn raise_helpers() -> Vec<Func> {
         ),
     ] {
         let mut b = Body::new();
-        b.push("(call $write_char (i32.const 10))");
-        push_msg(&mut b, 0, msg, type_of_r);
-        b.push("(call $write_char (i32.const 10))");
-        b.push("unreachable");
+        push_raise(&mut b, 0, msg, type_of_r);
         let param = if slot {
             " (param $r (ref null any))"
         } else {
@@ -1770,8 +1744,7 @@ fn raise_helpers() -> Vec<Func> {
 
     // $raise_no_attr: attribute miss (read or method) — names the attribute.
     let mut b = Body::new();
-    b.push("(call $write_char (i32.const 10))");
-    push_msg(&mut b, 0, &crate::messages::ATTR_MISSING, |b, d, slot| {
+    push_raise(&mut b, 0, &crate::messages::ATTR_MISSING, |b, d, slot| {
         b.push_in(
             d,
             match slot {
@@ -1780,8 +1753,6 @@ fn raise_helpers() -> Vec<Func> {
             },
         );
     });
-    b.push("(call $write_char (i32.const 10))");
-    b.push("unreachable");
     fs.push(Func {
         signature: "(func $raise_no_attr (param $obj (ref null any)) (param $name (ref null any))"
             .into(),
@@ -1792,8 +1763,7 @@ fn raise_helpers() -> Vec<Func> {
     // $raise_method_value: a method was read as a value (e.g. `f = d.speak`).
     // Bound methods aren't first-class in this subset.
     let mut b = Body::new();
-    b.push("(call $write_char (i32.const 10))");
-    push_msg(
+    push_raise(
         &mut b,
         0,
         &crate::messages::TYPE_METHOD_AS_VALUE,
@@ -1801,8 +1771,6 @@ fn raise_helpers() -> Vec<Func> {
             b.push_in(d, "(call $print_str (local.get $name))");
         },
     );
-    b.push("(call $write_char (i32.const 10))");
-    b.push("unreachable");
     fs.push(Func {
         signature:
             "(func $raise_method_value (param $obj (ref null any)) (param $name (ref null any))"
@@ -1813,12 +1781,9 @@ fn raise_helpers() -> Vec<Func> {
 
     // $raise_int_parse: int() of a string that isn't a valid integer.
     let mut b = Body::new();
-    b.push("(call $write_char (i32.const 10))");
-    push_msg(&mut b, 0, &crate::messages::VALUE_INT_PARSE, |b, d, _| {
+    push_raise(&mut b, 0, &crate::messages::VALUE_INT_PARSE, |b, d, _| {
         b.push_in(d, "(call $print_str (local.get $s))");
     });
-    b.push("(call $write_char (i32.const 10))");
-    b.push("unreachable");
     fs.push(Func {
         signature: "(func $raise_int_parse (param $s (ref null any))".into(),
         locals: vec![],
@@ -1827,10 +1792,7 @@ fn raise_helpers() -> Vec<Func> {
 
     // $raise_not_found: .index() of a value that isn't present.
     let mut b = Body::new();
-    b.push("(call $write_char (i32.const 10))");
-    push_msg(&mut b, 0, &crate::messages::VALUE_NOT_IN_SEQUENCE, no_slots);
-    b.push("(call $write_char (i32.const 10))");
-    b.push("unreachable");
+    push_raise(&mut b, 0, &crate::messages::VALUE_NOT_IN_SEQUENCE, no_slots);
     fs.push(Func {
         signature: "(func $raise_not_found".into(),
         locals: vec![],
@@ -1839,10 +1801,7 @@ fn raise_helpers() -> Vec<Func> {
 
     // $raise_setop: a set operator (|, &, ^, set - set) on a non-set.
     let mut b = Body::new();
-    b.push("(call $write_char (i32.const 10))");
-    push_msg(&mut b, 0, &crate::messages::TYPE_SET_OP, no_slots);
-    b.push("(call $write_char (i32.const 10))");
-    b.push("unreachable");
+    push_raise(&mut b, 0, &crate::messages::TYPE_SET_OP, no_slots);
     fs.push(Func {
         signature: "(func $raise_setop".into(),
         locals: vec![],
@@ -1851,10 +1810,7 @@ fn raise_helpers() -> Vec<Func> {
 
     // $raise_empty: min()/max() of an empty sequence.
     let mut b = Body::new();
-    b.push("(call $write_char (i32.const 10))");
-    push_msg(&mut b, 0, &crate::messages::VALUE_EMPTY_SEQUENCE, no_slots);
-    b.push("(call $write_char (i32.const 10))");
-    b.push("unreachable");
+    push_raise(&mut b, 0, &crate::messages::VALUE_EMPTY_SEQUENCE, no_slots);
     fs.push(Func {
         signature: "(func $raise_empty".into(),
         locals: vec![],
@@ -1863,12 +1819,9 @@ fn raise_helpers() -> Vec<Func> {
 
     // $raise_float_parse: float() of a string that isn't a valid number.
     let mut b = Body::new();
-    b.push("(call $write_char (i32.const 10))");
-    push_msg(&mut b, 0, &crate::messages::VALUE_FLOAT_PARSE, |b, d, _| {
+    push_raise(&mut b, 0, &crate::messages::VALUE_FLOAT_PARSE, |b, d, _| {
         b.push_in(d, "(call $print_str (local.get $s))");
     });
-    b.push("(call $write_char (i32.const 10))");
-    b.push("unreachable");
     fs.push(Func {
         signature: "(func $raise_float_parse (param $s (ref null any))".into(),
         locals: vec![],
@@ -1877,10 +1830,7 @@ fn raise_helpers() -> Vec<Func> {
 
     // $raise_unpack: tuple-unpacking length mismatch.
     let mut b = Body::new();
-    b.push("(call $write_char (i32.const 10))");
-    push_msg(&mut b, 0, &crate::messages::VALUE_UNPACK_COUNT, no_slots);
-    b.push("(call $write_char (i32.const 10))");
-    b.push("unreachable");
+    push_raise(&mut b, 0, &crate::messages::VALUE_UNPACK_COUNT, no_slots);
     fs.push(Func {
         signature: "(func $raise_unpack".into(),
         locals: vec![],
@@ -1889,10 +1839,7 @@ fn raise_helpers() -> Vec<Func> {
 
     // $raise_slice_step: slice step of zero.
     let mut b = Body::new();
-    b.push("(call $write_char (i32.const 10))");
-    push_msg(&mut b, 0, &crate::messages::VALUE_SLICE_STEP_ZERO, no_slots);
-    b.push("(call $write_char (i32.const 10))");
-    b.push("unreachable");
+    push_raise(&mut b, 0, &crate::messages::VALUE_SLICE_STEP_ZERO, no_slots);
     fs.push(Func {
         signature: "(func $raise_slice_step".into(),
         locals: vec![],
@@ -1901,10 +1848,7 @@ fn raise_helpers() -> Vec<Func> {
 
     // $raise_arity: a method got the wrong number of arguments.
     let mut b = Body::new();
-    b.push("(call $write_char (i32.const 10))");
-    push_msg(&mut b, 0, &crate::messages::TYPE_METHOD_ARITY, no_slots);
-    b.push("(call $write_char (i32.const 10))");
-    b.push("unreachable");
+    push_raise(&mut b, 0, &crate::messages::TYPE_METHOD_ARITY, no_slots);
     fs.push(Func {
         signature: "(func $raise_arity".into(),
         locals: vec![],
@@ -1978,10 +1922,7 @@ fn random_helpers() -> Vec<Func> {
     // 64-bit draw.
     let mut b = Body::new();
     b.push("(if (i32.gt_s (local.get $a) (local.get $b)) (then");
-    b.push_in(1, "(call $write_char (i32.const 10))");
-    push_msg(&mut b, 1, &crate::messages::VALUE_RANDINT_ORDER, no_slots);
-    b.push_in(1, "(call $write_char (i32.const 10))");
-    b.push_in(1, "unreachable");
+    push_raise(&mut b, 1, &crate::messages::VALUE_RANDINT_ORDER, no_slots);
     b.push("))");
     b.push("(local.set $span (i64.add (i64.sub (i64.extend_i32_s (local.get $b)) (i64.extend_i32_s (local.get $a))) (i64.const 1)))");
     b.push("(call $box (i32.add (local.get $a) (i32.wrap_i64 (i64.rem_u (call $rnd_next) (local.get $span)))))");
@@ -1995,10 +1936,7 @@ fn random_helpers() -> Vec<Func> {
     let mut b = Body::new();
     b.push("(local.set $n (call $py_len (local.get $xs)))");
     b.push("(if (i32.eqz (local.get $n)) (then");
-    b.push_in(1, "(call $write_char (i32.const 10))");
-    push_msg(&mut b, 1, &crate::messages::INDEX_CHOICE_EMPTY, no_slots);
-    b.push_in(1, "(call $write_char (i32.const 10))");
-    b.push_in(1, "unreachable");
+    push_raise(&mut b, 1, &crate::messages::INDEX_CHOICE_EMPTY, no_slots);
     b.push("))");
     b.push("(call $py_index (local.get $xs) (i32.wrap_i64 (i64.rem_u (call $rnd_next) (i64.extend_i32_s (local.get $n)))))");
     fs.push(Func {
@@ -6488,20 +6426,14 @@ fn runtime_helpers(uses_math: bool) -> Vec<Func> {
         body: b,
     });
     let mut b = Body::new();
-    b.push("(call $write_char (i32.const 10))");
-    push_msg(&mut b, 0, &crate::messages::TYPE_FILL_CHAR, |_, _, _| {});
-    b.push("(call $write_char (i32.const 10))");
-    b.push("unreachable");
+    push_raise(&mut b, 0, &crate::messages::TYPE_FILL_CHAR, |_, _, _| {});
     fs.push(Func {
         signature: "(func $raise_fill_char".into(),
         locals: vec![],
         body: b,
     });
     let mut b = Body::new();
-    b.push("(call $write_char (i32.const 10))");
-    push_msg(&mut b, 0, &crate::messages::TYPE_STRIP_ARG, |_, _, _| {});
-    b.push("(call $write_char (i32.const 10))");
-    b.push("unreachable");
+    push_raise(&mut b, 0, &crate::messages::TYPE_STRIP_ARG, |_, _, _| {});
     fs.push(Func {
         signature: "(func $raise_strip_arg".into(),
         locals: vec![],
@@ -6836,10 +6768,7 @@ fn decimal_helpers() -> Vec<Func> {
         body: b,
     });
     let mut b = Body::new();
-    b.push("(call $write_char (i32.const 10))");
-    push_msg(&mut b, 0, &crate::messages::ROUND_OVERFLOW, |_, _, _| {});
-    b.push("(call $write_char (i32.const 10))");
-    b.push("unreachable");
+    push_raise(&mut b, 0, &crate::messages::ROUND_OVERFLOW, |_, _, _| {});
     fs.push(Func {
         signature: "(func $raise_round_overflow".into(),
         locals: vec![],
@@ -7481,6 +7410,10 @@ fn floormod_helper() -> Func {
 /// Module-wide codegen state.
 #[derive(Default)]
 struct Gen {
+    /// The program has a `try`: errors are thrown (`throws.rs`).
+    uses_try: bool,
+    /// Some clause uses the text of its error.
+    uses_error_text: bool,
     /// Set when `round(x, n)` or a `.nf` format is used — gates
     /// `decimal_helpers()` and the `p2w:float.fmt_float`/`round_f64` imports.
     uses_decimal: bool,
@@ -7684,6 +7617,10 @@ struct FuncCx {
     /// In a `for`, continue targets the inner `$c` block so the counter
     /// increment still runs; in a `while`, it targets the loop head (re-test).
     loops: Vec<(String, String)>,
+    /// The `try` bodies around this point that have a `finally`.
+    finals: Vec<Final>,
+    /// The locals holding the errors of the clauses around this point.
+    errors: Vec<String>,
     /// Inside a method: the enclosing class name and the `self` parameter
     /// name, so `super().m(...)` can resolve from the class's base with the
     /// real `self`. `None` at top level and in plain functions.
@@ -7711,6 +7648,26 @@ struct FuncCx {
     /// They stay boxed, null until set, and each read checks.
     maybe_unset: std::collections::HashSet<String>,
 }
+
+/// A `try` body every way out of which goes through its `finally`.
+struct Final {
+    n: usize,
+    /// How many loops there were around the `try`.
+    loops: usize,
+    /// The ways out used so far. The first is number 2: 0 is reaching the end
+    /// of the body, 1 an error.
+    ways: Vec<Way>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Way {
+    Break,
+    Continue,
+    Return,
+}
+
+/// The local that holds a `return` value while a `finally` runs.
+const RETURNED: &str = ".returned";
 
 impl FuncCx {
     /// Whether assigning `name` here sets a module global: everything at top
@@ -7938,7 +7895,7 @@ impl Gen {
                             }
                         }
                     };
-                    out.push(format!("(return {raw})"));
+                    self.gen_return(cx, raw, out);
                     return Ok(());
                 }
                 let v = match value {
@@ -7948,11 +7905,10 @@ impl Gen {
                     }
                     None => "(global.get $NONE)".to_string(),
                 };
-                out.push(format!("(return {v})"));
+                self.gen_return(cx, v, out);
                 Ok(())
             }
             StmtKind::Raise { class, message } => {
-                // Uncaught (there is no `try` yet): print and trap.
                 let name = Expr {
                     kind: ExprKind::Str(class.clone()),
                     line: s.line,
@@ -7962,7 +7918,11 @@ impl Gen {
                 self.type_of(cx, message)?;
                 let n = self.value_expr(cx, &name)?;
                 let m = self.value_expr(cx, message)?;
-                out.push(format!("(call $raise_user {n} {m})"));
+                let class = match crate::messages::class_number(class) {
+                    Some(c) if self.uses_try => format!(" (i32.const {c})"),
+                    _ => String::new(),
+                };
+                out.push(format!("(call $raise_user{class} {n} {m})"));
                 out.push("unreachable");
                 Ok(())
             }
@@ -8004,42 +7964,22 @@ impl Gen {
                 ));
                 Ok(())
             }
-            // Not built here yet: `compile_to_wat` refuses it. The native
-            // backend runs this generator to check a program, so every block
-            // is still checked.
-            StmtKind::Try { .. } | StmtKind::TryFinally { .. } => {
-                for b in s.try_blocks() {
-                    for st in b {
-                        self.stmt(cx, st, out)?;
-                    }
-                }
-                Ok(())
+            StmtKind::Try {
+                body,
+                handlers,
+                else_body,
+            } => self.gen_try(cx, body, handlers, else_body, out),
+            StmtKind::TryFinally { body, finally } => {
+                self.gen_try_finally(cx, body, finally, s.line, out)
             }
             StmtKind::Reraise => {
-                out.push("unreachable");
+                let e = cx.errors.last().cloned().unwrap_or_default();
+                out.push(format!("(throw $error (ref.as_non_null (local.get ${e})))"));
                 Ok(())
             }
             StmtKind::While { cond, body } => self.gen_while(cx, cond, body, out),
-            StmtKind::Break => match cx.loops.last() {
-                Some((brk, _)) => {
-                    out.push(format!("(br {brk})"));
-                    Ok(())
-                }
-                None => Err(CompileError::at(
-                    s.line,
-                    "'break' can only be used inside a loop",
-                )),
-            },
-            StmtKind::Continue => match cx.loops.last() {
-                Some((_, cont)) => {
-                    out.push(format!("(br {cont})"));
-                    Ok(())
-                }
-                None => Err(CompileError::at(
-                    s.line,
-                    "'continue' can only be used inside a loop",
-                )),
-            },
+            StmtKind::Break => self.leave(cx, Way::Break, s.line, out),
+            StmtKind::Continue => self.leave(cx, Way::Continue, s.line, out),
             // `pass` — a no-op: emit no instructions.
             StmtKind::Pass | StmtKind::Global(_) => Ok(()),
         }
@@ -8162,6 +8102,164 @@ impl Gen {
         } else {
             Ok(None)
         }
+    }
+
+    /// `return v`: the value is worked out before any `finally` runs, and kept
+    /// while they do.
+    fn gen_return(&mut self, cx: &mut FuncCx, v: String, out: &mut Body) {
+        if cx.finals.is_empty() {
+            out.push(format!("(return {v})"));
+            return;
+        }
+        if !cx.locals.iter().any(|(n, _)| n == RETURNED) {
+            let ty = match cx.ret_scalar {
+                Some(Repr::Int) => "i32",
+                Some(Repr::Float) => "f64",
+                _ => VAL,
+            };
+            cx.locals.push((RETURNED.to_string(), ty.to_string()));
+        }
+        out.push(format!("(local.set ${RETURNED} {v})"));
+        // Through a `finally`, so it can't fail.
+        let _ = self.leave(cx, Way::Return, 0, out);
+    }
+
+    /// Go where `way` goes. A `finally` on the way runs first, and then
+    /// carries on from here.
+    fn leave(&mut self, cx: &mut FuncCx, way: Way, line: usize, out: &mut Body) -> Result<()> {
+        let loops = cx.loops.len();
+        if let Some(f) = cx.finals.last_mut()
+            && (way == Way::Return || f.loops == loops)
+        {
+            let k = f.ways.iter().position(|w| *w == way).unwrap_or_else(|| {
+                f.ways.push(way);
+                f.ways.len() - 1
+            });
+            let n = f.n;
+            out.push(format!("(local.set $.next{n} (i32.const {}))", k + 2));
+            out.push(format!("(br $finally{n})"));
+            return Ok(());
+        }
+        let outside = |what| {
+            CompileError::at(line, format!("'{what}' can only be used inside a loop"))
+        };
+        out.push(match (way, cx.loops.last()) {
+            (Way::Return, _) => format!("(return (local.get ${RETURNED}))"),
+            (Way::Break, Some((brk, _))) => format!("(br {brk})"),
+            (Way::Continue, Some((_, cont))) => format!("(br {cont})"),
+            (Way::Break, None) => return Err(outside("break")),
+            (Way::Continue, None) => return Err(outside("continue")),
+        });
+        Ok(())
+    }
+
+    /// `(local.set $e (the error body raises))`, with `after` run instead if
+    /// it raises none.
+    fn gen_tried(
+        &mut self,
+        cx: &mut FuncCx,
+        body: &[Stmt],
+        n: usize,
+        out: &mut Body,
+        after: &str,
+    ) -> Result<String> {
+        let e = format!(".error{n}");
+        cx.locals.push((e.clone(), "(ref null $ERROR)".to_string()));
+        let mut b = Body::new();
+        self.stmts(cx, body, &mut b)?;
+        out.push(format!("(local.set ${e} (block $caught{n} (result (ref $ERROR))"));
+        out.append(crate::throws::tried(b, "", n, 1), 0);
+        out.push_in(1, format!("{after}))"));
+        Ok(e)
+    }
+
+    fn gen_try(
+        &mut self,
+        cx: &mut FuncCx,
+        body: &[Stmt],
+        handlers: &[Handler],
+        else_body: &[Stmt],
+        out: &mut Body,
+    ) -> Result<()> {
+        let n = cx.fresh();
+        out.push(format!("(block $tryend{n}"));
+        out.push(format!("(block $tryelse{n}"));
+        let e = self.gen_tried(cx, body, n, out, &format!("(br $tryelse{n})"))?;
+        for h in handlers {
+            let tests: Vec<String> = h
+                .classes
+                .iter()
+                .filter_map(|c| crate::messages::class_number(c))
+                .map(|c| crate::throws::is_class(&format!("(local.get ${e})"), c))
+                .collect();
+            let test = tests
+                .into_iter()
+                .reduce(|a, b| format!("(i32.or {a} {b})"))
+                .unwrap_or_default();
+            out.push(format!("(if {test}"));
+            out.push_in(1, "(then");
+            let mut b = Body::new();
+            cx.errors.push(e.clone());
+            let r = self.stmts(cx, &h.body, &mut b);
+            cx.errors.pop();
+            r?;
+            out.append(b, 2);
+            out.push_in(2, format!("(br $tryend{n})))"));
+        }
+        // No clause is for it: on outward.
+        out.push(format!("(throw $error (ref.as_non_null (local.get ${e}))))"));
+        let mut b = Body::new();
+        self.stmts(cx, else_body, &mut b)?;
+        out.append(b, 0);
+        out.push(")");
+        Ok(())
+    }
+
+    /// One copy of `finally`, which every way out of the body goes to, having
+    /// first written down where it was going.
+    fn gen_try_finally(
+        &mut self,
+        cx: &mut FuncCx,
+        body: &[Stmt],
+        finally: &[Stmt],
+        line: usize,
+        out: &mut Body,
+    ) -> Result<()> {
+        let n = cx.fresh();
+        cx.locals.push((format!(".next{n}"), "i32".to_string()));
+        cx.finals.push(Final {
+            n,
+            loops: cx.loops.len(),
+            ways: Vec::new(),
+        });
+        out.push(format!("(block $finally{n}"));
+        let e = self.gen_tried(
+            cx,
+            body,
+            n,
+            out,
+            &format!("(local.set $.next{n} (i32.const 0)) (br $finally{n})"),
+        );
+        let ways = cx.finals.pop().map(|f| f.ways).unwrap_or_default();
+        let e = e?;
+        out.push(format!("(local.set $.next{n} (i32.const 1)))"));
+        let mut b = Body::new();
+        self.stmts(cx, finally, &mut b)?;
+        out.append(b, 0);
+        out.push(format!(
+            "(if (i32.eq (local.get $.next{n}) (i32.const 1)) (then (throw $error (ref.as_non_null (local.get ${e})))))"
+        ));
+        for (k, way) in ways.into_iter().enumerate() {
+            let mut b = Body::new();
+            self.leave(cx, way, line, &mut b)?;
+            out.push(format!(
+                "(if (i32.eq (local.get $.next{n}) (i32.const {})) (then",
+                k + 2
+            ));
+            out.append(b, 1);
+            out.push("))");
+        }
+        Ok(())
     }
 
     fn gen_while(
@@ -10963,8 +11061,14 @@ impl Gen {
                         }
                         // input([prompt]) -> a line from stdin (newline
                         // stripped); a prompt is printed first.
-                        // What `e` is set to: some text, for the checks.
-                        crate::parser::ERROR_TEXT => return Ok(str_lit("")),
+                        // What `as e` sets `e` to.
+                        crate::parser::ERROR_TEXT => {
+                            self.uses_error_text = true;
+                            let e = cx.errors.last().cloned().unwrap_or_default();
+                            return Ok(format!(
+                                "(call $error_text (ref.as_non_null (local.get ${e})))"
+                            ));
+                        }
                         "input" if args.len() <= 1 => {
                             self.uses_input = true;
                             if args.len() == 1 {

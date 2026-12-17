@@ -22,6 +22,7 @@ fn engine() -> &'static Engine {
         let mut config = Config::new();
         config.wasm_gc(true);
         config.wasm_function_references(true);
+        config.wasm_exceptions(true);
         config.cranelift_opt_level(OptLevel::None);
         Engine::new(&config).expect("engine")
     })

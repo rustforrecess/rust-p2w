@@ -26,6 +26,7 @@
 //! test hosts.
 
 /// One diagnostic: a stable key and the canonical message template.
+#[derive(Debug)]
 pub struct Msg {
     /// Stable identity — never changes once shipped.
     pub key: &'static str,
