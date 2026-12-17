@@ -17,10 +17,18 @@
 //! A value handed on from a variable or another slot empties that one. So a
 //! loop variable released just before a call that fails is not released twice.
 //!
+//! A `try` body is a region, between two marks the emitter leaves as comments:
+//! `; try 3` and `; end 3 catch4`. A call that fails in it goes to the region's
+//! own exit, which releases what the region took and goes on to `catch4`. The
+//! function's variables stay: the handler reads them.
+//!
 //! Only functions an error can come back to need this: those that code in a
-//! `try` can reach (docs/EXCEPTIONS.md, "How native carries an error out").
+//! `try` can reach ([`reached`]), and in the others the `try` bodies themselves
+//! (docs/EXCEPTIONS.md, "How native carries an error out").
 
 use std::collections::{HashMap, HashSet};
+
+use crate::ast::{Expr, ExprKind, Stmt, StmtKind};
 
 /// What the pass must know about the program's own functions.
 #[derive(Default)]
@@ -32,6 +40,91 @@ pub(crate) struct Program {
     /// For tests: before each call that can fail, ask the host whether this
     /// one should (`tools/native_run.sh`, P2W_INJECT).
     pub inject: bool,
+    /// The functions and methods code in a `try` can reach, by name; `None`
+    /// for all of them.
+    pub reached: Option<HashSet<String>>,
+}
+
+impl Program {
+    /// Can an error come back to all of this function, not only its `try`s?
+    pub fn reaches(&self, name: &str) -> bool {
+        self.inject || self.reached.as_ref().is_none_or(|r| r.contains(name))
+    }
+}
+
+/// The functions and methods (by their own names, whatever the class) that
+/// code in a `try` body can call, directly or not. `None` if there is no `try`.
+///
+/// The runtime calls the special methods by itself, for `a + b` or `print(a)`,
+/// so they all count.
+pub(crate) fn reached(program: &[Stmt]) -> Option<HashSet<String>> {
+    let mut bodies: HashMap<&str, Vec<&[Stmt]>> = HashMap::new();
+    let mut tries: Vec<&[Stmt]> = Vec::new();
+    crate::roles::each_stmt(program, &mut |s| match &s.kind {
+        StmtKind::Def { name, body, .. } => bodies.entry(name).or_default().push(body),
+        StmtKind::ClassDef { methods, .. } => {
+            for m in methods {
+                bodies.entry(&m.name).or_default().push(&m.body);
+            }
+        }
+        StmtKind::Try { body, .. } | StmtKind::TryFinally { body, .. } => tries.push(body),
+        _ => {}
+    });
+    if tries.is_empty() {
+        return None;
+    }
+    fn names(e: &Expr, out: &mut Vec<String>) {
+        if let ExprKind::Call(n, _) | ExprKind::Name(n) | ExprKind::MethodCall(_, n, _) = &e.kind {
+            out.push(n.clone());
+        }
+        crate::lint::each_child_expr(e, &mut |c| names(c, out));
+    }
+    let mut next: Vec<String> = bodies
+        .keys()
+        .filter(|n| n.starts_with("__"))
+        .map(|n| n.to_string())
+        .collect();
+    let called = |body: &[Stmt], next: &mut Vec<String>| {
+        crate::roles::for_each_stmt(body, &mut |s| {
+            crate::lint::stmt_exprs(s, &mut |e| names(e, next));
+        });
+    };
+    for t in tries {
+        called(t, &mut next);
+    }
+    let mut out = HashSet::new();
+    while let Some(n) = next.pop() {
+        if let Some(found) = bodies.get(n.as_str())
+            && out.insert(n)
+        {
+            for body in found {
+                called(body, &mut next);
+            }
+        }
+    }
+    Some(out)
+}
+
+/// What [`unwind`] must know about one function.
+#[derive(Default)]
+pub(crate) struct Frame {
+    /// The slots of the variables it releases when it returns.
+    pub variables: Vec<String>,
+    /// Where it keeps errors (`p2w_error_save`).
+    pub saved: Vec<String>,
+    /// The parameters it was handed.
+    pub owned: Vec<String>,
+    /// Can an error come back only to its `try` bodies?
+    pub only_tries: bool,
+}
+
+/// A `try` body being read.
+struct Region {
+    /// Where a failed call in it goes.
+    exit: String,
+    /// How many slots and carriers there were before it.
+    slots: usize,
+    carriers: usize,
 }
 
 /// What a call does with ownership, and whether it can fail.
@@ -87,7 +180,8 @@ fn effect(name: &str, ret: &str, n: usize, program: &Program) -> Effect {
         "freeze" => (&[0], true, Never),
         // Answer a question, or do something that can't fail. `slot_peek`'s
         // value is borrowed from the object, and its 0 means "not set".
-        "truthy" | "iter_has" | "unique" | "can_reuse_list" | "can_reuse_iarray"
+        "try_enter" | "try_leave" | "error_class" | "error_clear" | "error_save" | "error_drop"
+        | "truthy" | "iter_has" | "unique" | "can_reuse_list" | "can_reuse_iarray"
         | "can_reuse_farray" | "class_id" | "isinstance_builtin" | "str_eq_lit" | "write_char"
         | "rnd_init" | "overflow" | "slot_peek" | "iarray_push" | "farray_push" => {
             (&[], false, Never)
@@ -176,15 +270,20 @@ impl Holding {
     }
 }
 
-/// Add the checks and the exit to one function, `def` (its whole text).
-/// `variables` are the slots of the variables it releases when it returns, and
-/// `owned` the parameters it was handed.
-pub(crate) fn unwind(
-    def: &str,
-    variables: &[String],
-    owned: &[String],
-    program: &Program,
-) -> String {
+/// Add the checks and the exits to one function, `def` (its whole text).
+pub(crate) fn unwind(def: &str, frame: &Frame, program: &Program) -> String {
+    let Frame {
+        variables,
+        saved,
+        owned,
+        only_tries,
+    } = frame;
+    let mut regions: Vec<Region> = Vec::new();
+    let mut loads = 0usize;
+    // Did any check outside a `try` need the function's own exit?
+    let mut leaves = false;
+    // Is there a `try` body? Then its marks must go, checks or not.
+    let mut tried = false;
     let mut held = Holding {
         of: HashMap::new(),
         last: HashMap::new(),
@@ -206,6 +305,45 @@ pub(crate) fn unwind(
         if let Some(rest) = line.strip_prefix("define ") {
             ret_type = rest.split(' ').next().unwrap_or("i32");
         }
+        if let Some(n) = s.strip_prefix("; try ") {
+            tried = true;
+            regions.push(Region {
+                exit: format!("tried{n}"),
+                slots: held.slots.len(),
+                carriers: carriers.len(),
+            });
+            continue;
+        }
+        if let Some((_, catch)) = s.strip_prefix("; end ").and_then(|r| r.split_once(' '))
+            && let Some(r) = regions.pop()
+        {
+            out.push_str(&format!("{}:\n", r.exit));
+            for p in held.slots[r.slots..].iter().chain(&carriers[r.carriers..]) {
+                out.push_str(&format!(
+                    "  %gone{loads} = load i32, ptr {p}\n  store i32 0, ptr {p}\n  \
+                     call void @p2w_release(i32 %gone{loads})\n"
+                ));
+                loads += 1;
+            }
+            out.push_str(&format!("  br label %{catch}\n"));
+            continue;
+        }
+        // An error can't come back here: raising one stops the program.
+        if *only_tries && regions.is_empty() {
+            if let Some((p, _)) = s.split_once(" = getelementptr i8, ptr @g_") {
+                globals.push(p);
+            }
+            if s == "}" {
+                break;
+            }
+            out.push_str(line);
+            out.push('\n');
+            continue;
+        }
+        let exit = regions
+            .last()
+            .map_or("err", |r| r.exit.as_str())
+            .to_string();
         if let Some(c) = parse_call(line) {
             match c.name {
                 "p2w_retain" => {
@@ -244,7 +382,7 @@ pub(crate) fn unwind(
                     out.push_str(&format!("  call void @p2w_release(i32 {a})\n"));
                 }
                 out.push_str(&format!(
-                    "  call void @p2w_zero_div()\n  br label %err\ncalling{checks}:\n"
+                    "  call void @p2w_zero_div()\n  br label %{exit}\ncalling{checks}:\n"
                 ));
             }
             out.push_str(line);
@@ -252,6 +390,7 @@ pub(crate) fn unwind(
             if e.fails != Fails::Never {
                 let n = checks;
                 checks += 1;
+                leaves |= regions.is_empty();
                 match (e.fails, c.result) {
                     (Fails::Zero, Some(r)) => {
                         out.push_str(&format!("  %bad{n} = icmp eq i32 {r}, 0\n"));
@@ -261,7 +400,7 @@ pub(crate) fn unwind(
                     )),
                 }
                 out.push_str(&format!(
-                    "  br i1 %bad{n}, label %err, label %ok{n}\nok{n}:\n"
+                    "  br i1 %bad{n}, label %{exit}, label %ok{n}\nok{n}:\n"
                 ));
             }
             if e.gives
@@ -313,27 +452,13 @@ pub(crate) fn unwind(
             }
         }
     }
-    if checks == 0 {
+    if checks == 0 && !tried {
         return def.to_string();
     }
-    // The exit: everything still held, then the variables.
-    let zero = if ret_type == "double" { "0.0" } else { "0" };
-    out.push_str("err:\n");
-    for (n, p) in held
-        .slots
-        .iter()
-        .chain(&carriers)
-        .chain(variables)
-        .enumerate()
-    {
-        out.push_str(&format!(
-            "  %left{n} = load i32, ptr {p}\n  call void @p2w_release(i32 %left{n})\n"
-        ));
-    }
-    if ret_type == "void" {
-        out.push_str("  ret void\n}\n");
+    if leaves {
+        function_exit(&mut out, ret_type, &held, &carriers, variables, saved);
     } else {
-        out.push_str(&format!("  ret {ret_type} {zero}\n}}\n"));
+        out.push_str("}\n");
     }
     // The slots, empty from the start.
     let mut made = String::new();
@@ -348,12 +473,49 @@ pub(crate) fn unwind(
     out
 }
 
+/// The exit: everything still held, then the variables.
+fn function_exit(
+    out: &mut String,
+    ret_type: &str,
+    held: &Holding,
+    carriers: &[String],
+    variables: &[String],
+    saved: &[String],
+) {
+    let zero = if ret_type == "double" { "0.0" } else { "0" };
+    out.push_str("err:\n");
+    for (n, p) in held
+        .slots
+        .iter()
+        .chain(carriers)
+        .chain(variables)
+        .enumerate()
+    {
+        out.push_str(&format!(
+            "  %left{n} = load i32, ptr {p}\n  call void @p2w_release(i32 %left{n})\n"
+        ));
+    }
+    for s in saved {
+        out.push_str(&format!("  call void @p2w_error_drop(ptr {s})\n"));
+    }
+    if ret_type == "void" {
+        out.push_str("  ret void\n}\n");
+    } else {
+        out.push_str(&format!("  ret {ret_type} {zero}\n}}\n"));
+    }
+}
+
 /// The same for the functions generated beside the program's: the choice
 /// between methods, and what the runtime calls to reach one. `defs` is their
 /// text, one after another.
 pub(crate) fn unwind_generated(defs: &str, program: &Program) -> String {
     let mut out = String::new();
     for def in defs.split_inclusive("\n}\n") {
+        // The blank lines after the last one.
+        if !def.contains("define ") {
+            out.push_str(def);
+            continue;
+        }
         // The choice between methods is handed every argument; the others
         // only borrow theirs.
         let owned: Vec<String> = match def.split_once("@dyn_") {
@@ -367,7 +529,11 @@ pub(crate) fn unwind_generated(defs: &str, program: &Program) -> String {
                 .collect(),
             None => Vec::new(),
         };
-        out.push_str(&unwind(def, &[], &owned, program));
+        let frame = Frame {
+            owned,
+            ..Frame::default()
+        };
+        out.push_str(&unwind(def, &frame, program));
     }
     out
 }
@@ -380,8 +546,10 @@ mod tests {
         let vars: Vec<String> = variables.iter().map(|v| v.to_string()).collect();
         unwind(
             &format!("define i32 @u_f(i32 %a0) {{\nentry:\n{body}}}\n"),
-            &vars,
-            &[],
+            &Frame {
+                variables: vars,
+                ..Frame::default()
+            },
             &Program::default(),
         )
     }
@@ -468,6 +636,6 @@ mod tests {
     fn a_function_with_nothing_that_can_fail_is_unchanged() {
         let def =
             "define i32 @u_f() {\nentry:\n  %t0 = call i32 @p2w_int(i32 1)\n  ret i32 %t0\n}\n";
-        assert_eq!(unwind(def, &[], &[], &Program::default()), def);
+        assert_eq!(unwind(def, &Frame::default(), &Program::default()), def);
     }
 }

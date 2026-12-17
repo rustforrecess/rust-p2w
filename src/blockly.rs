@@ -599,7 +599,8 @@ impl Builder {
             }
             StmtKind::ClassDef { .. } => unsupported("classes"),
             StmtKind::Global(_) => unsupported("`global` statements"),
-            StmtKind::Raise { .. } => unsupported("`raise`"),
+            StmtKind::Raise { .. } | StmtKind::Reraise => unsupported("`raise`"),
+            StmtKind::Try { .. } | StmtKind::TryFinally { .. } => unsupported("`try`"),
             StmtKind::Return(value) => {
                 let inputs = match value {
                     Some(e) => input("VALUE", &self.value_block(e)?),

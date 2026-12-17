@@ -13,8 +13,8 @@ See `UPSTREAM_GAP.md` for what these gaps mean and which of upstream p2w's desig
 | `match / case` | expected a new line, but found `x` |
 | `walrus :=` | expected ')', but found `:` |
 | `yield / generator function` | expected a new line, but found the number 1 |
-| `try / except` | `try` / `except` isn't supported yet: a program here stops at its first error. Y… |
-| `try / finally` | `try` / `except` isn't supported yet: a program here stops at its first error. Y… |
+| `try / except` | `try` only works on a board so far, not in the browser |
+| `try / finally` | `try` only works on a board so far, not in the browser |
 | `assert` | expected a new line, but found the number 1 |
 | `nonlocal` | expected a new line, but found `x` |
 | `del name` | `del` removes an item like `del xs[0]` or `del d[key]` — deleting a whole variab… |

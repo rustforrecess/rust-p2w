@@ -276,7 +276,7 @@ words. Not yet decided: how to name errors from the standard library, such
 as NumPy's `LinAlgError`: a table of standard-library errors, or allowing
 the one form `class LinAlgError(Exception): pass`.
 
-**Step B, `try` / `except`: not started.** The review found the cleanup
+**Step B, `try` / `except`: works on native (2026-12-17), browser and Stepper next.** The review found the cleanup
 cost understated and named what must come before any compiler code:
 
 1. Write the semantics down: the catchable classes and their hierarchy,
@@ -296,7 +296,8 @@ cost understated and named what must come before any compiler code:
    exceptions spike"); Safari's engine was tested, not Safari.
 4. Measure the Pico's code size on a program that uses `try`. A program
    without one compiles exactly as today, so the robot programs would
-   measure nothing.
+   measure nothing. **Done 2026-12-17: 5.6 KB more on a robot program**
+   (`docs/EXCEPTIONS.md`).
 5. Audit the runtime's roughly 141 error sites and the five places it
    calls back into compiled code (a user `__repr__` that raises).
 6. Native cleanup: a raise happens mid-expression, so live temporaries

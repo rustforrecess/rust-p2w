@@ -312,6 +312,11 @@ pub(crate) fn infer_slot_reprs(
                         .entry(name.clone())
                         .or_insert_with(|| repr_of_ann(&Some(ann.clone())));
                 }
+                StmtKind::Try { .. } | StmtKind::TryFinally { .. } => {
+                    for b in s.try_blocks() {
+                        collect_ann(b, fixed);
+                    }
+                }
                 StmtKind::If {
                     body,
                     elifs,
@@ -354,6 +359,11 @@ pub(crate) fn annotated_names(body: &[Stmt]) -> BTreeSet<String> {
         match &s.kind {
             StmtKind::AnnAssign { name, .. } => {
                 out.insert(name.clone());
+            }
+            StmtKind::Try { .. } | StmtKind::TryFinally { .. } => {
+                for b in s.try_blocks() {
+                    out.extend(annotated_names(b));
+                }
             }
             StmtKind::If {
                 body,
@@ -447,6 +457,11 @@ pub(crate) fn walk_bindings(
                 walk_bindings(body, fixed, rets, env);
             }
             StmtKind::While { body, .. } => walk_bindings(body, fixed, rets, env),
+            StmtKind::Try { .. } | StmtKind::TryFinally { .. } => {
+                for b in s.try_blocks() {
+                    walk_bindings(b, fixed, rets, env);
+                }
+            }
             StmtKind::If {
                 body,
                 elifs,

@@ -997,7 +997,11 @@ impl Stepper {
                 Err(raised(class, &m))
             }
             StmtKind::Import(names) => check_import(names),
-            StmtKind::ClassDef { .. } | StmtKind::SetAttr { .. } => Err(format!(
+            StmtKind::ClassDef { .. }
+            | StmtKind::SetAttr { .. }
+            | StmtKind::Reraise
+            | StmtKind::Try { .. }
+            | StmtKind::TryFinally { .. } => Err(format!(
                 "{} isn't in the step debugger yet — use Run for that",
                 describe_stmt(&s.kind)
             )),
@@ -1678,7 +1682,11 @@ impl Stepper {
                 "a nested function definition isn't in the step debugger yet — use Run".to_string(),
             ),
             StmtKind::Import(names) => check_import(names).map(|_| Flow::Normal),
-            StmtKind::ClassDef { .. } | StmtKind::SetAttr { .. } => Err(format!(
+            StmtKind::ClassDef { .. }
+            | StmtKind::SetAttr { .. }
+            | StmtKind::Reraise
+            | StmtKind::Try { .. }
+            | StmtKind::TryFinally { .. } => Err(format!(
                 "{} isn't in the step debugger yet — use Run for that",
                 describe_stmt(&s.kind)
             )),
@@ -2127,7 +2135,8 @@ fn describe_stmt(k: &StmtKind) -> &'static str {
     match k {
         StmtKind::Def { .. } => "defining a function",
         StmtKind::Return(_) => "`return`",
-        StmtKind::Raise { .. } => "`raise`",
+        StmtKind::Raise { .. } | StmtKind::Reraise => "`raise`",
+        StmtKind::Try { .. } | StmtKind::TryFinally { .. } => "`try`",
         StmtKind::ClassDef { .. } => "classes",
         StmtKind::SetAttr { .. } => "attribute assignment",
         StmtKind::UnpackAssign { .. } => "tuple unpacking",
@@ -3031,6 +3040,9 @@ impl Vm {
                     },
                 };
                 self.push_task(Task::Eval(Rc::new(e)));
+            }
+            StmtKind::Reraise | StmtKind::Try { .. } | StmtKind::TryFinally { .. } => {
+                return Err("`try` isn't in the step debugger yet".to_string());
             }
             StmtKind::Raise { class, message } => {
                 self.push_task(Task::Raise(class.clone()));

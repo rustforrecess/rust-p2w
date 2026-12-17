@@ -198,7 +198,14 @@ impl Counter {
                 }
             }
             StmtKind::Return(Some(e)) | StmtKind::Raise { message: e, .. } => self.walk_expr(e),
+            StmtKind::Try { .. } | StmtKind::TryFinally { .. } => {
+                self.bump("exception");
+                for b in s.try_blocks() {
+                    self.walk_stmts(b);
+                }
+            }
             StmtKind::Return(None)
+            | StmtKind::Reraise
             | StmtKind::Break
             | StmtKind::Continue
             | StmtKind::Pass

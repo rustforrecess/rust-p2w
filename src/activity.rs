@@ -210,7 +210,7 @@ impl Builder {
                 StmtKind::Break => Target::LoopExit,
                 StmtKind::Continue => Target::LoopBack,
                 // An uncaught raise ends the run; drawn as leaving, like return.
-                StmtKind::Return(_) | StmtKind::Raise { .. } => Target::Return,
+                StmtKind::Return(_) | StmtKind::Raise { .. } | StmtKind::Reraise => Target::Return,
                 _ => continue,
             };
             if let Some((_, tail)) = chain {
@@ -242,7 +242,13 @@ impl Builder {
                 let n = self.push(ActivityNode::Action(action_span(s)), s.line);
                 Some((n, n))
             }
-            StmtKind::Return(Some(_)) | StmtKind::Raise { .. } => {
+            // One box, for now: an arrow from every line that can fail would
+            // hide the path the program usually takes.
+            StmtKind::Try { .. } | StmtKind::TryFinally { .. } => {
+                let n = self.push(ActivityNode::Action(action_span(s)), s.line);
+                Some((n, n))
+            }
+            StmtKind::Return(Some(_)) | StmtKind::Raise { .. } | StmtKind::Reraise => {
                 let n = self.push(ActivityNode::Action(action_span(s)), s.line);
                 Some((n, n))
             }

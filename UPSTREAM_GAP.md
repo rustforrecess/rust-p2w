@@ -47,7 +47,7 @@ and gets its front end from the `ast` module for free.
 | `match` / `case` | |
 | walrus `:=` | |
 | `yield` / generators | generator *expressions* work; generator *functions* do not |
-| `try` / `except` / `finally`, `raise` | `SUBSET_POLICY.md` blocks these at gate 1 |
+| `try` / `except` / `finally` | native only so far (docs/EXCEPTIONS.md); `raise` LANDED on all surfaces |
 | `assert` | |
 | ~~`global`~~ | LANDED on both backends and in the debugger |
 | `nonlocal` | nested defs are lambda-lifted and may only read an enclosing local |

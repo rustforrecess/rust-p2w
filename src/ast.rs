@@ -93,12 +93,21 @@ pub enum StmtKind {
     /// `return [expr]` (inside a function; bare return yields None)
     Return(Option<Expr>),
     /// `raise Name(argument)`: stop with one of Python's built-in errors
-    /// (`BUILTIN_ERRORS`). `message` is the text CPython prints after
+    /// (`messages::CLASSES`). `message` is the text CPython prints after
     /// `Name: `: `str()` of the argument (`repr()` for `KeyError`), or `""`
-    /// with no argument, in which case only `Name` is printed. There is no
-    /// `try` yet, so a raise always ends the program, as an uncaught one does
-    /// in CPython.
+    /// with no argument, in which case only `Name` is printed.
     Raise { class: String, message: Expr },
+    /// `raise` alone: the error of the `except` clause it is written in, again.
+    Reraise,
+    /// `try: body`, its `except` clauses and its `else` (empty if it has
+    /// none). A `finally` as well puts this inside a `TryFinally`.
+    Try {
+        body: Vec<Stmt>,
+        handlers: Vec<Handler>,
+        else_body: Vec<Stmt>,
+    },
+    /// `try: body finally: finally`: `finally` runs once, however `body` ends.
+    TryFinally { body: Vec<Stmt>, finally: Vec<Stmt> },
     /// `target[index] = value`
     SetIndex {
         target: Expr,
@@ -129,6 +138,51 @@ pub enum StmtKind {
     UnpackAssign { targets: Vec<Expr>, value: Expr },
     /// `import name[, name]*` (only `math` is supported for now).
     Import(Vec<String>),
+}
+
+/// One `except` clause. `as e` is the first statement of its body, setting `e`
+/// to the error's text (`parser::ERROR_TEXT`): `e` is only ever text
+/// (docs/EXCEPTIONS.md, rule 5).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Handler {
+    /// Built-in class names; each also catches the classes below it.
+    pub classes: Vec<String>,
+    pub body: Vec<Stmt>,
+    pub line: usize,
+}
+
+impl Stmt {
+    /// The blocks of a `try` statement, in the order written; none for any
+    /// other statement.
+    pub fn try_blocks(&self) -> Vec<&Vec<Stmt>> {
+        match &self.kind {
+            StmtKind::Try {
+                body,
+                handlers,
+                else_body,
+            } => std::iter::once(body)
+                .chain(handlers.iter().map(|h| &h.body))
+                .chain([else_body])
+                .collect(),
+            StmtKind::TryFinally { body, finally } => vec![body, finally],
+            _ => Vec::new(),
+        }
+    }
+
+    pub fn try_blocks_mut(&mut self) -> Vec<&mut Vec<Stmt>> {
+        match &mut self.kind {
+            StmtKind::Try {
+                body,
+                handlers,
+                else_body,
+            } => std::iter::once(body)
+                .chain(handlers.iter_mut().map(|h| &mut h.body))
+                .chain([else_body])
+                .collect(),
+            StmtKind::TryFinally { body, finally } => vec![body, finally],
+            _ => Vec::new(),
+        }
+    }
 }
 
 /// A method inside a class body. `params[0]` is conventionally `self`.

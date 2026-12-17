@@ -1172,7 +1172,8 @@ fn describe_stmt(k: &StmtKind) -> &'static str {
         StmtKind::For { .. } | StmtKind::ForEach { .. } => "a `for` loop",
         StmtKind::Expr(_) => "a line that isn't an assignment or a return (like `print(...)`)",
         StmtKind::Global(_) => "`global`",
-        StmtKind::Raise { .. } => "`raise`",
+        StmtKind::Raise { .. } | StmtKind::Reraise => "`raise`",
+        StmtKind::Try { .. } | StmtKind::TryFinally { .. } => "`try`",
         StmtKind::Def { .. } => "a function inside a function",
         _ => "this statement",
     }

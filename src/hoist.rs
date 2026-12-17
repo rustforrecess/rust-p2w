@@ -454,6 +454,9 @@ pub(crate) fn stmt_exprs_mut(s: &mut Stmt, f: &mut impl FnMut(&mut Expr)) {
             }
         }
         StmtKind::Return(None)
+        | StmtKind::Reraise
+        | StmtKind::Try { .. }
+        | StmtKind::TryFinally { .. }
         | StmtKind::Break
         | StmtKind::Continue
         | StmtKind::Pass
@@ -468,6 +471,11 @@ pub(crate) fn stmt_exprs_mut(s: &mut Stmt, f: &mut impl FnMut(&mut Expr)) {
 /// exactly what a scope-sensitive caller must NOT reuse as-is.
 pub(crate) fn child_blocks_mut(s: &mut Stmt, f: &mut impl FnMut(&mut Vec<Stmt>)) {
     match &mut s.kind {
+        StmtKind::Try { .. } | StmtKind::TryFinally { .. } => {
+            for b in s.try_blocks_mut() {
+                f(b);
+            }
+        }
         StmtKind::If {
             body,
             elifs,
@@ -774,6 +782,11 @@ fn bind_math_constants(stmts: &mut Vec<Stmt>) {
                     });
                 }
                 continue;
+            }
+            StmtKind::Try { .. } | StmtKind::TryFinally { .. } => {
+                for b in s.try_blocks_mut() {
+                    bind_math_constants(b);
+                }
             }
             StmtKind::If {
                 body,

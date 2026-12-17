@@ -3,9 +3,10 @@
 //! (`if`, `for`, `while`) consume indented blocks delimited by INDENT/DEDENT;
 //! simple statements consume their trailing NEWLINE.
 
-use crate::ast::{BinOp, CompClause, Expr, ExprKind, Method, Span, Stmt, StmtKind, UnOp};
+use crate::ast::{BinOp, CompClause, Expr, ExprKind, Handler, Method, Span, Stmt, StmtKind, UnOp};
 use crate::error::CompileError;
 use crate::lexer::{Tok, Token};
+use crate::messages::CLASSES;
 
 type Result<T> = std::result::Result<T, CompileError>;
 
@@ -25,8 +26,12 @@ pub fn parse(tokens: &[Token]) -> Result<Vec<Stmt>> {
         suppress_ternary: false,
         pending: Vec::new(),
         in_class: false,
+        in_handler: false,
+        error_names: Vec::new(),
     };
-    p.program()
+    let program = p.program()?;
+    crate::tries::check(&program)?;
+    Ok(program)
 }
 
 /// Parse as much as possible, never bailing on the first error. Returns the
@@ -47,8 +52,12 @@ pub fn parse_recovering(tokens: &[Token]) -> (Vec<Stmt>, Vec<CompileError>) {
         suppress_ternary: false,
         pending: Vec::new(),
         in_class: false,
+        in_handler: false,
+        error_names: Vec::new(),
     };
-    p.program_recovering()
+    let (stmts, mut errors) = p.program_recovering();
+    errors.extend(crate::tries::check(&stmts).err());
+    (stmts, errors)
 }
 
 /// Parse a single expression (no trailing statement/newline) — used by the
@@ -63,6 +72,8 @@ pub fn parse_expression(tokens: &[Token]) -> Result<Expr> {
         suppress_ternary: false,
         pending: Vec::new(),
         in_class: false,
+        in_handler: false,
+        error_names: Vec::new(),
     };
     let e = p.expr(0)?;
     // Allow a trailing newline/EOF (the lexer appends one), but nothing else —
@@ -101,7 +112,15 @@ struct Parser<'a> {
     /// Parsing the statements directly inside a class body (not a method's
     /// body): the only place `@property` may stand.
     in_class: bool,
+    /// Is `raise` alone allowed here: directly in an `except` clause?
+    in_handler: bool,
+    /// The names `as` has given errors in the clauses around this point.
+    error_names: Vec<String>,
 }
+
+/// `as e` in an `except` clause sets `e` to this call: the text of the error
+/// being handled. No program can write the name.
+pub(crate) const ERROR_TEXT: &str = ".error_text";
 
 /// The mark the parser puts on a `def` under `@property`; `class_stmt`
 /// turns it into `Method { property: true }`. Only ever set on a def in a
@@ -424,12 +443,7 @@ impl<'a> Parser<'a> {
             .with_kind(crate::error::ErrorKind::NotSupported));
         }
         if self.is_keyword("try") {
-            return Err(CompileError::at(
-                line,
-                "`try` / `except` isn't supported yet: a program here stops at its first \
-                 error. You can stop it yourself with `raise ValueError(\"...\")`",
-            )
-            .with_kind(crate::error::ErrorKind::NotSupported));
+            return self.try_stmt();
         }
         if self.is_keyword("raise") {
             return self.raise_stmt();
@@ -906,12 +920,20 @@ impl<'a> Parser<'a> {
         let line = self.line();
         self.eat_keyword("raise")?;
         if matches!(self.peek(), Tok::Newline) {
-            return Err(CompileError::at(
+            self.advance();
+            if !self.in_handler {
+                return Err(CompileError::at(
+                    line,
+                    "`raise` on its own repeats the error being handled, so it only works \
+                     inside `except`. Name an error, like `raise ValueError(\"too big\")`.",
+                )
+                .with_kind(NotSupported));
+            }
+            return Ok(Stmt {
+                kind: StmtKind::Reraise,
                 line,
-                "a bare `raise` repeats the error being handled, and there is no \
-                 `try` here yet: name the error, like `raise ValueError(\"...\")`",
-            )
-            .with_kind(NotSupported));
+                span: (0, 0),
+            });
         }
         let what = self.expr(0)?;
         if self.is_keyword("from") {
@@ -932,7 +954,14 @@ impl<'a> Parser<'a> {
                 ));
             }
         };
-        if !BUILTIN_ERRORS.contains(&class.as_str()) {
+        if args.is_empty() && self.error_names.contains(&class) {
+            return Err(CompileError::at(
+                line,
+                "To raise the same error again, write `raise` on its own.",
+            )
+            .with_kind(NotSupported));
+        }
+        if !CLASSES.iter().any(|c| c.raised && c.name == class) {
             return Err(CompileError::at(
                 line,
                 format!(
@@ -981,6 +1010,183 @@ impl<'a> Parser<'a> {
             kind: StmtKind::Raise { class, message },
             line,
             span: (0, 0),
+        })
+    }
+
+    /// `try:` with its `except`, `else` and `finally` parts
+    /// (docs/EXCEPTIONS.md). `try/except/finally` is a `try/except` inside a
+    /// `try/finally`, which is what it means.
+    fn try_stmt(&mut self) -> Result<Stmt> {
+        let line = self.line();
+        let lo = self.byte();
+        self.eat_keyword("try")?;
+        self.expect_colon()?;
+        self.expect(&Tok::Newline, "a new line")?;
+        let body = self.block()?;
+        let mut handlers = Vec::new();
+        while self.is_keyword("except") {
+            handlers.push(self.except_clause()?);
+        }
+        let mut else_body = Vec::new();
+        if self.is_keyword("else") {
+            if handlers.is_empty() {
+                return Err(
+                    self.err("`else` runs when nothing went wrong, so it comes after an `except`")
+                );
+            }
+            self.advance();
+            self.expect_colon()?;
+            self.expect(&Tok::Newline, "a new line")?;
+            else_body = self.block()?;
+        }
+        let end = self.prev_end();
+        let stmt = |kind, span| Stmt { kind, line, span };
+        let whole = |body, handlers, else_body| StmtKind::Try {
+            body,
+            handlers,
+            else_body,
+        };
+        if !self.is_keyword("finally") {
+            if handlers.is_empty() {
+                return Err(self.err(
+                    "a `try:` needs an `except` after it, at the same indentation, like \
+                     `except ValueError:`",
+                ));
+            }
+            return Ok(stmt(whole(body, handlers, else_body), (0, 0)));
+        }
+        self.advance();
+        self.expect_colon()?;
+        self.expect(&Tok::Newline, "a new line")?;
+        let was_in_handler = std::mem::replace(&mut self.in_handler, false);
+        let finally = self.block();
+        self.in_handler = was_in_handler;
+        let finally = finally?;
+        let body = if handlers.is_empty() {
+            body
+        } else {
+            vec![stmt(whole(body, handlers, else_body), (lo, end))]
+        };
+        Ok(stmt(StmtKind::TryFinally { body, finally }, (0, 0)))
+    }
+
+    /// One `except` clause.
+    fn except_clause(&mut self) -> Result<Handler> {
+        let line = self.line();
+        let refuse = |words: String| {
+            Err(CompileError::at(line, words).with_kind(crate::error::ErrorKind::NotSupported))
+        };
+        self.eat_keyword("except")?;
+        if matches!(self.peek(), Tok::Colon) {
+            return refuse(CATCH_ALL.into());
+        }
+        if matches!(self.peek(), Tok::Star) {
+            return refuse("`except*` isn't supported: use `except` and one error".into());
+        }
+        let what = self.expr(0)?;
+        if matches!(self.peek(), Tok::Comma) {
+            return refuse(
+                "To catch either error, put them in brackets: \
+                 `except (ValueError, KeyError):`."
+                    .into(),
+            );
+        }
+        let named = match what.kind {
+            ExprKind::Tuple(items) if !items.is_empty() => items,
+            _ => vec![what],
+        };
+        let mut classes = Vec::new();
+        for e in named {
+            let name = match &e.kind {
+                ExprKind::Name(n) => n.clone(),
+                ExprKind::Attr(_, n) => n.clone(),
+                _ => {
+                    return refuse(
+                        "`except` needs the name of an error, like `except ValueError:`".into(),
+                    );
+                }
+            };
+            match CLASSES.iter().find(|c| c.name == name) {
+                Some(c) if c.caught && matches!(e.kind, ExprKind::Name(_)) => classes.push(name),
+                Some(c) if c.name == "AssertionError" => {
+                    return refuse(
+                        "This error means a promise in the program was broken. Fix the line it \
+                         names; catching it would hide the mistake."
+                            .into(),
+                    );
+                }
+                Some(c) if !c.caught => return refuse(CATCH_ALL.into()),
+                _ if name == "BaseException" => return refuse(CATCH_ALL.into()),
+                _ => {
+                    let names: Vec<&str> = CLASSES
+                        .iter()
+                        .filter(|c| c.caught)
+                        .map(|c| c.name)
+                        .collect();
+                    let hint = did_you_mean(&name, &names)
+                        .map(|n| format!(" Did you mean `{n}`?"))
+                        .unwrap_or_default();
+                    return refuse(format!(
+                        "`{name}` isn't one of Python's built-in errors that `except` can use \
+                         here.{hint}"
+                    ));
+                }
+            }
+        }
+        let name = if self.is_keyword("as") {
+            self.advance();
+            match self.peek().clone() {
+                Tok::Name(n) if !STMT_KEYWORDS.contains(&n.as_str()) => {
+                    self.advance();
+                    Some(n)
+                }
+                other => {
+                    return Err(self.err(format!(
+                        "expected a name after `as`, found {}",
+                        describe(&other)
+                    )));
+                }
+            }
+        } else {
+            None
+        };
+        self.expect_colon()?;
+        self.expect(&Tok::Newline, "a new line")?;
+        let was_in_handler = std::mem::replace(&mut self.in_handler, true);
+        self.error_names.extend(name.clone());
+        let body = self.block();
+        self.in_handler = was_in_handler;
+        if name.is_some() {
+            self.error_names.pop();
+        }
+        let mut body = body?;
+        if !body.is_empty() && body.iter().all(|s| matches!(s.kind, StmtKind::Pass)) {
+            return refuse(
+                "If this goes wrong, your program will carry on as if it had worked. Show a \
+                 message, use another value, or try again."
+                    .into(),
+            );
+        }
+        if let Some(n) = name {
+            let text = Expr {
+                kind: ExprKind::Call(ERROR_TEXT.into(), Vec::new()),
+                line,
+                span: (0, 0),
+                full_span: (0, 0),
+            };
+            body.insert(
+                0,
+                Stmt {
+                    kind: StmtKind::Assign(n, text),
+                    line,
+                    span: (0, 0),
+                },
+            );
+        }
+        Ok(Handler {
+            classes,
+            body,
+            line,
         })
     }
 
@@ -1094,7 +1300,9 @@ impl<'a> Parser<'a> {
         self.expect_colon()?;
         self.expect(&Tok::Newline, "a new line")?;
         let was_in_class = std::mem::replace(&mut self.in_class, false);
+        let was_in_handler = std::mem::replace(&mut self.in_handler, false);
         let body = self.block();
+        self.in_handler = was_in_handler;
         self.in_class = was_in_class;
         let body = body?;
         Ok(Stmt {
@@ -2830,6 +3038,8 @@ fn parse_fragment(src: &str, line: usize) -> Result<Expr> {
         suppress_ternary: false,
         pending: Vec::new(),
         in_class: false,
+        in_handler: false,
+        error_names: Vec::new(),
     };
     let mut e = p.expr(0).map_err(|e| CompileError::at(line, e.message))?;
     if !matches!(p.peek(), Tok::Newline | Tok::Eof) {
@@ -2901,6 +3111,16 @@ pub(crate) fn never_finishes(s: &Stmt) -> bool {
             let ends = |b: &[Stmt]| b.iter().any(never_finishes);
             ends(body) && elifs.iter().all(|(_, b)| ends(b)) && ends(else_body)
         }
+        // The clauses guard the body, so each way past it must end.
+        StmtKind::Try {
+            body,
+            handlers,
+            else_body,
+        } => {
+            let ends = |b: &[Stmt]| b.iter().any(never_finishes);
+            (ends(body) || ends(else_body)) && handlers.iter().all(|h| ends(&h.body))
+        }
+        StmtKind::TryFinally { body, finally } => body.iter().chain(finally).any(never_finishes),
         _ => crate::check::diverges(s),
     }
 }
@@ -2941,29 +3161,12 @@ fn contains_call(e: &Expr) -> bool {
 /// Statement-starting keywords we offer "did you mean" suggestions for.
 const STMT_KEYWORDS: &[&str] = &[
     "if", "elif", "else", "for", "while", "def", "class", "return", "import", "from", "pass",
-    "break", "continue", "del", "global", "raise",
+    "break", "continue", "del", "global", "raise", "try", "except", "finally",
 ];
 
-/// The errors `raise` accepts: built-in exception classes, named as CPython
-/// prints them. (User-defined error classes and a `try` to catch them come
-/// later; see SUBSET_POLICY.md, "Exceptions".)
-pub const BUILTIN_ERRORS: &[&str] = &[
-    "Exception",
-    "ArithmeticError",
-    "AssertionError",
-    "AttributeError",
-    "FileNotFoundError",
-    "IndexError",
-    "KeyError",
-    "LookupError",
-    "NotImplementedError",
-    "OSError",
-    "OverflowError",
-    "RuntimeError",
-    "TypeError",
-    "ValueError",
-    "ZeroDivisionError",
-];
+/// What `except:` and `except Exception:` are told.
+const CATCH_ALL: &str = "Which error do you expect here? Name it, like `except ValueError:`. \
+                         Catching everything would also hide mistakes you didn't expect.";
 
 /// Closest candidate within an edit-distance threshold that scales with word
 /// length (short words must match almost exactly, to avoid wild guesses).

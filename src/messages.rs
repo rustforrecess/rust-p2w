@@ -54,6 +54,70 @@ pub const fn fatal(key: &'static str, text: &'static str) -> Msg {
     }
 }
 
+/// One of Python's error classes.
+pub struct Class {
+    pub name: &'static str,
+    /// How many classes are below it: they come right after it in [`CLASSES`],
+    /// so a class and everything it catches are one range of numbers.
+    pub below: usize,
+    /// May a program `raise` it?
+    pub raised: bool,
+    /// May `except` name it?
+    pub caught: bool,
+}
+
+const fn class(name: &'static str, below: usize) -> Class {
+    Class {
+        name,
+        below,
+        raised: true,
+        caught: true,
+    }
+}
+
+/// Only the language raises it.
+const fn ours(name: &'static str) -> Class {
+    Class {
+        raised: false,
+        ..class(name, 0)
+    }
+}
+
+const fn uncaught(name: &'static str, below: usize) -> Class {
+    Class {
+        caught: false,
+        ..class(name, below)
+    }
+}
+
+/// The error classes, each before the ones below it; a class's number is its
+/// place here. Parents are CPython's (docs/EXCEPTIONS.md, "The classes").
+pub const CLASSES: [Class; 18] = [
+    uncaught("Exception", 17),
+    class("ArithmeticError", 2),
+    class("OverflowError", 0),
+    class("ZeroDivisionError", 0),
+    uncaught("AssertionError", 0),
+    class("AttributeError", 0),
+    ours("EOFError"),
+    class("LookupError", 2),
+    class("IndexError", 0),
+    class("KeyError", 0),
+    ours("NameError"),
+    class("OSError", 1),
+    class("FileNotFoundError", 0),
+    class("RuntimeError", 1),
+    class("NotImplementedError", 0),
+    ours("StopIteration"),
+    class("TypeError", 0),
+    class("ValueError", 0),
+];
+
+/// The number of the class called `name`.
+pub fn class_number(name: &str) -> Option<usize> {
+    CLASSES.iter().position(|c| c.name == name)
+}
+
 /// The program's own `raise Name(message)`, and `raise Name` with no message.
 /// Not diagnostics: the words are the program's, so they have no code.
 pub const RAISED: Msg = m("raised", "{class}: {text}");

@@ -164,6 +164,13 @@ fn stmt_mentions(s: &Stmt, out: &mut BTreeSet<String>, pinned: &mut BTreeSet<Str
             vars_read(ann, out);
             vars_read(value, out);
         }
+        StmtKind::Try { .. } | StmtKind::TryFinally { .. } => {
+            for b in s.try_blocks() {
+                for st in b {
+                    stmt_mentions(st, out, pinned);
+                }
+            }
+        }
         StmtKind::If {
             cond,
             body,
@@ -273,6 +280,7 @@ fn stmt_mentions(s: &Stmt, out: &mut BTreeSet<String>, pinned: &mut BTreeSet<Str
         }
         StmtKind::Break
         | StmtKind::Continue
+        | StmtKind::Reraise
         | StmtKind::Pass
         | StmtKind::Global(_)
         | StmtKind::Import(_) => {}

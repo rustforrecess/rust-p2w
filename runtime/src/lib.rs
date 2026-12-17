@@ -1978,8 +1978,7 @@ pub extern "C" fn p2w_zero_div() {
 /// `raise Class(message)`: stop with `Class: message`, or just `Class` when
 /// the message is empty, the last line of CPython's traceback for an
 /// uncaught raise. Both are strings: the compiler passes the class name, and
-/// the message is already str() of the argument (repr() for KeyError). With
-/// no `try` yet, a raise always ends the program.
+/// the message is already str() of the argument (repr() for KeyError).
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_raise(class: Value, message: Value) {
     let msg = if str_len(message) == 0 {
@@ -5521,14 +5520,11 @@ fn math1_checked(v: Value, f: fn(f64) -> f64, pole: bool) -> R<Value> {
         return Err(raise(&messages::MATH_DOMAIN));
     }
     if r.is_infinite() && x.is_finite() {
-        stop(
-            if pole {
-                &messages::MATH_DOMAIN
-            } else {
-                &messages::MATH_RANGE
-            }
-            .text,
-        );
+        return Err(raise(if pole {
+            &messages::MATH_DOMAIN
+        } else {
+            &messages::MATH_RANGE
+        }));
     }
     Ok(float_alloc(r))
 }
@@ -6014,9 +6010,13 @@ fn raise_error(e: Error) -> Raised {
 fn clear_error() {
     unsafe { P2W_ERROR = 0 };
     if let Some(e) = unsafe { (*core::ptr::addr_of_mut!(CURRENT)).take() } {
-        for (_, f) in e.fills {
-            p2w_release(f.value());
-        }
+        release_fills(&e);
+    }
+}
+
+fn release_fills(e: &Error) {
+    for (_, f) in e.fills {
+        p2w_release(f.value());
     }
 }
 
@@ -6037,6 +6037,120 @@ pub extern "C" fn p2w_try_leave() {
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_error_clear() {
     clear_error();
+}
+
+/// A handler has the error now: it is no longer on its way out. Returns its
+/// class, a number in `messages::CLASSES`.
+#[unsafe(no_mangle)]
+pub extern "C" fn p2w_error_class() -> i32 {
+    unsafe { P2W_ERROR = 0 };
+    let e = unsafe { *core::ptr::addr_of!(CURRENT) };
+    let Some(e) = e else {
+        stop("internal: no error to handle");
+    };
+    let text = match e.fills[0] {
+        ("class", Fill::Text(v)) => str_as_str(v), // the program's own `raise`
+        _ => e.msg.text,
+    };
+    let name = text.split(':').next().unwrap_or(text);
+    messages::class_number(name).unwrap_or(0) as i32
+}
+
+/// No clause here is for the error: it goes on outward. With nothing left to
+/// catch it, this is where the program stops.
+#[unsafe(no_mangle)]
+pub extern "C" fn p2w_error_on() {
+    let e = unsafe { *core::ptr::addr_of!(CURRENT) };
+    let Some(e) = e else {
+        stop("internal: no error to pass on");
+    };
+    if unsafe { CATCHING } == 0 {
+        stop_with(&e);
+    }
+    unsafe { P2W_ERROR = 1 };
+}
+
+/// What `print(e)` shows: the error's message without its class.
+#[unsafe(no_mangle)]
+pub extern "C" fn p2w_error_text() -> Value {
+    // Out of `CURRENT` while its text is made: a `__repr__` of the program's
+    // could raise, and would take its place.
+    let e = unsafe { (*core::ptr::addr_of_mut!(CURRENT)).take() };
+    let Some(e) = e else {
+        stop("internal: no error to show");
+    };
+    let mut text = Text::new();
+    // `Class: words`, from after the first ": ".
+    let mut seen = 0;
+    write_error(&e, &mut |b| match seen {
+        2 => text.push(b),
+        1 => seen = 2,
+        _ => seen = (b == b':') as u8,
+    });
+    if pending() {
+        release_fills(&e);
+        return 0;
+    }
+    unsafe { CURRENT = Some(e) };
+    text.finish()
+}
+
+/// Where a function keeps an error for `raise` alone, or while a `finally`
+/// runs: 18 words on its stack, the first 0 when there is none.
+#[repr(C)]
+struct Saved {
+    held: usize,
+    error: core::mem::MaybeUninit<Error>,
+}
+const _: () = assert!(size_of::<Saved>() <= 18 * size_of::<usize>());
+
+/// Keep the current error in `to`, instead of what was there.
+///
+/// # Safety
+/// `to` points at 18 aligned words, the first 0 or left by this function.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn p2w_error_save(to: *mut core::ffi::c_void) {
+    unsafe { p2w_error_drop(to) };
+    let to = to.cast::<Saved>();
+    unsafe {
+        P2W_ERROR = 0;
+        if let Some(e) = (*core::ptr::addr_of_mut!(CURRENT)).take() {
+            (*to).error.write(e);
+            (*to).held = 1;
+        }
+    }
+}
+
+/// Raise the error kept in `from` again.
+///
+/// # Safety
+/// As `p2w_error_save`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn p2w_error_again(from: *mut core::ffi::c_void) {
+    clear_error();
+    let from = from.cast::<Saved>();
+    unsafe {
+        if (*from).held != 0 {
+            (*from).held = 0;
+            CURRENT = Some((*from).error.assume_init_read());
+        }
+    }
+    p2w_error_on();
+}
+
+/// Forget the error kept in `at`, if there is one.
+///
+/// # Safety
+/// As `p2w_error_save`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn p2w_error_drop(at: *mut core::ffi::c_void) {
+    let at = at.cast::<Saved>();
+    unsafe {
+        if (*at).held != 0 {
+            (*at).held = 0;
+            release_fills(&(*at).error.assume_init_read());
+        }
+    }
 }
 
 const NO_FILL: (&str, Fill) = ("-", Fill::Word(""));
@@ -6285,6 +6399,87 @@ mod tests {
                 assert!(r.abs() < y.abs(), "{x} {y}");
             }
         }
+    }
+
+    /// An error kept for `raise` alone survives another raised and handled in
+    /// between, and every way of finishing with it releases it.
+    #[test]
+    fn a_kept_error_is_raised_again_as_it_was() {
+        let _g = heap_guard();
+        let at = |s: &mut [usize; 18]| s.as_mut_ptr().cast::<core::ffi::c_void>();
+        let number = |name: &str| messages::class_number(name).unwrap() as i32;
+        let text = || {
+            let t = p2w_error_text();
+            let s = std::string::String::from(str_as_str(t));
+            p2w_release(t);
+            s
+        };
+        let before = p2w_live();
+        let (mut a, mut b) = ([0usize; 18], [0usize; 18]);
+        p2w_try_enter();
+        let key = str_val("lidar");
+        let _ = raise_key(key);
+        p2w_release(key);
+        assert_eq!(p2w_error_class(), number("KeyError"));
+        assert!(!pending());
+        assert_eq!(text(), "'lidar'");
+        unsafe { p2w_error_save(at(&mut a)) };
+        // Another, raised and handled while the first is kept.
+        let (class, words) = (str_val("ValueError"), str_val("a: b"));
+        p2w_raise(class, words);
+        p2w_release(class);
+        p2w_release(words);
+        assert!(pending());
+        assert_eq!(p2w_error_class(), number("ValueError"));
+        assert_eq!(text(), "a: b");
+        p2w_error_clear();
+        unsafe { p2w_error_again(at(&mut a)) };
+        assert!(pending());
+        assert_eq!(p2w_error_class(), number("KeyError"));
+        // Kept twice in the same place, then dropped, also when empty.
+        unsafe {
+            p2w_error_save(at(&mut b));
+            let _ = raise(&messages::ZERO_DIVISION);
+            p2w_error_save(at(&mut b));
+            p2w_error_drop(at(&mut b));
+            p2w_error_drop(at(&mut b));
+        }
+        // No message at all.
+        let (class, words) = (str_val("OSError"), str_val(""));
+        p2w_raise(class, words);
+        p2w_release(class);
+        p2w_release(words);
+        assert_eq!(p2w_error_class(), number("OSError"));
+        assert_eq!(text(), "");
+        p2w_error_clear();
+        p2w_try_leave();
+        assert_eq!(p2w_live(), before);
+    }
+
+    /// Each class comes before the ones below it, inside its parent's range.
+    #[test]
+    fn error_classes_are_ranges() {
+        fn end(i: usize) -> usize {
+            i + messages::CLASSES[i].below
+        }
+        assert_eq!(end(0), messages::CLASSES.len() - 1);
+        for (name, parent) in [
+            ("ZeroDivisionError", "ArithmeticError"),
+            ("OverflowError", "ArithmeticError"),
+            ("IndexError", "LookupError"),
+            ("KeyError", "LookupError"),
+            ("FileNotFoundError", "OSError"),
+            ("NotImplementedError", "RuntimeError"),
+        ] {
+            let n = messages::class_number(name).unwrap();
+            let p = messages::class_number(parent).unwrap();
+            assert!(p < n && n <= end(p), "{name}");
+        }
+        let under: usize = (1..messages::CLASSES.len())
+            .filter(|&p| messages::CLASSES[p].below > 0)
+            .map(|p| messages::CLASSES[p].below)
+            .sum();
+        assert_eq!(under, 6, "a parent is missing from this test");
     }
 
     /// With something catching, a failed call returns 0, leaves the right

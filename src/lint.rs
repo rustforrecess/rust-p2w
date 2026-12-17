@@ -795,6 +795,11 @@ fn scope_bindings(stmts: &[Stmt], out: &mut HashSet<String>) {
                 scope_bindings(body, out);
             }
             StmtKind::While { body, .. } => scope_bindings(body, out),
+            StmtKind::Try { .. } | StmtKind::TryFinally { .. } => {
+                for b in s.try_blocks() {
+                    scope_bindings(b, out);
+                }
+            }
             StmtKind::If {
                 body,
                 elifs,
@@ -905,6 +910,11 @@ fn check_reads(
             StmtKind::While { cond, body } => {
                 read_expr(cond, allowed, out);
                 check_reads(body, allowed, out);
+            }
+            StmtKind::Try { .. } | StmtKind::TryFinally { .. } => {
+                for b in s.try_blocks() {
+                    check_reads(b, allowed, out);
+                }
             }
             StmtKind::If {
                 cond,
@@ -1122,6 +1132,13 @@ fn collect_unused_in_defs(s: &Stmt, out: &mut Vec<(usize, (usize, usize), String
             }
         }
         // A def can be nested inside control flow at module level; keep looking.
+        StmtKind::Try { .. } | StmtKind::TryFinally { .. } => {
+            for b in s.try_blocks() {
+                for st in b {
+                    collect_unused_in_defs(st, out);
+                }
+            }
+        }
         StmtKind::If {
             body,
             elifs,
@@ -1198,6 +1215,11 @@ fn flag_unused_assigns(
                     ));
                 }
             }
+            StmtKind::Try { .. } | StmtKind::TryFinally { .. } => {
+                for b in s.try_blocks() {
+                    flag_unused_assigns(b, params, reads, out);
+                }
+            }
             StmtKind::If {
                 body,
                 elifs,
@@ -1247,6 +1269,11 @@ fn collect_all_reads(stmts: &[Stmt], out: &mut HashSet<String>) {
             StmtKind::While { cond, body } => {
                 reads_of(cond, out);
                 collect_all_reads(body, out);
+            }
+            StmtKind::Try { .. } | StmtKind::TryFinally { .. } => {
+                for b in s.try_blocks() {
+                    collect_all_reads(b, out);
+                }
             }
             StmtKind::If {
                 cond,
@@ -1438,6 +1465,11 @@ pub(crate) enum BlockScope {
 /// [`stmt_exprs`], and [`each_child_expr`].
 pub(crate) fn for_each_child_block<'a>(s: &'a Stmt, mut f: impl FnMut(&'a [Stmt], BlockScope)) {
     match &s.kind {
+        StmtKind::Try { .. } | StmtKind::TryFinally { .. } => {
+            for b in s.try_blocks() {
+                f(b, BlockScope::Same);
+            }
+        }
         StmtKind::If {
             body,
             elifs,
@@ -1470,6 +1502,7 @@ pub(crate) fn for_each_child_block<'a>(s: &'a Stmt, mut f: impl FnMut(&'a [Stmt]
         | StmtKind::Pass
         | StmtKind::Global(_)
         | StmtKind::Return(_)
+        | StmtKind::Reraise
         | StmtKind::Raise { .. }
         | StmtKind::SetIndex { .. }
         | StmtKind::SetAttr { .. }
@@ -1534,6 +1567,9 @@ pub(crate) fn stmt_exprs(s: &Stmt, f: &mut impl FnMut(&Expr)) {
         // No in-place expressions. Explicit (not `_`) so a new statement
         // variant must be classified here — see for_each_child_block.
         StmtKind::Return(None)
+        | StmtKind::Reraise
+        | StmtKind::Try { .. }
+        | StmtKind::TryFinally { .. }
         | StmtKind::Break
         | StmtKind::Continue
         | StmtKind::Pass
@@ -1708,7 +1744,7 @@ pub fn unreachable_code_warnings(stmts: &[Stmt]) -> Vec<(usize, (usize, usize), 
 fn terminator_kw(s: &Stmt) -> Option<&'static str> {
     match &s.kind {
         StmtKind::Return(_) => Some("return"),
-        StmtKind::Raise { .. } => Some("raise"),
+        StmtKind::Raise { .. } | StmtKind::Reraise => Some("raise"),
         StmtKind::Break => Some("break"),
         StmtKind::Continue => Some("continue"),
         _ => None,
@@ -2025,6 +2061,11 @@ fn decl_scope(
             StmtKind::For { var, body, .. } | StmtKind::ForEach { var, body, .. } => {
                 seen.insert(var.clone());
                 decl_scope(body, seen, out);
+            }
+            StmtKind::Try { .. } | StmtKind::TryFinally { .. } => {
+                for b in s.try_blocks() {
+                    decl_scope(b, seen, out);
+                }
             }
             StmtKind::If {
                 body,

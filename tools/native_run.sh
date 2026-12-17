@@ -374,6 +374,10 @@ run_case globals_float   'g: float = 9.5\ndef f():\n    return g / 2\nprint(f())
 run_case globals_str     'name = "bot"\ndef hi():\n    print("hi " + name)\nhi()\n' 'hi bot' || fails=$((fails+1))
 run_case globals_method  'limit = 3\nclass R:\n    def ok(self, v):\n        return v < limit\nr = R()\nprint(r.ok(2))\nprint(r.ok(5))\n' 'True\nFalse' || fails=$((fails+1))
 run_case globals_loopvar 'for i in range(3):\n    y = i\ndef f():\n    return i\nprint(f())\n' '2' || fails=$((fails+1))
+# Rewriting a global list in place would show `f` a half-written one.
+run_case globals_list_rebuilt 'xs = [1, 2]\ndef f():\n    return xs[0]\nxs = [5, f()]\nprint(xs)\n' '[5, 1]' || fails=$((fails+1))
+# The `return` comes before the line that first sets `y`, which is set by then.
+run_case return_from_a_loop 'def f():\n    for n in range(3):\n        if n == 2:\n            return n\n        y = "a" * (n + 5)\n        print(y)\n    return 0\nprint(f())\n' 'aaaaa\naaaaaa\n2' || fails=$((fails+1))
 # `pass` was unsupported on native: an empty if-branch, a placeholder def.
 run_case global_counter   'score = 0\ndef hit():\n    global score\n    score = score + 1\nhit()\nhit()\nprint(score)\n' '2' || fails=$((fails+1))
 run_case global_created   'def setup():\n    global name\n    name = "robot"\nsetup()\nprint(name)\n' 'robot' || fails=$((fails+1))
@@ -1037,6 +1041,16 @@ done
 for ecase in tests/numpy/errors/*.py; do
   ename="numpy_error_$(basename "$ecase" .py)"
   run_case_trap "$ename" "$(cat "$ecase")" "$(cat "${ecase%.py}.out")" || fails=$((fails+1))
+done
+
+# Errors and `try` (tests/exceptions): the first two folders print what CPython
+# prints; `errors/` ends in an error nothing caught.
+case_text() { sed 's/\\/\\\\/g' "$1" | tr -d '\r'; }
+for tcase in tests/exceptions/*.py tests/exceptions/missing_errors/*.py; do
+  run_case "try_$(basename "$tcase" .py)" "$(case_text "$tcase")" "$(case_text "${tcase%.py}.out")" || fails=$((fails+1))
+done
+for ecase in tests/exceptions/errors/*.py; do
+  run_case_trap "try_error_$(basename "$ecase" .py)" "$(case_text "$ecase")" "$(case_text "${ecase%.py}.out")" || fails=$((fails+1))
 done
 
 finish

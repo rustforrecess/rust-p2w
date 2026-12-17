@@ -59,6 +59,41 @@ pub(crate) fn maybe_unset_reads(
                     *defined = a;
                 }
             }
+            // The body may stop before any of its lines, so a clause starts
+            // with only what was set before it. After the statement: what
+            // every way through has set.
+            StmtKind::Try {
+                body,
+                handlers,
+                else_body,
+            } => {
+                let mut whole = defined.clone();
+                maybe_unset_reads(body, &mut whole, out);
+                maybe_unset_reads(else_body, &mut whole, out);
+                let ends = |b: &[Stmt]| b.iter().any(crate::parser::never_finishes);
+                let mut after = (!ends(body) && !ends(else_body)).then_some(whole);
+                for h in handlers {
+                    let mut d = defined.clone();
+                    maybe_unset_reads(&h.body, &mut d, out);
+                    if !ends(&h.body) {
+                        after = Some(match after {
+                            Some(a) => a.intersection(&d).cloned().collect(),
+                            None => d,
+                        });
+                    }
+                }
+                if let Some(a) = after {
+                    *defined = a;
+                }
+            }
+            StmtKind::TryFinally { body, finally } => {
+                let mut whole = defined.clone();
+                maybe_unset_reads(body, &mut whole, out);
+                maybe_unset_reads(finally, &mut defined.clone(), out);
+                // It can only be reported twice: the second walk knows more.
+                maybe_unset_reads(finally, &mut whole, out);
+                *defined = whole;
+            }
             StmtKind::While { cond, body } => {
                 reads(cond, defined, out);
                 let mut d = defined.clone();

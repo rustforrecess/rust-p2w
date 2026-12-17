@@ -1,10 +1,11 @@
 # Exceptions: what `try` / `except` means in p2w
 
-**Status (2026-12-15): groundwork steps 1 to 3 done, `try` not built.** This
+**Status (2026-12-17): `try`, `except`, `else` and `finally` work on native.**
+The browser and the step debugger refuse them so far, and an error in a `with`
+body doesn't run `__exit__` yet, on any of the three. This
 is step 1 of the review in `SUBSET_POLICY.md` ("Reviewed 2026-12-07"). Step 2
 is `tests/exceptions/`: the rules as programs, with CPython's output.
-Step 3 is "The Wasm exceptions spike" below. `raise` without `try` has
-shipped.
+Step 3 is "The Wasm exceptions spike" below.
 
 The rule behind every section: **a program p2w accepts does what CPython
 does.** Where that is too much, p2w refuses the program at compile time. It
@@ -42,7 +43,7 @@ finally:
 ### The classes
 
 One table holds each class and its parent, and `raise` and `except` both
-read it. It extends `BUILTIN_ERRORS` in `src/parser.rs`. The parents are
+read it. It is `CLASSES` in `src/messages.rs`. The parents are
 CPython's (measured).
 
 | Class | Parent | Catches |
@@ -220,8 +221,7 @@ changed. A program that should survive an error catches it.
 
 ## How native carries an error out
 
-The design for step 1 of `try` (2026-12-16). The runtime's half is built: its
-errors come back as results. Compiled code doesn't check for them yet.
+Built 2026-12-17.
 
 - **Raising asks one question: is anything catching?** A counter goes up on
   entering a `try` and down on leaving it. At 0, raising makes the program
@@ -248,6 +248,28 @@ errors come back as results. Compiled code doesn't check for them yet.
 - **The test makes every call fail.** `P2W_INJECT=1 tools/native_run.sh` runs
   each program again and again, failing a different call each time. Whatever
   fails, nothing may be leaked or released twice.
+- **A `try` body is a region** of the finished function, between two marks. A
+  call that fails in it releases what the region took and goes to the
+  handlers, which can still read the function's variables. So nothing in a
+  `try` body rewrites a list in place, nor does anything that changes a
+  module's variable.
+- **`finally` is there once.** Each way out of the body writes down where it
+  was going, runs it, and carries on from there.
+- **`raise` alone and `finally` keep the error on the stack**, 18 words of it.
+
+What it costs on the Pico 2 (a robot program of 56 lines, two wheels and a
+log, flash in bytes):
+
+| | Whole image | The program's own code |
+|---|---|---|
+| no `try` | 129,948 | 5,149 |
+| the same with a `try` around the loop's body | 135,548 | 8,497 |
+
+Nearly every function is reached from that `try`, so this is close to the
+worst case: each call in those is followed by a check, and each function gets
+an exit that releases what it holds. On a desktop computer a loop of small
+calls runs about 5 to 25% slower inside a `try` (three runs, noisy). A program
+without `try` has none of this code.
 
 ## When a program stops
 

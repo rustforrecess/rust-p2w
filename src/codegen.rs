@@ -8004,6 +8004,21 @@ impl Gen {
                 ));
                 Ok(())
             }
+            // Not built here yet: `compile_to_wat` refuses it. The native
+            // backend runs this generator to check a program, so every block
+            // is still checked.
+            StmtKind::Try { .. } | StmtKind::TryFinally { .. } => {
+                for b in s.try_blocks() {
+                    for st in b {
+                        self.stmt(cx, st, out)?;
+                    }
+                }
+                Ok(())
+            }
+            StmtKind::Reraise => {
+                out.push("unreachable");
+                Ok(())
+            }
             StmtKind::While { cond, body } => self.gen_while(cx, cond, body, out),
             StmtKind::Break => match cx.loops.last() {
                 Some((brk, _)) => {
@@ -10948,6 +10963,8 @@ impl Gen {
                         }
                         // input([prompt]) -> a line from stdin (newline
                         // stripped); a prompt is printed first.
+                        // What `e` is set to: some text, for the checks.
+                        crate::parser::ERROR_TEXT => return Ok(str_lit("")),
                         "input" if args.len() <= 1 => {
                             self.uses_input = true;
                             if args.len() == 1 {
@@ -11809,6 +11826,11 @@ fn collect_loop_and_comp_vars(body: &[Stmt], out: &mut std::collections::HashSet
                 expr(cond, out);
                 collect_loop_and_comp_vars(body, out);
             }
+            StmtKind::Try { .. } | StmtKind::TryFinally { .. } => {
+                for b in st.try_blocks() {
+                    collect_loop_and_comp_vars(b, out);
+                }
+            }
             StmtKind::If {
                 cond,
                 body,
@@ -11869,6 +11891,15 @@ fn all_paths_return(body: &[Stmt]) -> bool {
                     && elifs.iter().all(|(_, b)| all_paths_return(b))
                     && else_body.as_ref().is_some_and(|b| all_paths_return(b))
             }
+            StmtKind::Try {
+                body,
+                handlers,
+                else_body,
+            } => {
+                handlers.iter().all(|h| all_paths_return(&h.body))
+                    && (all_paths_return(body) || all_paths_return(else_body))
+            }
+            StmtKind::TryFinally { body, .. } => all_paths_return(body),
             // Loops may run zero times; anything else doesn't return.
             _ => false,
         },
@@ -11915,6 +11946,11 @@ fn collect_assigned(stmts: &[Stmt], out: &mut std::collections::HashSet<String>)
             }
             StmtKind::SetIndex { .. } => {}
             StmtKind::While { body, .. } => collect_assigned(body, out),
+            StmtKind::Try { .. } | StmtKind::TryFinally { .. } => {
+                for b in s.try_blocks() {
+                    collect_assigned(b, out);
+                }
+            }
             StmtKind::If {
                 body,
                 elifs,

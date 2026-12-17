@@ -511,6 +511,11 @@ fn each_clause_mut(clauses: &mut [crate::ast::CompClause], f: &mut impl FnMut(&m
 /// one function's body never silently wanders into another scope.
 fn same_scope_blocks_mut(s: &mut Stmt, f: &mut impl FnMut(&mut Vec<Stmt>)) {
     match &mut s.kind {
+        StmtKind::Try { .. } | StmtKind::TryFinally { .. } => {
+            for b in s.try_blocks_mut() {
+                f(b);
+            }
+        }
         StmtKind::If {
             body,
             elifs,

@@ -1332,13 +1332,13 @@ fn raise_stops_with_cpythons_last_line() {
     }
 }
 
-/// What `raise` refuses, and `try`, which isn't supported yet: each is real
-/// Python, so each is a "not supported" refusal with advice, not a syntax
-/// error.
+/// What `raise` refuses: each is real Python, so each is a "not supported"
+/// refusal with advice, not a syntax error. (What `try` refuses is in
+/// tests/exceptions/refused.)
 #[test]
 fn raise_forms_not_supported_say_what_to_write() {
     for (src, says) in [
-        ("raise\n", "name the error"),
+        ("raise\n", "Name an error"),
         (
             "raise ValueError(\"a\") from None\n",
             "raise the error on its own",
@@ -1353,10 +1353,6 @@ fn raise_forms_not_supported_say_what_to_write() {
         ),
         ("raise ValueError(\"a\", \"b\")\n", "one message"),
         ("raise ValueError(msg=\"a\")\n", "without a name"),
-        (
-            "try:\n    x = 1\nexcept ValueError:\n    x = 2\n",
-            "`try` / `except` isn't supported yet",
-        ),
     ] {
         let err = rust_p2w::try_compile(src).expect_err(src);
         assert!(err.to_string().contains(says), "{src}: got {err}");

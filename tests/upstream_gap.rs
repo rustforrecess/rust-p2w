@@ -41,7 +41,7 @@ fn probes() -> Vec<(&'static str, &'static str)> {
         ),
         (
             "try / except",
-            "try:\n    print(1)\nexcept:\n    print(2)\n",
+            "try:\n    print(1)\nexcept ValueError:\n    print(2)\n",
         ),
         (
             "try / finally",
