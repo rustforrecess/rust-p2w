@@ -192,18 +192,20 @@ pub fn capabilities(wat: &str) -> Vec<String> {
 /// (the integer subset; see `PICO_BACKEND.md`). Text only: turning this into an
 /// RP2350 binary is a later, toolchain-gated phase.
 pub fn compile_to_llvm_ir(source: &str) -> Result<String, String> {
-    llvm_ir(source, false)
+    llvm_ir(source, llvm::Unwind::Off)
 }
 
 /// The same, with every function able to pass an error on (`unwind.rs`), as
 /// those a `try` can reach will be. For tests: with nothing catching, a
-/// program must behave just as it does without.
+/// program must behave just as it does without. `inject` also lets the test
+/// host make any call fail.
 #[doc(hidden)]
-pub fn compile_to_llvm_ir_unwinding(source: &str) -> Result<String, String> {
-    llvm_ir(source, true)
+pub fn compile_to_llvm_ir_unwinding(source: &str, inject: bool) -> Result<String, String> {
+    use llvm::Unwind::{Inject, On};
+    llvm_ir(source, if inject { Inject } else { On })
 }
 
-fn llvm_ir(source: &str, unwind: bool) -> Result<String, String> {
+fn llvm_ir(source: &str, unwind: llvm::Unwind) -> Result<String, String> {
     let tokens = lexer::lex(source).map_err(|e| e.to_string())?;
     let stmts = parser::parse(&tokens).map_err(|e| e.to_string())?;
     let mut stmts = hoist::hoist_nested_functions(stmts, source).map_err(|e| e.to_string())?;

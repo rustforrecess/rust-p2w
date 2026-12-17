@@ -9,6 +9,12 @@
 #
 # Requires: clang (LLVM) + cargo + git-bash. Skips cleanly if clang is absent.
 # Usage: tools/native_run.sh   (run from the rust-p2w crate root)
+#
+# P2W_UNWIND=1 makes every function check for an error and pass it on
+# (src/unwind.rs); every case must behave just the same. P2W_INJECT=1 also runs
+# each program again and again inside one `try`, making a different call fail
+# each time: whatever fails, nothing may be leaked or released twice.
+# ONLY='global|print' runs just the cases whose names match.
 set -u
 cd "$(dirname "$0")/.." || exit 1
 
@@ -62,13 +68,51 @@ extern int p2w_str(const char *ptr, int len);
 /* Module globals outlive main (a board's callbacks still read them), so the
  * program's own dispose releases them before the leak count is taken. */
 extern void p2w_dispose(void);
+static long printed = 0, safe_at = -1;
+static int quiet = 0;
+#ifdef INJECT
+#include <signal.h>
+extern int main(void);
+extern void p2w_try_enter(void);
+extern void p2w_error_clear(void);
+static long asked = 0, fail_at = 0;
+_Bool p2w_test_fails(void) { return ++asked == fail_at; }
+static void crashed(int sig) {
+  fprintf(stderr, "INJECT_BAD: crashed (signal %d) when call %ld failed\n", sig, fail_at);
+  _Exit(72);
+}
+/* The program has run once. Run it again for each call it made, failing that
+ * one. At most 300 of them, spread evenly, so a long loop doesn't take all day. */
+static void inject(void) {
+  long calls = asked, step = calls / 300 + 1, bad = 0, tried = 0;
+  quiet = 1;
+  signal(SIGSEGV, crashed);
+  signal(SIGILL, crashed);
+  for (long n = 1; n <= calls; n += step, tried++) {
+    int before = p2w_live();
+    asked = 0;
+    fail_at = n;
+    main();
+    p2w_error_clear();
+    p2w_dispose();
+    if (p2w_live() != before && bad++ < 3)
+      fprintf(stderr, "INJECT_BAD: %+d objects when call %ld failed\n", p2w_live() - before, n);
+  }
+  fprintf(stderr, "INJECT_TRIED=%ld\n", tried);
+}
+#endif
 static void report(void) {
+#ifdef INJECT
+  p2w_error_clear();
+#endif
   p2w_dispose();
   fprintf(stderr, "P2W_LIVE=%d\n", p2w_live());
+#ifdef INJECT
+  if (safe_at < 0) inject();
+#endif
   fprintf(stderr, "P2W_ALLOCS=%d\n", p2w_allocs());
 }
-static long printed = 0, safe_at = -1;
-void p2w_putc(unsigned char c) { putchar(c); printed++; }
+void p2w_putc(unsigned char c) { if (quiet) return; putchar(c); printed++; }
 /* A program that stopped on an error: exit 70, or 71 if its message began
  * before it was made safe. */
 void p2w_host_make_safe(void) { if (safe_at < 0) safe_at = printed; }
@@ -132,18 +176,33 @@ void p2w_host_file_close(int handle) {
   fclose(open_files[handle]);
   open_files[handle] = NULL;
 }
-__attribute__((constructor)) static void init(void) { atexit(report); }
+__attribute__((constructor)) static void init(void) {
+#ifdef INJECT
+  p2w_try_enter(); /* the whole program is inside one `try` */
+#endif
+  atexit(report);
+}
 EOF
 
 # The same shim, flushing every character: for programs that end in an error
 # (run_case_trap), whose output must survive the halt.
-sed 's/{ putchar(c); printed++; }/{ putchar(c); fflush(stdout); printed++; }/' \
+sed 's/putchar(c); printed++;/putchar(c); fflush(stdout); printed++;/' \
   "$OUT/putc.c" > "$OUT/putc_flush.c"
-grep -q 'fflush(stdout); printed++; }' "$OUT/putc_flush.c" || { echo "FAIL: couldn't make the flushing shim"; exit 1; }
+grep -q 'putchar(c); fflush(stdout); printed++; }' "$OUT/putc_flush.c" || { echo "FAIL: couldn't make the flushing shim"; exit 1; }
 for shim in putc putc_flush; do
-  clang -c "$OUT/$shim.c" -o "$OUT/$shim.o" 2>"$OUT/$shim.err" || {
+  clang ${P2W_INJECT:+-DINJECT} -c "$OUT/$shim.c" -o "$OUT/$shim.o" 2>"$OUT/$shim.err" || {
     echo "FAIL: compiling $shim.c"; cat "$OUT/$shim.err"; exit 1; }
 done
+
+# What making each call fail found, for the case `name` (see P2W_INJECT above).
+_injected() {
+  [ -n "${P2W_INJECT:-}" ] || return 0
+  if grep -q INJECT_BAD "$1" || ! grep -q INJECT_TRIED "$1"; then
+    echo "FAIL [$name]: $(grep INJECT_BAD "$1" | tr -d '\r' | head -3 | tr '\n' ';')"
+    grep -q INJECT_TRIED "$1" || echo "  ...and did not finish trying"
+    return 1
+  fi
+}
 
 # A case: name | source | expected-stdout.  Use \n in source for newlines.
 _run_case() {
@@ -154,7 +213,7 @@ _run_case() {
     2>"$OUT/$name.err" || { echo "FAIL [$name]: build"; cat "$OUT/$name.err"; return 1; }
   # strip CR: the Windows CRT writes \n as \r\n in text mode. Cap each run: a
   # hang is a bug, not a pass.
-  local got; got=$(timeout 10 "$OUT/$name.exe" 2>"$OUT/$name.live" | tr -d '\r')
+  local got; got=$(timeout $LIMIT "$OUT/$name.exe" 2>"$OUT/$name.live" | tr -d '\r')
   if [ $? -eq 124 ]; then
     echo "FAIL [$name]: timed out (likely a runtime trap / use-after-free)"
     return 1
@@ -169,6 +228,7 @@ _run_case() {
     echo "LEAK [$name]: output ok but live=$live (expected 0)"
     return 1
   fi
+  _injected "$OUT/$name.live" || return 1
   echo "PASS [$name]  live=$live"
   return 0
 }
@@ -184,8 +244,16 @@ _run_case_trap() {
     echo "FAIL [$name]: emit"; cat "$OUT/$name.err"; return 1; }
   clang -Wno-override-module "$OUT/$name.ll" "$OUT/putc_flush.o" "$LIB" -o "$OUT/$name.exe" \
     2>"$OUT/$name.err" || { echo "FAIL [$name]: build"; cat "$OUT/$name.err"; return 1; }
-  timeout 10 "$OUT/$name.exe" < /dev/null > "$OUT/$name.out" 2>/dev/null
+  timeout $LIMIT "$OUT/$name.exe" < /dev/null > "$OUT/$name.out" 2>"$OUT/$name.live"
   local code=$?
+  if [ -n "${P2W_INJECT:-}" ] && [ "$code" != 70 ]; then
+    # The error came out of the program instead of stopping it.
+    local live; live=$(sed -n 's/.*P2W_LIVE=\(-\?[0-9]*\).*/\1/p' "$OUT/$name.live")
+    [ "${live:-?}" = 0 ] || { echo "LEAK [$name]: its own error left live=${live:-?}"; return 1; }
+    _injected "$OUT/$name.live" || return 1
+    echo "PASS [$name]  its error came out"
+    return 0
+  fi
   local got; got=$(tr -d '\r' < "$OUT/$name.out")
   case "$code" in
     70) ;;
@@ -252,6 +320,8 @@ _run_case_in() {
 # The emitter RC pass is in, so leaks are regressions: gate on live==0 by
 # default. Set GATE_LEAKS=0 to only check output (e.g. when diagnosing).
 GATE_LEAKS=${GATE_LEAKS:-1}
+LIMIT=10 # seconds for one case
+[ -z "${P2W_INJECT:-}" ] || LIMIT=90
 fails=0
 
 # Launch a case in the background, at most JOBS at once. Its report goes to
@@ -263,6 +333,7 @@ ORDER=()
 declare -A SEEN
 launch() {
   local name="$2"
+  [[ "$name" =~ ${ONLY:-} ]] || return 0
   if [ -n "${SEEN[$name]:-}" ]; then
     echo "FAIL [$name]: two cases share this name" > "$OUT/$name.dup"
     ORDER+=("$name.dup")

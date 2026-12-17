@@ -231,7 +231,7 @@ declare i32 @p2w_iter_next(i32)
 
 /// Emit a textual LLVM IR module for the supported subset of `stmts`, or an
 /// error naming the first unsupported construct.
-pub fn emit_llvm_ir(stmts: &[Stmt], unwind: bool) -> Result<String, String> {
+pub fn emit_llvm_ir(stmts: &[Stmt], unwind: Unwind) -> Result<String, String> {
     let mut funcs = HashSet::new();
     for s in stmts {
         if let StmtKind::Def { name, .. } = &s.kind {
@@ -463,7 +463,8 @@ pub fn emit_llvm_ir(stmts: &[Stmt], unwind: bool) -> Result<String, String> {
         classes: &classes,
         module_globals: &module_globals,
         early_globals: &crate::unset::globals_read_early(stmts),
-        unwind: unwind.then(|| crate::unwind::Program {
+        unwind: (unwind != Unwind::Off).then(|| crate::unwind::Program {
+            inject: unwind == Unwind::Inject,
             borrows: borrow_masks.clone(),
             raw_int: ret_reprs
                 .iter()
@@ -523,6 +524,9 @@ pub fn emit_llvm_ir(stmts: &[Stmt], unwind: bool) -> Result<String, String> {
     if let Some(program) = &sigs.unwind {
         gen_defs = crate::unwind::unwind_generated(&gen_defs, program);
         globals.push_str("@P2W_ERROR = external global i32\n");
+        if program.inject {
+            globals.push_str("declare i1 @p2w_test_fails()\n");
+        }
     }
     defs.push_str(&gen_defs);
     globals.push_str(&gen_globals);
@@ -1266,6 +1270,16 @@ struct Sigs<'a> {
     unwind: Option<crate::unwind::Program>,
 }
 
+/// Whether the program's functions check for an error and pass it on.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Unwind {
+    Off,
+    /// Every function does.
+    On,
+    /// The same, and the test host can make any call fail.
+    Inject,
+}
+
 /// One class as the emitter sees it: its directly-defined methods (name →
 /// parameter count INCLUDING self) and its base. Method bodies are emitted as
 /// plain functions `m_<Class>_<method>` with an all-owned (transfer)
@@ -1505,20 +1519,7 @@ fn emit_function(
         f.body
     );
     let def = match &sigs.unwind {
-        Some(program) => {
-            // What `emit_exit_releases` releases when it returns.
-            let variables: Vec<String> = f
-                .vars
-                .iter()
-                .filter(|v| {
-                    !f.borrowed_params.contains(v)
-                        && !f.global_slots.contains(*v)
-                        && is_heap_repr(f.slot_repr(v))
-                })
-                .map(|v| format!("%v_{v}"))
-                .collect();
-            crate::unwind::unwind(&def, &variables, &[], program)
-        }
+        Some(program) => crate::unwind::unwind(&def, &f.released_variables(), &[], program),
         None => def,
     };
     // Functions never release their literal caches (they persist across
@@ -1588,6 +1589,11 @@ fn emit_main(
         f.body.push_str("  ret i32 0\n");
     }
     let mut def = format!("define i32 @main() {{\nentry:\n{}{}}}\n", f.allocas, f.body);
+    // With nothing catching, an error in main has already stopped the program.
+    // A test that makes calls fail needs main to end cleanly too.
+    if let Some(program) = sigs.unwind.as_ref().filter(|p| p.inject) {
+        def = crate::unwind::unwind(&def, &f.released_variables(), &[], program);
+    }
     // Teardown for RESIDENT programs (a component never runs main, so main's
     // freeing epilogue never fires): release every literal-cache and class-var
     // slot AND reset it to 0, so the program stays usable after — the next
@@ -1861,6 +1867,19 @@ impl<'a> FuncEmitter<'a> {
             self.line(&format!("{t} = load i32, ptr %v_{name}"));
             self.release(&t);
         }
+    }
+
+    /// The slots of the variables `emit_exit_releases` releases.
+    fn released_variables(&self) -> Vec<String> {
+        self.vars
+            .iter()
+            .filter(|v| {
+                !self.borrowed_params.contains(v)
+                    && !self.global_slots.contains(*v)
+                    && is_heap_repr(self.slot_repr(v))
+            })
+            .map(|v| format!("%v_{v}"))
+            .collect()
     }
 
     fn temp(&mut self) -> String {
@@ -5772,7 +5791,7 @@ mod tests {
     use super::*;
 
     fn ir(src: &str) -> String {
-        emit_llvm_ir(&parse(src), false).unwrap()
+        emit_llvm_ir(&parse(src), Unwind::Off).unwrap()
     }
 
     #[test]
@@ -6280,15 +6299,18 @@ mod tests {
     #[test]
     fn unsupported_constructs_are_clean_errors() {
         // A class variable now compiles: a cv_* global + the classvar lookup.
-        let out =
-            emit_llvm_ir(&parse("class C:\n    x = 1\nc = C()\nprint(c.x)\n"), false).unwrap();
+        let out = emit_llvm_ir(
+            &parse("class C:\n    x = 1\nc = C()\nprint(c.x)\n"),
+            Unwind::Off,
+        )
+        .unwrap();
         assert!(out.contains("@cv_C_x = internal global i32 0"), "{out}");
         assert!(out.contains("define i32 @p2w_classvar"), "{out}");
         // A still-unsupported dunder remains a clean error.
         assert!(
             emit_llvm_ir(
                 &parse("class D:\n    def __delitem__(self, k):\n        return 0\n"),
-                false
+                Unwind::Off
             )
             .unwrap_err()
             .contains("__delitem__")

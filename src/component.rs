@@ -1023,7 +1023,7 @@ mod tests {
         // at teardown and still keep working (next call re-interns).
         let toks = crate::lexer::lex(GRID).unwrap();
         let stmts = crate::parser::parse(&toks).unwrap();
-        let ir = crate::llvm::emit_llvm_ir(&stmts, false).expect("emit");
+        let ir = crate::llvm::emit_llvm_ir(&stmts, crate::llvm::Unwind::Off).expect("emit");
         let dispose = ir
             .split("define void @p2w_dispose()")
             .nth(1)
@@ -1055,7 +1055,7 @@ mod tests {
     fn host_caps_lower_to_shim_symbols_in_the_ir() {
         let toks = crate::lexer::lex(GRID).unwrap();
         let stmts = crate::parser::parse(&toks).unwrap();
-        let ir = crate::llvm::emit_llvm_ir(&stmts, false).expect("emit");
+        let ir = crate::llvm::emit_llvm_ir(&stmts, crate::llvm::Unwind::Off).expect("emit");
         // The call is a void call on the shim-resolved symbol…
         assert!(ir.contains("call void @p2w_host_set_text(i32"), "{ir}");
         // …declared in the runtime ABI header.
@@ -1240,7 +1240,7 @@ mod tests {
         // …and the IR calls it as a VALUE (not void).
         let toks = crate::lexer::lex(src).unwrap();
         let stmts = crate::parser::parse(&toks).unwrap();
-        let ir = crate::llvm::emit_llvm_ir(&stmts, false).expect("emit");
+        let ir = crate::llvm::emit_llvm_ir(&stmts, crate::llvm::Unwind::Off).expect("emit");
         assert!(ir.contains("call i32 @p2w_host_get_field(i32"), "{ir}");
         // poll_bump's `option` is BORROW-masked (it never escapes), so the
         // shim — the caller — must release the string it built, or one

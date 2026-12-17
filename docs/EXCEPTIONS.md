@@ -244,9 +244,10 @@ errors come back as results. Compiled code doesn't check for them yet.
   of the 130 or so places that emit a call. One table says, for each runtime
   function, whether it can fail, which arguments it takes over, and whether
   its result is ours to release. From that the pass works out what is held at
-  every call, adds the check, and releases exactly that on the way out. A
-  function that still holds something at its normal end is a bug the pass
-  reports, so it also checks the code that was there before.
+  every call, adds the check, and releases exactly that on the way out.
+- **The test makes every call fail.** `P2W_INJECT=1 tools/native_run.sh` runs
+  each program again and again, failing a different call each time. Whatever
+  fails, nothing may be leaked or released twice.
 
 ## When a program stops
 

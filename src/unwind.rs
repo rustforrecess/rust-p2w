@@ -29,6 +29,9 @@ pub(crate) struct Program {
     pub borrows: HashMap<String, Vec<bool>>,
     /// Functions that return a raw int, so 0 is an answer and not an error.
     pub raw_int: HashSet<String>,
+    /// For tests: before each call that can fail, ask the host whether this
+    /// one should (`tools/native_run.sh`, P2W_INJECT).
+    pub inject: bool,
 }
 
 /// What a call does with ownership, and whether it can fail.
@@ -92,7 +95,8 @@ fn effect(name: &str, ret: &str, n: usize, program: &Program) -> Effect {
         "unbox_int" | "iarray_get" => (&[], false, Ask), // a raw number
         "list_append" => (&[1], true, Zero),
         "inplace" => (&[1], true, Zero),
-        "sorted_by_key" => (&[0], true, Zero),
+        // Sorts a list it only borrows, and gives back the same one.
+        "sorted_by_key" => (&[], false, Zero),
         "setindex" => (&[1, 2], false, Ask),
         "setattr" | "slot_set" => (&[2], false, Ask),
         "method1" => (&[3], true, Zero),
@@ -192,6 +196,9 @@ pub(crate) fn unwind(
     // (`and`/`or`, the conditional expression): they hold what is stored.
     let variable = |p: &str| variables.iter().any(|v| v == p);
     let mut carriers: Vec<String> = Vec::new();
+    // Module variables, under the name they have in this function. They outlive
+    // it, so the exit leaves them alone, but a released one is emptied too.
+    let mut globals: Vec<&str> = Vec::new();
     let mut ret_type = "i32";
     let mut lines = def.lines();
     for line in lines.by_ref() {
@@ -218,10 +225,27 @@ pub(crate) fn unwind(
                 _ => {}
             }
             let e = effect(c.name, c.ret, c.args.len(), program);
+            let mut handed_over = Vec::new();
             for (a, taken) in c.args.iter().zip(&e.takes) {
-                if *taken {
-                    out.push_str(&held.give(a));
+                let emptied = if *taken { held.give(a) } else { String::new() };
+                if !emptied.is_empty() {
+                    out.push_str(&emptied);
+                    handed_over.push(*a);
                 }
+            }
+            if program.inject && e.fails != Fails::Never {
+                // Fail as the callee would: what it took over, it releases.
+                out.push_str(&format!(
+                    "  %fail{checks} = call i1 @p2w_test_fails()\n  \
+                     br i1 %fail{checks}, label %failing{checks}, label %calling{checks}\n\
+                     failing{checks}:\n"
+                ));
+                for a in &handed_over {
+                    out.push_str(&format!("  call void @p2w_release(i32 {a})\n"));
+                }
+                out.push_str(&format!(
+                    "  call void @p2w_zero_div()\n  br label %err\ncalling{checks}:\n"
+                ));
             }
             out.push_str(line);
             out.push('\n');
@@ -255,7 +279,7 @@ pub(crate) fn unwind(
             out.push_str(line);
             out.push('\n');
             out.push_str(&held.give(v));
-            if p.starts_with('%') && !variable(p) {
+            if p.starts_with('%') && !p.starts_with("%v_") {
                 // The value's place is now this slot, under either name.
                 held.of.entry(v.into()).or_default().push(p.into());
                 if !carriers.iter().any(|c| c == p) {
@@ -264,9 +288,12 @@ pub(crate) fn unwind(
             }
             continue;
         }
+        if let Some((p, _)) = s.split_once(" = getelementptr i8, ptr @g_") {
+            globals.push(p);
+        }
         // `%t = load i32, ptr %slot`: what the slot holds, under a new name.
         if let Some((t, p)) = s.split_once(" = load i32, ptr ") {
-            let kept_there = variable(p) || carriers.iter().any(|c| c == p) || p.starts_with("@g_");
+            let kept_there = variable(p) || globals.contains(&p) || carriers.iter().any(|c| c == p);
             if kept_there {
                 held.of.entry(t.into()).or_default().push(p.into());
             }
@@ -410,6 +437,18 @@ mod tests {
             out.contains("store i32 0, ptr %held0\n  %t1 = call i32 @p2w_method1"),
             "{out}"
         );
+    }
+
+    /// A module variable is not the function's to release on the way out.
+    #[test]
+    fn the_exit_leaves_module_variables_alone() {
+        let out = run(
+            "  %v_g = getelementptr i8, ptr @g_g, i64 0\n  %t0 = call i32 @p2w_list_new()\n  \
+             store i32 %t0, ptr %v_g\n  %t1 = call i32 @u_h(i32 %a0)\n  ret i32 %t1\n",
+            &[],
+        );
+        let exit = &out[out.find("err:").expect("an exit")..];
+        assert!(!exit.contains("%v_g"), "{out}");
     }
 
     /// Each branch releases the value, so each empties its place.

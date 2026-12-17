@@ -3939,12 +3939,11 @@ pub extern "C" fn p2w_sorted_by_key(pairs: Value, reverse: Value) -> Value {
 }
 
 fn try_sorted_by_key(pairs: Value, reverse: Value) -> R<Value> {
-    let pairs = Held(pairs); // passes through: ours, then the caller's again
     // A pair's key, borrowed from it: the pair outlives the sort.
-    sort_items(pairs.0 as usize, p2w_truthy(reverse), |p| {
+    sort_items(pairs as usize, p2w_truthy(reverse), |p| {
         list_get(p as usize, 0)
     })?;
-    Ok(pairs.give())
+    Ok(pairs)
 }
 
 /// Add `v` (transferred); a duplicate is dropped (its ref released).
@@ -6019,6 +6018,25 @@ fn clear_error() {
             p2w_release(f.value());
         }
     }
+}
+
+/// Entering a `try`: from here an error comes back instead of stopping the
+/// program.
+#[unsafe(no_mangle)]
+pub extern "C" fn p2w_try_enter() {
+    unsafe { CATCHING += 1 };
+}
+
+/// Leaving a `try`, whichever way.
+#[unsafe(no_mangle)]
+pub extern "C" fn p2w_try_leave() {
+    unsafe { CATCHING -= 1 };
+}
+
+/// The current error has been dealt with.
+#[unsafe(no_mangle)]
+pub extern "C" fn p2w_error_clear() {
+    clear_error();
 }
 
 const NO_FILL: (&str, Fill) = ("-", Fill::Word(""));
