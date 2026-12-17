@@ -231,7 +231,7 @@ declare i32 @p2w_iter_next(i32)
 
 /// Emit a textual LLVM IR module for the supported subset of `stmts`, or an
 /// error naming the first unsupported construct.
-pub fn emit_llvm_ir(stmts: &[Stmt]) -> Result<String, String> {
+pub fn emit_llvm_ir(stmts: &[Stmt], unwind: bool) -> Result<String, String> {
     let mut funcs = HashSet::new();
     for s in stmts {
         if let StmtKind::Def { name, .. } = &s.kind {
@@ -463,6 +463,14 @@ pub fn emit_llvm_ir(stmts: &[Stmt]) -> Result<String, String> {
         classes: &classes,
         module_globals: &module_globals,
         early_globals: &crate::unset::globals_read_early(stmts),
+        unwind: unwind.then(|| crate::unwind::Program {
+            borrows: borrow_masks.clone(),
+            raw_int: ret_reprs
+                .iter()
+                .filter(|(_, r)| **r == Repr::Int)
+                .map(|(n, _)| n.clone())
+                .collect(),
+        }),
     };
     let mut dispatchers: Vec<(String, usize)> = Vec::new();
     for s in stmts {
@@ -511,7 +519,11 @@ pub fn emit_llvm_ir(stmts: &[Stmt]) -> Result<String, String> {
 
     // Generated tail: the per-(name, arity) method dispatchers used anywhere
     // in the module, and the runtime's display callback for instances.
-    let (gen_defs, gen_globals) = emit_class_glue(&classes, &dispatchers);
+    let (mut gen_defs, gen_globals) = emit_class_glue(&classes, &dispatchers);
+    if let Some(program) = &sigs.unwind {
+        gen_defs = crate::unwind::unwind_generated(&gen_defs, program);
+        globals.push_str("@P2W_ERROR = external global i32\n");
+    }
     defs.push_str(&gen_defs);
     globals.push_str(&gen_globals);
 
@@ -1249,6 +1261,9 @@ struct Sigs<'a> {
     module_globals: &'a BTreeSet<String>,
     /// The ones a function may read before they are set (`unset.rs`).
     early_globals: &'a HashSet<String>,
+    /// Set when an error can come back to this program's functions, which then
+    /// check for one and pass it on (`unwind.rs`).
+    unwind: Option<crate::unwind::Program>,
 }
 
 /// One class as the emitter sees it: its directly-defined methods (name →
@@ -1489,6 +1504,23 @@ fn emit_function(
         f.allocas,
         f.body
     );
+    let def = match &sigs.unwind {
+        Some(program) => {
+            // What `emit_exit_releases` releases when it returns.
+            let variables: Vec<String> = f
+                .vars
+                .iter()
+                .filter(|v| {
+                    !f.borrowed_params.contains(v)
+                        && !f.global_slots.contains(*v)
+                        && is_heap_repr(f.slot_repr(v))
+                })
+                .map(|v| format!("%v_{v}"))
+                .collect();
+            crate::unwind::unwind(&def, &variables, &[], program)
+        }
+        None => def,
+    };
     // Functions never release their literal caches (they persist across
     // calls); main frees them all at exit.
     str_caches.extend(f.str_caches.iter().cloned());
@@ -5740,7 +5772,7 @@ mod tests {
     use super::*;
 
     fn ir(src: &str) -> String {
-        emit_llvm_ir(&parse(src)).unwrap()
+        emit_llvm_ir(&parse(src), false).unwrap()
     }
 
     #[test]
@@ -6248,14 +6280,16 @@ mod tests {
     #[test]
     fn unsupported_constructs_are_clean_errors() {
         // A class variable now compiles: a cv_* global + the classvar lookup.
-        let out = emit_llvm_ir(&parse("class C:\n    x = 1\nc = C()\nprint(c.x)\n")).unwrap();
+        let out =
+            emit_llvm_ir(&parse("class C:\n    x = 1\nc = C()\nprint(c.x)\n"), false).unwrap();
         assert!(out.contains("@cv_C_x = internal global i32 0"), "{out}");
         assert!(out.contains("define i32 @p2w_classvar"), "{out}");
         // A still-unsupported dunder remains a clean error.
         assert!(
-            emit_llvm_ir(&parse(
-                "class D:\n    def __delitem__(self, k):\n        return 0\n"
-            ))
+            emit_llvm_ir(
+                &parse("class D:\n    def __delitem__(self, k):\n        return 0\n"),
+                false
+            )
             .unwrap_err()
             .contains("__delitem__")
         );

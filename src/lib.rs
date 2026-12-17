@@ -58,6 +58,7 @@ mod reuse;
 mod roles;
 pub mod sim;
 mod unset;
+mod unwind;
 
 pub use ast::{BinOp, Expr, ExprKind, Span, Stmt, StmtKind, UnOp};
 pub use blockly::{BlocksOutcome, to_blockly_json, to_blocks};
@@ -191,6 +192,18 @@ pub fn capabilities(wat: &str) -> Vec<String> {
 /// (the integer subset; see `PICO_BACKEND.md`). Text only: turning this into an
 /// RP2350 binary is a later, toolchain-gated phase.
 pub fn compile_to_llvm_ir(source: &str) -> Result<String, String> {
+    llvm_ir(source, false)
+}
+
+/// The same, with every function able to pass an error on (`unwind.rs`), as
+/// those a `try` can reach will be. For tests: with nothing catching, a
+/// program must behave just as it does without.
+#[doc(hidden)]
+pub fn compile_to_llvm_ir_unwinding(source: &str) -> Result<String, String> {
+    llvm_ir(source, true)
+}
+
+fn llvm_ir(source: &str, unwind: bool) -> Result<String, String> {
     let tokens = lexer::lex(source).map_err(|e| e.to_string())?;
     let stmts = parser::parse(&tokens).map_err(|e| e.to_string())?;
     let mut stmts = hoist::hoist_nested_functions(stmts, source).map_err(|e| e.to_string())?;
@@ -205,7 +218,7 @@ pub fn compile_to_llvm_ir(source: &str) -> Result<String, String> {
     // those checks, and this call disappears with them. The cost is one extra
     // compile of a kid-sized program on the offline path.
     codegen::generate(&stmts).map_err(|e| e.to_string())?;
-    llvm::emit_llvm_ir(&stmts)
+    llvm::emit_llvm_ir(&stmts, unwind)
 }
 
 /// Whether `source` could create a reference cycle — and so leak under plain

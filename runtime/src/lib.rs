@@ -417,9 +417,10 @@ fn try_add_assign(a: Value, b: Value) -> R<Value> {
         return Ok(a);
     }
     // Fallback: plain add, then release the consumed old value (a no-op for
-    // inline scalars).
-    let old = Held(a); // x's old value is ours
-    try_add(old.0, b)
+    // inline scalars). If the add fails, x keeps it: it isn't consumed.
+    let r = try_add(a, b)?;
+    p2w_release(a);
+    Ok(r)
 }
 
 /// The `+` of `target += value`, when the old value is ours to consume
@@ -436,9 +437,8 @@ fn try_iadd_assign(a: Value, b: Value) -> R<Value> {
     demote(a);
     demote(b);
     if is_heap(a) && obj_tag(a) == T_LIST && is_heap(b) && obj_tag(b) == T_LIST {
-        let old = Held(a);
         list_extend_impl(a, b)?; // reads b's length once: `xs += xs` doubles once
-        return Ok(old.give());
+        return Ok(a);
     }
     try_add_assign(a, b)
 }
@@ -641,7 +641,6 @@ pub extern "C" fn p2w_slice_assign(
 
 fn try_slice_assign(obj: Value, start_v: Value, stop_v: Value, step_v: Value) -> R<Value> {
     demote(obj); // packed -> list (see demote)
-    let held = Held(obj); // x's old value is ours
     if is_heap(obj) && matches!(obj_tag(obj), T_STR | T_LIST) && rd(obj as usize + 4) == 1 {
         let o = obj as usize;
         let len = rd(o + 8) as i64;
@@ -672,10 +671,13 @@ fn try_slice_assign(obj: Value, start_v: Value, stop_v: Value, step_v: Value) ->
                 }
                 set_len(o, j);
             }
-            return Ok(held.give());
+            return Ok(obj);
         }
     }
-    try_slice(obj, start_v, stop_v, step_v)
+    // If it fails, x keeps its old value: it isn't consumed.
+    let r = try_slice(obj, start_v, stop_v, step_v)?;
+    p2w_release(obj);
+    Ok(r)
 }
 
 /// Extract a raw `f64` from a boxed value (the unbox half for floats). Accepts a
@@ -5984,8 +5986,14 @@ static mut CURRENT: Option<Error> = None;
 /// raising one stops the program at once, and `R`'s `Err` is never seen.
 static mut CATCHING: u32 = 0;
 
+/// 1 while an error is on its way out, for compiled code to look at after a
+/// call whose result can't say so (src/unwind.rs). Not the same as `CURRENT`
+/// being set: a handler still has its error while its body runs.
+#[unsafe(no_mangle)]
+static mut P2W_ERROR: i32 = 0;
+
 fn pending() -> bool {
-    unsafe { (*core::ptr::addr_of!(CURRENT)).is_some() }
+    unsafe { P2W_ERROR != 0 }
 }
 
 fn raise_error(e: Error) -> Raised {
@@ -5996,12 +6004,16 @@ fn raise_error(e: Error) -> Raised {
         p2w_retain(f.value());
     }
     clear_error();
-    unsafe { CURRENT = Some(e) };
+    unsafe {
+        CURRENT = Some(e);
+        P2W_ERROR = 1;
+    }
     Raised(())
 }
 
 /// Forget the current error, releasing what it holds.
 fn clear_error() {
+    unsafe { P2W_ERROR = 0 };
     if let Some(e) = unsafe { (*core::ptr::addr_of_mut!(CURRENT)).take() } {
         for (_, f) in e.fills {
             p2w_release(f.value());
@@ -6190,7 +6202,10 @@ fn stop(words: &'static str) -> ! {
 /// HAPPENED: a board that only froze would be no help to a student used to
 /// the browser's message.
 fn stop_with(e: &Error) -> ! {
-    #[cfg(any(test, kani))]
+    // Kani links no `std`, and proves nothing about the words.
+    #[cfg(kani)]
+    panic!("p2w runtime trap: {}", e.msg.text);
+    #[cfg(all(test, not(kani)))]
     {
         let mut said = std::vec::Vec::new();
         write_error(e, &mut |b| said.push(b));
@@ -6453,17 +6468,16 @@ mod tests {
             (
                 "x = x + 1, x text",
                 "TypeError: expected a number, got 'str'",
-                &|| {
-                    p2w_add_assign(s("a"), int(1)) // takes over x's old value
-                },
+                // x keeps its old value, so it is still the caller's.
+                &|| borrowed(s("a"), &|x| p2w_add_assign(x, int(1))),
             ),
             ("x += 5, x a list", "", &|| {
-                p2w_iadd_assign(list(&[s("a")]), int(5))
+                borrowed(list(&[s("a")]), &|x| p2w_iadd_assign(x, int(5)))
             }),
             (
                 "x = x[::0]",
                 "ValueError: slice step cannot be zero",
-                &|| p2w_slice_assign(s("abc"), V_NONE, V_NONE, int(0)),
+                &|| borrowed(s("abc"), &|x| p2w_slice_assign(x, V_NONE, V_NONE, int(0))),
             ),
             ("next(iter([]))", "StopIteration", &|| {
                 borrowed(p2w_list_new(), &|l| {

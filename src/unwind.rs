@@ -173,8 +173,14 @@ impl Holding {
 }
 
 /// Add the checks and the exit to one function, `def` (its whole text).
-/// `variables` are the slots of the variables it releases when it returns.
-pub(crate) fn unwind(def: &str, variables: &[String], program: &Program) -> String {
+/// `variables` are the slots of the variables it releases when it returns, and
+/// `owned` the parameters it was handed.
+pub(crate) fn unwind(
+    def: &str,
+    variables: &[String],
+    owned: &[String],
+    program: &Program,
+) -> String {
     let mut held = Holding {
         of: HashMap::new(),
         last: HashMap::new(),
@@ -274,6 +280,11 @@ pub(crate) fn unwind(def: &str, variables: &[String], program: &Program) -> Stri
         }
         out.push_str(line);
         out.push('\n');
+        if s == "entry:" {
+            for p in owned {
+                out.push_str(&held.take(p));
+            }
+        }
     }
     if checks == 0 {
         return def.to_string();
@@ -310,6 +321,30 @@ pub(crate) fn unwind(def: &str, variables: &[String], program: &Program) -> Stri
     out
 }
 
+/// The same for the functions generated beside the program's: the choice
+/// between methods, and what the runtime calls to reach one. `defs` is their
+/// text, one after another.
+pub(crate) fn unwind_generated(defs: &str, program: &Program) -> String {
+    let mut out = String::new();
+    for def in defs.split_inclusive("\n}\n") {
+        // The choice between methods is handed every argument; the others
+        // only borrow theirs.
+        let owned: Vec<String> = match def.split_once("@dyn_") {
+            Some((_, rest)) => rest[rest.find('(').unwrap_or(0)..]
+                .lines()
+                .next()
+                .unwrap_or("")
+                .split(['(', ')', ','])
+                .filter_map(|p| p.trim().strip_prefix("i32 "))
+                .map(str::to_string)
+                .collect(),
+            None => Vec::new(),
+        };
+        out.push_str(&unwind(def, &[], &owned, program));
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -319,6 +354,7 @@ mod tests {
         unwind(
             &format!("define i32 @u_f(i32 %a0) {{\nentry:\n{body}}}\n"),
             &vars,
+            &[],
             &Program::default(),
         )
     }
@@ -393,6 +429,6 @@ mod tests {
     fn a_function_with_nothing_that_can_fail_is_unchanged() {
         let def =
             "define i32 @u_f() {\nentry:\n  %t0 = call i32 @p2w_int(i32 1)\n  ret i32 %t0\n}\n";
-        assert_eq!(unwind(def, &[], &Program::default()), def);
+        assert_eq!(unwind(def, &[], &[], &Program::default()), def);
     }
 }
