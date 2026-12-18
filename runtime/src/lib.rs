@@ -3657,27 +3657,85 @@ fn try_round2(v: Value, ndigits: Value) -> R<Value> {
     })
 }
 
-/// `sum(iterable)` — numeric sum starting from 0 (int unless a float appears),
-/// via `p2w_add`. Both the accumulator and each element are released each step
-/// (leak-free; oracle-gated).
+/// `sum(iterable)`: the items added up, starting from 0.
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_sum(iterable: Value) -> Value {
-    or_zero(try_sum(iterable))
+    or_zero(try_sum(iterable, make_int(0)))
 }
 
-fn try_sum(iterable: Value) -> R<Value> {
+/// `sum(iterable, start)`. `start` stays the caller's.
+#[unsafe(no_mangle)]
+pub extern "C" fn p2w_sum_from(iterable: Value, start: Value) -> Value {
+    or_zero(try_sum(iterable, start))
+}
+
+/// Adding floats one after another loses a little at each step, and the
+/// little bits add up: ten 0.1s come to 0.9999999999999999. CPython (3.12 on)
+/// keeps what each step lost in a second number and adds it back at the end,
+/// and so does this, step for step, so the last digit agrees.
+///
+/// Only a float added to a float is tracked. An int is added plainly, as
+/// CPython does it, and what was lost so far is kept for the end.
+fn try_sum(iterable: Value, start: Value) -> R<Value> {
     demote(iterable); // packed -> list (see demote)
     if !(is_heap(iterable)
         && matches!(obj_tag(iterable), T_STR | T_LIST | T_DICT | T_SET | T_TUPLE))
     {
         return Err(raise_type(&messages::TYPE_NO_LEN, type_label(iterable)));
     }
-    let mut acc = Held(make_int(0));
+    if fnum(start).is_none() {
+        return Err(raise_type(
+            &messages::TYPE_EXPECTED_NUMBER,
+            type_label(start),
+        ));
+    }
+    p2w_retain(start);
+    let mut acc = Held(start);
+    let mut lost = 0.0f64;
     for i in 0..container_len(iterable) {
         let el = Held(element_at(iterable, i)?);
+        if is_float(acc.0) && is_float(el.0) {
+            let (total, x) = (as_f64(acc.0), as_f64(el.0));
+            let (next, more) = sum_step(total, x);
+            lost += more;
+            acc = Held(float_alloc(next));
+            continue;
+        }
+        if is_float(acc.0) && num(el.0).is_none() {
+            // Not a number: `+` will say so, or an object's own method will
+            // answer. Either way it starts from the corrected total.
+            acc = Held(float_alloc(sum_end(as_f64(acc.0), lost)));
+            lost = 0.0;
+        }
         acc = Held(try_add(acc.0, el.0)?);
     }
+    if is_float(acc.0) && lost != 0.0 {
+        acc = Held(float_alloc(sum_end(as_f64(acc.0), lost)));
+    }
     Ok(acc.give())
+}
+
+/// One step of a float sum: the new total, and what rounding dropped from it.
+/// The larger of the two numbers is the one whose low digits survive, so the
+/// loss is worked out from that side.
+fn sum_step(total: f64, x: f64) -> (f64, f64) {
+    let next = total + x;
+    let lost = if total.abs() >= x.abs() {
+        (total - next) + x
+    } else {
+        (x - next) + total
+    };
+    (next, lost)
+}
+
+/// The total with what was lost put back. Once the total has reached
+/// infinity the loss is not a number, and is left out.
+fn sum_end(total: f64, lost: f64) -> f64 {
+    if lost != 0.0 && lost.is_finite() {
+        total + lost
+    } else {
+        total
+    }
 }
 
 fn both_strs(a: Value, b: Value) -> bool {

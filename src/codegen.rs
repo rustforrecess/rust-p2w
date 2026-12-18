@@ -5246,29 +5246,101 @@ fn runtime_helpers(uses_math: bool) -> Vec<Func> {
         body: b,
     });
 
-    // $py_sum: numeric sum of an iterable, starting from 0 (via $py_add).
+    // $py_sum: the items of an iterable added to `start`. Floats are added
+    // the way CPython adds them (3.12 on): what each step loses to rounding
+    // is kept in $lost and put back at the end, so the last digit agrees.
+    // runtime/src/lib.rs (try_sum) says more, and does the same steps.
+    let is_float = |v: &str| format!("(ref.test (ref $FLOAT) (local.get {v}))");
+    let float_of =
+        |v: &str| format!("(struct.get $FLOAT 0 (ref.cast (ref $FLOAT) (local.get {v})))");
+    let is_whole = "(i32.or (i32.or (ref.test (ref i31) (local.get $el)) (ref.test (ref $INT) (local.get $el))) (ref.test (ref $BOOL) (local.get $el)))";
+    // The total with what was lost put back; not once the total is infinite,
+    // when the loss is no longer a number (x - x is 0 only for a finite x).
+    let put_back = "(if (i32.and (f64.ne (local.get $lost) (f64.const 0)) (f64.eq (f64.sub (local.get $lost) (local.get $lost)) (f64.const 0))) (then (local.set $acc (struct.new $FLOAT (f64.add (local.get $total) (local.get $lost))))))";
     let mut b = Body::new();
-    b.push("(local.set $acc (call $box (i32.const 0)))");
+    b.push("(call $need_number (local.get $start))");
+    b.push("(local.set $acc (local.get $start))");
     b.push("(local.set $n (call $py_len (local.get $seq)))");
     b.push("(block $done");
     b.push_in(1, "(loop $next");
     b.push_in(2, "(br_if $done (i32.ge_s (local.get $i) (local.get $n)))");
     b.push_in(
         2,
-        "(local.set $acc (call $py_add (local.get $acc) (call $py_index (local.get $seq) (local.get $i))))",
+        "(local.set $el (call $py_index (local.get $seq) (local.get $i)))",
     );
     b.push_in(2, "(local.set $i (i32.add (local.get $i) (i32.const 1)))");
+    b.push_in(2, format!("(if {}", is_float("$acc")));
+    b.push_in(3, "(then");
+    b.push_in(4, format!("(local.set $total {})", float_of("$acc")));
+    b.push_in(4, format!("(if {}", is_float("$el")));
+    b.push_in(5, "(then");
+    b.push_in(6, format!("(local.set $x {})", float_of("$el")));
+    b.push_in(
+        6,
+        "(local.set $sum (f64.add (local.get $total) (local.get $x)))",
+    );
+    b.push_in(6, "(local.set $lost (f64.add (local.get $lost)");
+    b.push_in(
+        7,
+        "(if (result f64) (f64.ge (f64.abs (local.get $total)) (f64.abs (local.get $x)))",
+    );
+    b.push_in(
+        8,
+        "(then (f64.add (f64.sub (local.get $total) (local.get $sum)) (local.get $x)))",
+    );
+    b.push_in(
+        8,
+        "(else (f64.add (f64.sub (local.get $x) (local.get $sum)) (local.get $total))))))",
+    );
+    b.push_in(6, "(local.set $acc (struct.new $FLOAT (local.get $sum)))");
+    b.push_in(6, "(br $next))");
+    b.push_in(5, format!("(else (if (i32.eqz {is_whole})"));
+    b.push_in(
+        6,
+        format!("(then {put_back} (local.set $lost (f64.const 0))))))"),
+    );
+    b.push_in(3, ")");
+    b.push_in(2, ")");
+    b.push_in(
+        2,
+        "(local.set $acc (call $py_add (local.get $acc) (local.get $el)))",
+    );
     b.push_in(2, "(br $next)");
     b.push_in(1, ")");
     b.push(")");
+    b.push(format!("(if {}", is_float("$acc")));
+    b.push_in(
+        1,
+        format!("(then (local.set $total {}) {put_back})", float_of("$acc")),
+    );
+    b.push(")");
     b.push("(local.get $acc)");
     fs.push(Func {
-        signature: "(func $py_sum (param $seq (ref null any)) (result (ref null any))".into(),
+        signature: "(func $py_sum (param $seq (ref null any)) (param $start (ref null any)) (result (ref null any))".into(),
         locals: vec![
             "(local $acc (ref null any))".into(),
+            "(local $el (ref null any))".into(),
             "(local $n i32)".into(),
             "(local $i i32)".into(),
+            "(local $total f64)".into(),
+            "(local $x f64)".into(),
+            "(local $sum f64)".into(),
+            "(local $lost f64)".into(),
         ],
+        body: b,
+    });
+
+    // $need_number: a TypeError unless this is an int, a bool or a float.
+    let mut b = Body::new();
+    b.push("(if (i32.eqz (i32.or (i32.or (ref.test (ref i31) (local.get $r)) (ref.test (ref $INT) (local.get $r))) (i32.or (ref.test (ref $BOOL) (local.get $r)) (ref.test (ref $FLOAT) (local.get $r)))))");
+    b.push_in(
+        1,
+        "(then (call $raise_type_num (local.get $r)) (unreachable))",
+    );
+    b.push(")");
+    fs.push(Func {
+        signature: "(func $need_number (param $r (ref null any))".into(),
+        locals: vec![],
         body: b,
     });
 
@@ -10496,6 +10568,8 @@ impl Gen {
                 if args.iter().any(|a| matches!(a.kind, ExprKind::Kwarg(..)))
                     && !self.funcs.contains_key(n.as_str())
                     && n != "sorted"
+                    && !(n == "sum"
+                        && matches!(&args[..], [_, a] if matches!(&a.kind, ExprKind::Kwarg(k, _) if k == "start")))
                 {
                     return Err(CompileError::at_expr(
                         e,
@@ -10641,9 +10715,13 @@ impl Gen {
                             let b = format!("(call $as_seq {})", self.value_expr(cx, &args[1])?);
                             return Ok(format!("(call $zip2 {a} {b})"));
                         }
-                        "sum" if args.len() == 1 => {
+                        "sum" if args.len() == 1 || args.len() == 2 => {
                             let seq = format!("(call $as_seq {})", self.value_expr(cx, &args[0])?);
-                            return Ok(format!("(call $py_sum {seq})"));
+                            let start = match args.get(1) {
+                                Some(a) => self.value_expr(cx, crate::ast::sum_start(a))?,
+                                None => "(call $box (i32.const 0))".to_string(),
+                            };
+                            return Ok(format!("(call $py_sum {seq} {start})"));
                         }
                         // sorted(seq) / sorted(seq, reverse=<bool>) /
                         // sorted(seq, key=<name>) / both together, in either

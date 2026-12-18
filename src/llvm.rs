@@ -209,6 +209,7 @@ declare i32 @p2w_abs(i32)
 declare i32 @p2w_round1(i32)
 declare i32 @p2w_round2(i32, i32)
 declare i32 @p2w_sum(i32)
+declare i32 @p2w_sum_from(i32, i32)
 declare i32 @p2w_min(i32)
 declare i32 @p2w_max(i32)
 declare i32 @p2w_sorted(i32, i32)
@@ -4256,6 +4257,14 @@ impl<'a> FuncEmitter<'a> {
                 if builtin && name == "sum" && args.len() == 1 {
                     let (v, o) = self.seq_arg(&args[0])?;
                     let r = self.call_value(&format!("call i32 @p2w_sum(i32 {v})"));
+                    self.release_if_owned(&v, o);
+                    return Ok((r, Repr::Boxed));
+                }
+                if builtin && name == "sum" && args.len() == 2 {
+                    let (v, o) = self.seq_arg(&args[0])?;
+                    let (st, so) = self.expr_borrow(crate::ast::sum_start(&args[1]))?;
+                    let r = self.call_value(&format!("call i32 @p2w_sum_from(i32 {v}, i32 {st})"));
+                    self.release_if_owned(&st, so);
                     self.release_if_owned(&v, o);
                     return Ok((r, Repr::Boxed));
                 }

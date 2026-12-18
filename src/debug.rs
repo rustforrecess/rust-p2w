@@ -1856,6 +1856,51 @@ fn compare(op: BinOp, l: &Value, r: &Value) -> Result<Value, String> {
 }
 
 /// `+` — numeric add, string concat, or list concat.
+/// `sum(items, start)`. Floats are added the way CPython adds them (3.12 on):
+/// what each step loses to rounding is kept and put back at the end. The same
+/// steps as `try_sum` in runtime/src/lib.rs, which says more.
+fn sum_values(items: &Value, start: &Value) -> Result<Value, String> {
+    if !matches!(start, Value::Int(_) | Value::Bool(_) | Value::Float(_)) {
+        return Err(fill_msg(
+            &crate::messages::TYPE_EXPECTED_NUMBER,
+            &[("type", type_name(start))],
+        ));
+    }
+    let put_back = |total: f64, lost: f64| {
+        if lost != 0.0 && lost.is_finite() {
+            total + lost
+        } else {
+            total
+        }
+    };
+    let mut acc = start.clone();
+    let mut lost = 0.0f64;
+    for el in to_elements(items)? {
+        if let (Value::Float(total), Value::Float(x)) = (&acc, &el) {
+            let (total, x) = (*total, *x);
+            let next = total + x;
+            lost += if total.abs() >= x.abs() {
+                (total - next) + x
+            } else {
+                (x - next) + total
+            };
+            acc = Value::Float(next);
+            continue;
+        }
+        if let Value::Float(total) = acc
+            && !matches!(el, Value::Int(_) | Value::Bool(_))
+        {
+            acc = Value::Float(put_back(total, lost));
+            lost = 0.0;
+        }
+        acc = add(&acc, &el)?;
+    }
+    if let Value::Float(total) = acc {
+        acc = Value::Float(put_back(total, lost));
+    }
+    Ok(acc)
+}
+
 fn add(l: &Value, r: &Value) -> Result<Value, String> {
     match (l, r) {
         (Value::Str(x), Value::Str(y)) => Ok(Value::Str(format!("{x}{y}"))),
@@ -4278,6 +4323,10 @@ impl Vm {
                     Some(f) if args.iter().any(|a| matches!(a.kind, ExprKind::Kwarg(..))) => {
                         keywords_to_positions(name, f, args)?
                     }
+                    // `sum(items, start=x)` is `sum(items, x)`.
+                    None if name == "sum" && args.len() == 2 => {
+                        vec![args[0].clone(), crate::ast::sum_start(&args[1]).clone()]
+                    }
                     _ => args.clone(),
                 };
                 self.push_task(Task::Call(name.clone(), args.len()));
@@ -5817,13 +5866,8 @@ fn builtin_extra(name: &str, args: &[Value]) -> Result<Option<Value>, String> {
             }
             Value::list(out)
         }
-        ("sum", [v]) => {
-            let mut acc = Value::Int(0);
-            for el in to_elements(v)? {
-                acc = add(&acc, &el)?;
-            }
-            acc
-        }
+        ("sum", [v]) => sum_values(v, &Value::Int(0))?,
+        ("sum", [v, start]) => sum_values(v, start)?,
         // any()/all(): the truth of the items. An iterator handed in is used
         // up entirely (to_elements), as on the other surfaces; CPython stops
         // at the item that decides (docs/PYTHON_COMPAT.md, "Iteration").

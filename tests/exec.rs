@@ -3076,6 +3076,7 @@ fn control_flow_probes_match_in_the_stepper() {
             "Numbers with no answer",
             "Keys, and errors that name their class",
             "repr() and str() ask once",
+            "sum() of floats",
         ]
         .contains(&g.title)
         {
@@ -3150,4 +3151,27 @@ fn input_with_nothing_left_is_an_eof_error() {
         "{:?}",
         vm.status()
     );
+}
+
+/// `sum()` of floats gives CPython's last digit (3.12 on: what each step
+/// loses to rounding is put back at the end), in the browser and in the step
+/// debugger. `tools/native_run.sh` runs the same file natively.
+#[test]
+fn sum_of_floats_is_cpythons() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/native");
+    let src = std::fs::read_to_string(dir.join("sum_of_floats.py")).expect("the program");
+    let want = std::fs::read_to_string(dir.join("sum_of_floats.out"))
+        .expect("CPython's output")
+        .replace("\r\n", "\n");
+    assert_eq!(run(&src), want, "browser");
+    let mut vm = rust_p2w::Vm::new(&src).expect("compiles");
+    while vm.is_paused() {
+        vm.step();
+    }
+    assert!(
+        matches!(vm.status(), rust_p2w::Status::Finished),
+        "{:?}",
+        vm.status()
+    );
+    assert_eq!(vm.output(), want, "step debugger");
 }

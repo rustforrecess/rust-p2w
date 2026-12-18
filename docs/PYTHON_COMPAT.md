@@ -241,7 +241,10 @@ semantics and leak-freedom are oracle-gated). Differences:
 - **Numeric builtins on native:** `abs`, `round` (1- and 2-arg), `sum`, `min`,
   `max`, `sorted` (incl. `reverse=`), `bool()`, and `float()` all work on the
   native backend now (matching the browser), with `min`/`max` over an iterable
-  or several positional args and CPython's ties-to-even `round`. `float("1.5")`
+  or several positional args and CPython's ties-to-even `round`. `sum()` of floats
+  puts back what each addition lost to rounding, as CPython does from 3.12 on
+  (`sum([0.1] * 10)` is `1.0`), and takes a number to start from
+  (`sum(xs, 10)`, `sum(xs, start=0.5)`); a list or text to start from is refused. `float("1.5")`
   parses through `core`'s correctly-rounded `dec2flt`, so the resulting `f64` is
   bit-identical to CPython on every input. `enumerate`, `zip`, and `range` **as
   a first-class value**

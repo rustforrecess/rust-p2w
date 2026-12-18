@@ -1407,6 +1407,33 @@ pub fn groups() -> Vec<Group> {
                 ),
             ],
         },
+        Group {
+            title: "sum() of floats",
+            note: "Adding floats one at a time loses a little at each step. `sum()` keeps what was lost and puts it back at the end, as CPython does from 3.12 on, so ten 0.1s come to 1.0. A loop with `+=` still gives 0.9999999999999999, in CPython too.",
+            probes: vec![
+                p(
+                    "ten tenths",
+                    "steps = [0.1] * 10\ntotal = 0.0\nfor s in steps:\n    total += s\nprint(total, sum(steps))\n",
+                ),
+                p(
+                    "a big number in the middle",
+                    "print(sum([1e16, 1.0, -1e16]), sum([3.3, 1e17, 4.4, -1e17, 0.1]))\n",
+                ),
+                p(
+                    "ints among the floats",
+                    "print(sum([1, 0.1, 0.2, 0.3]), sum([0.1, 0.2, 1, 0.3, True, 0.4]), sum([1, 2, 3]))\n",
+                ),
+                p(
+                    "a place to start",
+                    "print(sum([0.1, 0.2], 10), sum([0.1, 0.2], start=0.3), sum([4, 5], 6), sum([], 2.5))\n",
+                ),
+                p(
+                    "past the largest float",
+                    "print(sum([1e308, 1e308, -1e308]), sum([-0.0]))\n",
+                ),
+                p("start must be a number", "print(sum([1, 2], 'a'))\n"),
+            ],
+        },
     ]
 }
 

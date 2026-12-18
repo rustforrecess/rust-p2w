@@ -458,3 +458,12 @@ impl BinOp {
         }
     }
 }
+
+/// The second argument of `sum(items, start)`, which may be written
+/// `start=...`.
+pub fn sum_start(arg: &Expr) -> &Expr {
+    match &arg.kind {
+        ExprKind::Kwarg(k, v) if k == "start" => v,
+        _ => arg,
+    }
+}

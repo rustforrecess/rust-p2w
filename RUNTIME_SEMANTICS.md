@@ -627,3 +627,16 @@ A class's `__repr__` runs once each time its text is wanted, as in CPython. Nati
 | `a container's text comes whole` | trap | `asked ⏎ {'a': R} ⏎ x asked ⏎ asked ⏎ [R, (R, 1)] asked ⏎ {1: [R]} y ⏎ before  ⏎ ValueError: no repr` |
 | `repr that grows` | value | `42 1600 ['before'] ['after']` |
 | `str of text is itself` | value | `hi hi! 12 True` |
+
+## sum() of floats
+
+Adding floats one at a time loses a little at each step. `sum()` keeps what was lost and puts it back at the end, as CPython does from 3.12 on, so ten 0.1s come to 1.0. A loop with `+=` still gives 0.9999999999999999, in CPython too.
+
+| program | where | result |
+|---|---|---|
+| `ten tenths` | value | `0.9999999999999999 1.0` |
+| `a big number in the middle` | value | `1.0 7.8` |
+| `ints among the floats` | value | `1.6 3.0 6` |
+| `a place to start` | value | `10.299999999999999 0.6 15 2.5` |
+| `past the largest float` | value | `inf 0.0` |
+| `start must be a number` | trap | `TypeError: expected a number, got 'str'` |
