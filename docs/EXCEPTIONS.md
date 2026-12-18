@@ -72,6 +72,11 @@ CPython's (measured).
   what a broken contract raises (docs/CONTRACTS.md), and a broken contract
   is a mistake to fix: catching it would hide the one report that says
   where.
+- `assert test, "words"` is `if not test: raise AssertionError("words")`,
+  and the parser makes exactly that of it, so the message is only worked
+  out when the test fails. `assert (test, "words")` is refused: the
+  brackets make one tuple, which always counts as true, so it could never
+  fail.
 - `NameError`, `StopIteration` and `EOFError` are new to the table.
   `except` accepts them; `raise` refuses them.
 - The table must be able to grow while a program compiles: `class

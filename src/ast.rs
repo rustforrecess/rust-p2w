@@ -166,6 +166,30 @@ impl Stmt {
         }
     }
 
+    /// The test and message of an `assert`, if this is the `if` the parser
+    /// makes of one (`Parser::assert_stmt`). No message is the empty text.
+    pub fn assert_parts(&self) -> Option<(&Expr, &Expr)> {
+        let StmtKind::If { cond, body, .. } = &self.kind else {
+            return None;
+        };
+        // A `not` the program wrote has its place in the source.
+        if cond.full_span != (0, 0) {
+            return None;
+        }
+        match (&cond.kind, body.as_slice()) {
+            (
+                ExprKind::Unary(UnOp::Not, test),
+                [
+                    Stmt {
+                        kind: StmtKind::Raise { class, message },
+                        ..
+                    },
+                ],
+            ) if class == "AssertionError" => Some((test, message)),
+            _ => None,
+        }
+    }
+
     /// The blocks of a `try` statement, in the order written; none for any
     /// other statement.
     pub fn try_blocks(&self) -> Vec<&Vec<Stmt>> {

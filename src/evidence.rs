@@ -125,6 +125,12 @@ impl Counter {
                 self.walk_expr(obj);
                 self.walk_expr(value);
             }
+            // An `assert` is a check, not a branch the student wrote.
+            StmtKind::If { .. } if s.assert_parts().is_some() => {
+                let (test, message) = s.assert_parts().expect("an assert");
+                self.walk_expr(test);
+                self.walk_expr(message);
+            }
             StmtKind::If {
                 cond,
                 body,

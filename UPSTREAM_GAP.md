@@ -48,7 +48,7 @@ and gets its front end from the `ast` module for free.
 | walrus `:=` | |
 | `yield` / generators | generator *expressions* work; generator *functions* do not |
 | ~~`try` / `except` / `finally`, `raise`~~ | LANDED on all surfaces (docs/EXCEPTIONS.md) |
-| `assert` | |
+| ~~`assert`~~ | LANDED on all surfaces: `if not test: raise AssertionError(words)` (docs/EXCEPTIONS.md) |
 | ~~`global`~~ | LANDED on both backends and in the debugger |
 | `nonlocal` | nested defs are lambda-lifted and may only read an enclosing local |
 | ~~`is` / `is not`~~ | LANDED |

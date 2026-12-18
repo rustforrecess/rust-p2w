@@ -400,6 +400,7 @@ impl Builder {
                 }
                 _ => unsupported("this statement"),
             },
+            StmtKind::If { .. } if s.assert_parts().is_some() => unsupported("`assert`"),
             StmtKind::If {
                 cond,
                 body,

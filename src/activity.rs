@@ -261,6 +261,11 @@ impl Builder {
                 let n = self.push(ActivityNode::Action(action_span(s)), s.line);
                 Some((n, n))
             }
+            // An `assert` draws as one step, like the `raise` it may become.
+            StmtKind::If { .. } if s.assert_parts().is_some() => {
+                let n = self.push(ActivityNode::Action(action_span(s)), s.line);
+                Some((n, n))
+            }
             StmtKind::If {
                 cond,
                 body,

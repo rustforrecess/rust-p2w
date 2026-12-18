@@ -448,6 +448,9 @@ impl<'a> Parser<'a> {
         if self.is_keyword("raise") {
             return self.raise_stmt();
         }
+        if self.is_keyword("assert") {
+            return self.assert_stmt();
+        }
         if self.is_keyword("if") {
             return self.if_stmt();
         }
@@ -1008,6 +1011,61 @@ impl<'a> Parser<'a> {
         };
         Ok(Stmt {
             kind: StmtKind::Raise { class, message },
+            line,
+            span: (0, 0),
+        })
+    }
+
+    /// `assert test` and `assert test, message`: what it means, which is
+    /// `if not test: raise AssertionError(message)`. The message is only
+    /// worked out when the test fails, as in CPython. `Stmt::assert_parts`
+    /// tells this `if` from one the program wrote, by the `not` having no
+    /// place in the source.
+    fn assert_stmt(&mut self) -> Result<Stmt> {
+        let line = self.line();
+        self.eat_keyword("assert")?;
+        let test = self.expr(0)?;
+        let message = if matches!(self.peek(), Tok::Comma) {
+            self.advance();
+            Some(self.expr(0)?)
+        } else {
+            None
+        };
+        if message.is_none() && matches!(test.kind, ExprKind::Tuple(_)) {
+            return Err(CompileError::at(
+                line,
+                "this `assert` can never fail: the brackets make the test and its message \
+                 one tuple, and a tuple with something in it counts as true. Write it \
+                 without them, like `assert speed > 0, \"speed must be positive\"`.",
+            )
+            .with_kind(crate::error::ErrorKind::NotSupported));
+        }
+        self.expect(&Tok::Newline, "a new line")?;
+        let made = |kind: ExprKind| Expr {
+            kind,
+            line,
+            span: (0, 0),
+            full_span: (0, 0),
+        };
+        let message = match message {
+            Some(m) => made(ExprKind::Call("str".into(), vec![m])),
+            None => made(ExprKind::Str(String::new())),
+        };
+        let failed = Stmt {
+            kind: StmtKind::Raise {
+                class: "AssertionError".into(),
+                message,
+            },
+            line,
+            span: (0, 0),
+        };
+        Ok(Stmt {
+            kind: StmtKind::If {
+                cond: made(ExprKind::Unary(UnOp::Not, Box::new(test))),
+                body: vec![failed],
+                elifs: Vec::new(),
+                else_body: None,
+            },
             line,
             span: (0, 0),
         })
@@ -3104,7 +3162,7 @@ fn contains_call(e: &Expr) -> bool {
 /// Statement-starting keywords we offer "did you mean" suggestions for.
 const STMT_KEYWORDS: &[&str] = &[
     "if", "elif", "else", "for", "while", "def", "class", "return", "import", "from", "pass",
-    "break", "continue", "del", "global", "raise", "try", "except", "finally",
+    "break", "continue", "del", "global", "raise", "try", "except", "finally", "assert",
 ];
 
 /// What `except:` and `except Exception:` are told.
