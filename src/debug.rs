@@ -2303,12 +2303,10 @@ fn comp_restore(scope: &mut HashMap<String, Value>, saved: Vec<(String, Option<V
 }
 
 /// The items a comprehension's `for` walks. An instance's own `__iter__`
-/// would mean calling into it mid-loop; the step debugger doesn't yet.
+/// is a call: the call-stack mode makes it before coming here, and the
+/// step-over mode has no instances.
 fn comp_items(v: &Value) -> Result<Vec<Value>, String> {
     match v {
-        Value::Object(_) => Err(
-            "a comprehension over an object isn't in the step debugger yet — use Run".to_string(),
-        ),
         Value::Iter(_)
         | Value::List(_)
         | Value::Set(_)
@@ -2492,6 +2490,14 @@ enum Task {
         spec: Rc<CompSpec>,
         ci: usize,
         acc: Rc<std::cell::RefCell<Vec<Value>>>,
+    },
+    /// Pop what an instance's __iter__ returned for `for` clause `ci`; it
+    /// must be an iterator. Then walk it.
+    CompForIterResult {
+        spec: Rc<CompSpec>,
+        ci: usize,
+        acc: Rc<std::cell::RefCell<Vec<Value>>>,
+        owner_type: String,
     },
     /// A live `for` clause: bind item `idx`, then the clauses after it.
     CompForNext {
@@ -3812,7 +3818,38 @@ impl Vm {
             },
             Task::CompFor { spec, ci, acc } => {
                 let v = self.pop_op()?;
+                // An instance's own __iter__ runs as a frame, as in a `for`
+                // statement.
+                if let Value::Object(o) = &v {
+                    let Some((owner, _)) = self.resolve_method(&o.class, "__iter__") else {
+                        return Err(self.not_iterable(&v));
+                    };
+                    self.push_task(Task::CompForIterResult {
+                        spec,
+                        ci,
+                        acc,
+                        owner_type: type_label(&v),
+                    });
+                    return self.call_method_frame(&owner, "__iter__", v.clone(), Vec::new());
+                }
                 let items = Rc::new(comp_items(&v)?);
+                self.push_task(Task::CompForNext {
+                    spec,
+                    ci,
+                    acc,
+                    items,
+                    idx: 0,
+                });
+            }
+            Task::CompForIterResult {
+                spec,
+                ci,
+                acc,
+                owner_type,
+            } => {
+                let r = self.pop_op()?;
+                self.check_iterator(&r, &owner_type)?;
+                let items = Rc::new(comp_items(&r)?);
                 self.push_task(Task::CompForNext {
                     spec,
                     ci,
@@ -7534,6 +7571,18 @@ mod tests {
             assert_eq!(vm_run(src), want, "call-stack mode: {src}");
             assert_eq!(run_to_end(src), want, "step-over mode: {src}");
         }
+    }
+
+    /// A comprehension over an instance calls its `__iter__` as a frame,
+    /// once per time the `for` clause starts, as a `for` statement does.
+    /// Expected output is CPython's.
+    #[test]
+    fn a_comprehension_walks_an_instance_through_its_iter() {
+        let src = "class Route:\n    def __init__(self, stops):\n        self.stops = stops\n\n    def __iter__(self):\n        print(\"asked\")\n        return iter(self.stops)\n\n\nclass Bare:\n    pass\n\n\nclass Wrong:\n    def __iter__(self):\n        return 5\n\n\nr = Route([3, 8, 5])\nprint([s * 2 for s in r if s != 8])\nprint([(a, b) for a in r for b in r if a < b])\nfor bad in [Bare(), Wrong()]:\n    try:\n        print([x for x in bad])\n    except TypeError as e:\n        print(\"TypeError:\", e)\n";
+        assert_eq!(
+            vm_run(src),
+            "asked\n[6, 10]\nasked\nasked\nasked\nasked\n[(3, 8), (3, 5), (5, 8)]\nTypeError: 'Bare' object is not iterable\nTypeError: iter() returned non-iterator of type 'int'\n"
+        );
     }
 
     /// A call inside a comprehension is stepped into, and the comprehension
