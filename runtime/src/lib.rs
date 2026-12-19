@@ -6826,6 +6826,7 @@ mod tests {
 
     #[test]
     fn isinstance_builtin_follows_cpython() {
+        let _g = heap_guard();
         // Kind codes: 1 int, 2 float, 3 str, 4 bool, 5 list, 6 tuple, 7 set, 8 dict.
         let small = p2w_int(3);
         let big = p2w_int(i32::MAX); // a boxed int is still an int
