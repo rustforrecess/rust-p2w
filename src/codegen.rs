@@ -2507,7 +2507,7 @@ fn runtime_helpers(uses_math: bool) -> Vec<Func> {
     b.push_in(2, "(br_if $done (i32.ge_s (local.get $i) (local.get $n)))");
     b.push_in(
         2,
-        "(if (call $py_eq (array.get $ITEMS (struct.get $SET 1 (local.get $s)) (local.get $i)) (local.get $v)) (then (return (local.get $i))))",
+        "(if (call $item_eq (array.get $ITEMS (struct.get $SET 1 (local.get $s)) (local.get $i)) (local.get $v)) (then (return (local.get $i))))",
     );
     b.push_in(2, "(local.set $i (i32.add (local.get $i) (i32.const 1)))");
     b.push_in(2, "(br $next)))");
@@ -2988,7 +2988,7 @@ fn runtime_helpers(uses_math: bool) -> Vec<Func> {
             );
             b.push_in(
                 2,
-                "(br_if $found (call $py_eq (array.get $ITEMS (struct.get $LIST 1 (local.get $ll)) (local.get $idx)) (local.get $v)))",
+                "(br_if $found (call $item_eq (array.get $ITEMS (struct.get $LIST 1 (local.get $ll)) (local.get $idx)) (local.get $v)))",
             );
             b.push_in(
                 2,
@@ -3042,7 +3042,7 @@ fn runtime_helpers(uses_math: bool) -> Vec<Func> {
     b.push_in(2, "(br_if $done (i32.ge_s (local.get $i) (local.get $n)))");
     b.push_in(
         2,
-        "(if (call $py_eq (array.get $ITEMS (struct.get $DICT 1 (local.get $d)) (local.get $i)) (local.get $k))",
+        "(if (call $item_eq (array.get $ITEMS (struct.get $DICT 1 (local.get $d)) (local.get $i)) (local.get $k))",
     );
     b.push_in(3, "(then (return (local.get $i)))");
     b.push_in(2, ")");
@@ -3359,7 +3359,7 @@ fn runtime_helpers(uses_math: bool) -> Vec<Func> {
     b.push_in(2, "(if (i32.lt_s (local.get $j) (i32.const 0))");
     b.push_in(3, "(then (return (i32.const 0)))");
     b.push_in(2, ")");
-    b.push_in(2, "(if (i32.eqz (call $py_eq");
+    b.push_in(2, "(if (i32.eqz (call $item_eq");
     b.push_in(
         4,
         "(array.get $ITEMS (struct.get $DICT 2 (local.get $a)) (local.get $i))",
@@ -3429,7 +3429,7 @@ fn runtime_helpers(uses_math: bool) -> Vec<Func> {
     b.push_in(2, "(br_if $done (i32.ge_s (local.get $i) (local.get $n)))");
     b.push_in(
         2,
-        "(if (call $py_eq (array.get $ITEMS (struct.get $LIST 1 (local.get $l)) (local.get $i)) (local.get $item))",
+        "(if (call $item_eq (array.get $ITEMS (struct.get $LIST 1 (local.get $l)) (local.get $i)) (local.get $item))",
     );
     b.push_in(3, "(then (return (i32.const 1)))");
     b.push_in(2, ")");
@@ -3454,7 +3454,7 @@ fn runtime_helpers(uses_math: bool) -> Vec<Func> {
     b.push_in(2, "(br_if $done (i32.ge_s (local.get $i) (local.get $n)))");
     b.push_in(
         2,
-        "(if (call $py_eq (array.get $ITEMS (struct.get $TUPLE 1 (local.get $l)) (local.get $i)) (local.get $item))",
+        "(if (call $item_eq (array.get $ITEMS (struct.get $TUPLE 1 (local.get $l)) (local.get $i)) (local.get $item))",
     );
     b.push_in(3, "(then (return (i32.const 1)))");
     b.push_in(2, ")");
@@ -4174,7 +4174,7 @@ fn runtime_helpers(uses_math: bool) -> Vec<Func> {
         body: b,
     });
 
-    // $list_eq: element-wise equality (recurses through $py_eq).
+    // $list_eq: element-wise equality (recurses through $item_eq).
     let mut b = Body::new();
     b.push("(local.set $n (struct.get $LIST 0 (local.get $a)))");
     b.push("(if (i32.ne (local.get $n) (struct.get $LIST 0 (local.get $b)))");
@@ -4183,7 +4183,7 @@ fn runtime_helpers(uses_math: bool) -> Vec<Func> {
     b.push("(block $done");
     b.push_in(1, "(loop $next");
     b.push_in(2, "(br_if $done (i32.ge_s (local.get $i) (local.get $n)))");
-    b.push_in(2, "(if (i32.eqz (call $py_eq");
+    b.push_in(2, "(if (i32.eqz (call $item_eq");
     b.push_in(
         4,
         "(array.get $ITEMS (struct.get $LIST 1 (local.get $a)) (local.get $i))",
@@ -4207,7 +4207,7 @@ fn runtime_helpers(uses_math: bool) -> Vec<Func> {
         body: b,
     });
 
-    // $tuple_eq: element-wise equality (recurses through $py_eq), like list_eq.
+    // $tuple_eq: element-wise equality (recurses through $item_eq), like list_eq.
     let mut b = Body::new();
     b.push("(local.set $n (struct.get $TUPLE 0 (local.get $a)))");
     b.push("(if (i32.ne (local.get $n) (struct.get $TUPLE 0 (local.get $b)))");
@@ -4216,7 +4216,7 @@ fn runtime_helpers(uses_math: bool) -> Vec<Func> {
     b.push("(block $done");
     b.push_in(1, "(loop $next");
     b.push_in(2, "(br_if $done (i32.ge_s (local.get $i) (local.get $n)))");
-    b.push_in(2, "(if (i32.eqz (call $py_eq");
+    b.push_in(2, "(if (i32.eqz (call $item_eq");
     b.push_in(
         4,
         "(array.get $ITEMS (struct.get $TUPLE 1 (local.get $a)) (local.get $i))",
@@ -5069,6 +5069,25 @@ fn runtime_helpers(uses_math: bool) -> Vec<Func> {
         body: b,
     });
 
+    // $item_eq: how a container compares one of its items with a value. The
+    // very same object counts as equal without asking its __eq__, as in
+    // CPython; anything else is `==`.
+    let mut b = Body::new();
+    b.push("(if (i32.and (ref.test (ref $OBJECT) (local.get $a)) (ref.test (ref $OBJECT) (local.get $b)))");
+    b.push_in(
+        1,
+        "(then (if (ref.eq (ref.cast (ref $OBJECT) (local.get $a)) (ref.cast (ref $OBJECT) (local.get $b))) (then (return (i32.const 1)))))",
+    );
+    b.push(")");
+    b.push("(call $py_eq (local.get $a) (local.get $b))");
+    fs.push(Func {
+        signature:
+            "(func $item_eq (param $a (ref null any)) (param $b (ref null any)) (result i32)"
+                .into(),
+        locals: vec![],
+        body: b,
+    });
+
     // $range_list: materialize `range(start, end, step)` as a list (the value
     // form; the for-statement and comprehensions use a counted loop instead).
     let mut b = Body::new();
@@ -5716,7 +5735,7 @@ fn runtime_helpers(uses_math: bool) -> Vec<Func> {
         );
         b.push_in(2, "(block $d (loop $l");
         b.push_in(3, "(br_if $d (i32.ge_s (local.get $i) (local.get $n)))");
-        b.push_in(3, format!("(if (call $py_eq (array.get $ITEMS (struct.get {ty} 1 (ref.cast (ref {ty}) (local.get $r))) (local.get $i)) (local.get $v)) (then (local.set $cnt (i32.add (local.get $cnt) (i32.const 1)))))"));
+        b.push_in(3, format!("(if (call $item_eq (array.get $ITEMS (struct.get {ty} 1 (ref.cast (ref {ty}) (local.get $r))) (local.get $i)) (local.get $v)) (then (local.set $cnt (i32.add (local.get $cnt) (i32.const 1)))))"));
         b.push_in(
             3,
             "(local.set $i (i32.add (local.get $i) (i32.const 1))) (br $l)))",
@@ -5750,7 +5769,7 @@ fn runtime_helpers(uses_math: bool) -> Vec<Func> {
         b.push_in(2, "(local.set $i (i32.const 0))");
         b.push_in(2, "(block $d (loop $l");
         b.push_in(3, "(br_if $d (i32.ge_s (local.get $i) (local.get $n)))");
-        b.push_in(3, format!("(if (call $py_eq (array.get $ITEMS (struct.get {ty} 1 (ref.cast (ref {ty}) (local.get $r))) (local.get $i)) (local.get $v)) (then (return (call $box (local.get $i)))))"));
+        b.push_in(3, format!("(if (call $item_eq (array.get $ITEMS (struct.get {ty} 1 (ref.cast (ref {ty}) (local.get $r))) (local.get $i)) (local.get $v)) (then (return (call $box (local.get $i)))))"));
         b.push_in(
             3,
             "(local.set $i (i32.add (local.get $i) (i32.const 1))) (br $l)))",
@@ -12472,9 +12491,10 @@ mod tests {
     fn string_equality_uses_py_eq() {
         let wat = compile("print(\"a\" == \"b\")").unwrap();
         assert!(wat.contains("(call $py_eq"));
-        // In a condition, the boxed-bool round-trip is skipped.
+        // In a condition its truth is tested with no boxed bool between
+        // ($cmp_cond, which ends in $py_eq when neither side is an object).
         let wat = compile("if \"a\" == \"b\":\n    print(1)\n").unwrap();
-        assert!(wat.contains("(if (call $py_eq"));
+        assert!(wat.contains("(if (call $cmp_cond"));
     }
 
     #[test]

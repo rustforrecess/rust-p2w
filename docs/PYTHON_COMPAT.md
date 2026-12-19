@@ -176,7 +176,9 @@ semantics and leak-freedom are oracle-gated). Differences:
   device — CPython's form isn't reproducible anyway).
 - **Operator dunders are dispatched**: `__add__`/`__sub__`/`__mul__`,
   `__eq__` (direct, then reflected, then identity — so `!=`, `in`, and
-  dict-key lookups all use it, and `obj == 5` is `False` like CPython),
+  dict-key lookups all use it, and `obj == 5` is `False` like CPython; a
+  list, tuple, dict or set that meets the very same object again takes it
+  as equal without asking, also like CPython),
   `__lt__`/`__le__`/`__gt__`/`__ge__`, `__len__`, `__getitem__`. A dunder the
   backend doesn't dispatch (e.g. `__setitem__`) is a clean compile error, as
   is a dispatched dunder with the wrong parameter count. No reflected

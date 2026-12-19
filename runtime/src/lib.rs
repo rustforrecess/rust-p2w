@@ -1336,7 +1336,7 @@ fn py_count(recv: Value, v: Value) -> R<Value> {
         let n = coll_len(o);
         let mut cnt = 0i64;
         for i in 0..n {
-            if try_eq(list_get(o, i), v)? == V_TRUE {
+            if value_eq(list_get(o, i), v)? {
                 cnt += 1;
             }
         }
@@ -1353,7 +1353,7 @@ fn py_index_of(recv: Value, v: Value) -> R<Value> {
         let o = recv as usize;
         let n = coll_len(o);
         for i in 0..n {
-            if try_eq(list_get(o, i), v)? == V_TRUE {
+            if value_eq(list_get(o, i), v)? {
                 return Ok(make_int(i as i64));
             }
         }
@@ -2252,8 +2252,9 @@ fn try_ge(a: Value, b: Value) -> R<Value> {
 }
 
 /// `a == b` as a value: an instance's __eq__ answers with whatever it
-/// returns (NumPy's is an array), as in CPython. `in` and dict keys only
-/// need its truth (`value_eq`).
+/// returns (NumPy's is an array), as in CPython. `in`, dict keys and the
+/// items of two containers being compared only need its truth, and skip
+/// the question for the very same object (`value_eq`).
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_eq(a: Value, b: Value) -> Value {
     or_zero(try_eq(a, b))
@@ -2283,10 +2284,14 @@ fn value_eq(a: Value, b: Value) -> R<bool> {
     demote(a);
     demote(b); // packed -> list (see demote)
     // Instances dispatch through the generated __eq__ logic (direct, then
-    // reflected, then identity) — this single hook covers `==`, `!=`, `in`,
-    // and dict-key lookups at once. The generated identity fallback compares
+    // reflected, then identity) — this single hook covers `in`, dict-key
+    // lookups and items inside `==` at once (`==` on two instances
+    // themselves never comes here: see try_eq). The generated identity fallback compares
     // raw values (never calls back here), so this can't recurse.
     if is_obj(a) || is_obj(b) {
+        if a == b {
+            return Ok(true); // the very same object: CPython doesn't ask
+        }
         let r = call_obj_op(OP_EQ, a, b)?;
         let t = p2w_truthy(r);
         p2w_release(r);
