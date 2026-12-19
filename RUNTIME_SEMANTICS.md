@@ -592,6 +592,7 @@ CPython's errors, not nan or a wrapped number: a math function asked for an answ
 | `2 ** 31` | trap | `OverflowError: this calculation went outside the range of whole numbers we can store (-2147483648 to 2147483647)` |
 | `int(inf)` | trap | `OverflowError: cannot convert float infinity to integer` |
 | `round(nan)` | trap | `ValueError: cannot convert float NaN to integer` |
+| `nan compares as False` | value | `False False False False False False True ⏎ inf -inf True` |
 | `int(3e9)` | trap | `OverflowError: this calculation went outside the range of whole numbers we can store (-2147483648 to 2147483647)` |
 | `1 << 31` | trap | `OverflowError: this calculation went outside the range of whole numbers we can store (-2147483648 to 2147483647)` |
 | `1 << -1` | trap | `ValueError: negative shift count` |

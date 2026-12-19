@@ -1336,6 +1336,10 @@ pub fn groups() -> Vec<Group> {
                 p("2 ** 31", "n = 31\nprint(2 ** n)\n"),
                 p("int(inf)", "x = 1e308 * 10\nprint(int(x))\n"),
                 p("round(nan)", "x = 1e308 * 10\nprint(round(x - x))\n"),
+                p(
+                    "nan compares as False",
+                    "inf = 1e308 * 10\nnan = inf - inf\nprint(nan < 1.0, nan > 1.0, nan <= nan, nan >= nan, 1 < nan, nan == nan, nan != nan)\nprint(max(2.0, inf), min(-inf, 0), inf > 1e308)\n",
+                ),
                 p("int(3e9)", "x = 3e9\nprint(int(x))\n"),
                 p("1 << 31", "n = 31\nprint(1 << n)\n"),
                 p("1 << -1", "n = -1\nprint(1 << n)\n"),

@@ -3114,7 +3114,7 @@ fn control_flow_probes_match_in_the_stepper() {
             ran += 1;
         }
     }
-    assert_eq!(ran, 59);
+    assert_eq!(ran, 66);
 }
 
 /// The parser stores parts of `with` and `+=` under names no program can

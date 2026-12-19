@@ -1837,9 +1837,12 @@ fn compare(op: BinOp, l: &Value, r: &Value) -> Result<Value, String> {
         _ => {
             let (x, y) = (as_num(l), as_num(r));
             match (x, y) {
-                (Some(x), Some(y)) => x
-                    .partial_cmp(&y)
-                    .ok_or("can't compare these values (NaN?)")?,
+                // nan is neither less than, greater than nor equal to
+                // anything, so every one of these is False.
+                (Some(x), Some(y)) => match x.partial_cmp(&y) {
+                    Some(ord) => ord,
+                    None => return Ok(Value::Bool(false)),
+                },
                 _ => return Err(expected_number_bin(op, l, r)),
             }
         }
@@ -1855,7 +1858,6 @@ fn compare(op: BinOp, l: &Value, r: &Value) -> Result<Value, String> {
     Ok(Value::Bool(res))
 }
 
-/// `+` — numeric add, string concat, or list concat.
 /// `sum(items, start)`. Floats are added the way CPython adds them (3.12 on):
 /// what each step loses to rounding is kept and put back at the end. The same
 /// steps as `try_sum` in runtime/src/lib.rs, which says more.
@@ -1901,6 +1903,7 @@ fn sum_values(items: &Value, start: &Value) -> Result<Value, String> {
     Ok(acc)
 }
 
+/// `+` — numeric add, string concat, or list concat.
 fn add(l: &Value, r: &Value) -> Result<Value, String> {
     match (l, r) {
         (Value::Str(x), Value::Str(y)) => Ok(Value::Str(format!("{x}{y}"))),
