@@ -318,9 +318,10 @@ fn nested_objects(v: &Value, out: &mut Vec<Value>) {
 /// structural equality for strings/lists/dicts.
 fn py_eq(a: &Value, b: &Value) -> bool {
     match (a, b) {
-        // Instances compare by IDENTITY here (`in`, dict keys, nested
-        // containers); explicit ==/!= sites dispatch __eq__ before reaching
-        // this (see the Bin task).
+        // Instances compare by IDENTITY here. Where a class's own __eq__
+        // decides (==, !=, `in`, index, count, remove), the call-stack mode
+        // calls it before reaching this (see `schedule_eq`); a dict's keys
+        // and a set's items are still matched by identity.
         (Value::Object(x), Value::Object(y)) => Rc::ptr_eq(x, y),
         (Value::Str(x), Value::Str(y)) => x == y,
         (Value::None, Value::None) => true,
@@ -1316,10 +1317,33 @@ impl Stepper {
             )));
         }
         // `sorted(seq, reverse=<bool>)` — the one builtin that takes a keyword.
-        if let Some((seq_e, rev_e)) = sorted_reverse_args(name, args) {
-            let seq = Self::eval_in(funcs, scope, out, seq_e)?;
-            let rev = Self::eval_in(funcs, scope, out, rev_e)?.truthy();
-            return sorted_values(&seq, rev);
+        if let Some(call) = sorted_keywords(name, args) {
+            let seq = Self::eval_in(funcs, scope, out, call.seq)?;
+            let rev = match call.reverse {
+                Some(e) => Self::eval_in(funcs, scope, out, e)?.truthy(),
+                None => false,
+            };
+            let Some(key) = call.key else {
+                return sorted_values(&seq, rev);
+            };
+            // key(item) for each item, as an ordinary call.
+            let item = Expr {
+                kind: ExprKind::Name(SORT_ITEM.to_string()),
+                ..call.seq.clone()
+            };
+            let key_call = Expr {
+                kind: ExprKind::Call(key.to_string(), vec![item]),
+                ..call.seq.clone()
+            };
+            let items = to_elements(&seq)?;
+            let mut keys = Vec::with_capacity(items.len());
+            for it in &items {
+                scope.insert(SORT_ITEM.to_string(), it.clone());
+                let k = Self::eval_in(funcs, scope, out, &key_call);
+                scope.remove(SORT_ITEM);
+                keys.push(k?);
+            }
+            return sort_by_keys(items, keys, rev);
         }
         let mut vals = Vec::with_capacity(args.len());
         for a in args {
@@ -2475,9 +2499,75 @@ enum After {
     Return(Value),
 }
 
+/// What a walk along a list or tuple, comparing each item with one value,
+/// is for.
+enum EqGoal {
+    /// `v in xs` (`negate`: `v not in xs`).
+    In { negate: bool },
+    /// `xs.index(v)`.
+    Index,
+    /// `xs.count(v)`.
+    Count,
+    /// `xs.remove(v)`, from this list.
+    Remove(Rc<std::cell::RefCell<Vec<Value>>>),
+}
+
+/// The comparisons `a == b` comes down to, in the order CPython makes them:
+/// lists and tuples pair their items up, anything else is one comparison.
+/// `None` is a pair of different lengths, which is unequal on the spot.
+fn eq_steps(a: &Value, b: &Value, out: &mut Vec<Option<(Value, Value)>>) {
+    let mut pair_up = |x: &[Value], y: &[Value]| {
+        if x.len() != y.len() {
+            out.push(None);
+        } else {
+            for (p, q) in x.iter().zip(y) {
+                eq_steps(p, q, out);
+            }
+        }
+    };
+    match (a, b) {
+        (Value::List(x), Value::List(y)) => pair_up(&x.borrow(), &y.borrow()),
+        (Value::Tuple(x), Value::Tuple(y)) => pair_up(x, y),
+        _ => out.push(Some((a.clone(), b.clone()))),
+    }
+}
+
 /// One unit of pending work on a frame's continuation stack. Popped from the
 /// back (top). Expression tasks push their result onto the operand stack.
 enum Task {
+    /// `a == b` where a list or tuple holds an instance with its own
+    /// `__eq__`: when `waiting`, pop one comparison's answer (False ends
+    /// it); then make comparison `idx`. Pushes a bool.
+    EqAll {
+        steps: Rc<Vec<Option<(Value, Value)>>>,
+        idx: usize,
+        waiting: bool,
+    },
+    /// Compare each of `items` with `needle`, `item == needle`, until
+    /// `goal` is settled: when `waiting`, pop the answer for item `idx - 1`.
+    EqSearch {
+        items: Rc<Vec<Value>>,
+        needle: Value,
+        idx: usize,
+        goal: EqGoal,
+        found: i64,
+        waiting: bool,
+    },
+    /// Pop the reverse flag (if the call gave one) then the sequence of
+    /// `sorted(seq, key=...)`.
+    SortedByKey {
+        key: String,
+        has_reverse: bool,
+    },
+    /// Call `key` on each item in turn (when `waiting`, pop the last
+    /// answer), then push the items ordered by those answers.
+    SortKeys {
+        key: String,
+        items: Rc<Vec<Value>>,
+        keys: Vec<Value>,
+        reverse: bool,
+        waiting: bool,
+    },
     /// A comprehension from clause `ci` on, for the names bound so far;
     /// past the last clause, evaluate the element into `acc`.
     CompClause {
@@ -3501,8 +3591,32 @@ impl Vm {
                         !both_none
                     };
                     self.push_op(Value::Bool(is));
-                } else if matches!(l, Value::Object(_)) || matches!(r, Value::Object(_)) {
+                } else if matches!(op, BinOp::In | BinOp::NotIn)
+                    && matches!(r, Value::List(_) | Value::Tuple(_))
+                    && (self.has_own_eq(&l) || self.has_own_eq(&r))
+                {
+                    self.push_task(Task::EqSearch {
+                        items: Rc::new(to_elements(&r)?),
+                        needle: l,
+                        idx: 0,
+                        goal: EqGoal::In {
+                            negate: op == BinOp::NotIn,
+                        },
+                        found: 0,
+                        waiting: false,
+                    });
+                } else if matches!(r, Value::Object(_))
+                    || (matches!(l, Value::Object(_)) && !matches!(op, BinOp::In | BinOp::NotIn))
+                {
+                    // (An instance on the left of `in` is only looked for.)
                     self.bin_dunder(op, l, r)?;
+                } else if matches!(op, BinOp::Eq | BinOp::Ne)
+                    && (self.has_own_eq(&l) || self.has_own_eq(&r))
+                {
+                    if op == BinOp::Ne {
+                        self.push_task(Task::Unary(UnOp::Not));
+                    }
+                    self.schedule_eq(l, r)?;
                 } else {
                     self.push_op(apply_bin(op, &l, &r)?);
                 }
@@ -3570,6 +3684,119 @@ impl Vm {
                 let reverse = self.pop_op()?.truthy();
                 let seq = self.pop_op()?;
                 self.push_op(sorted_values(&seq, reverse)?);
+            }
+            Task::SortedByKey { key, has_reverse } => {
+                let reverse = has_reverse && self.pop_op()?.truthy();
+                let seq = self.pop_op()?;
+                self.push_task(Task::SortKeys {
+                    key,
+                    items: Rc::new(to_elements(&seq)?),
+                    keys: Vec::new(),
+                    reverse,
+                    waiting: false,
+                });
+            }
+            Task::SortKeys {
+                key,
+                items,
+                mut keys,
+                reverse,
+                waiting,
+            } => {
+                if waiting {
+                    keys.push(self.pop_op()?);
+                }
+                match items.get(keys.len()).cloned() {
+                    // key(item) is an ordinary call: a `def` gets a frame.
+                    Some(item) => {
+                        self.push_task(Task::SortKeys {
+                            key: key.clone(),
+                            items,
+                            keys,
+                            reverse,
+                            waiting: true,
+                        });
+                        self.push_op(item);
+                        self.push_task(Task::Call(key, 1));
+                    }
+                    None => self.push_op(sort_by_keys(items.to_vec(), keys, reverse)?),
+                }
+            }
+            Task::EqAll {
+                steps,
+                idx,
+                waiting,
+            } => {
+                if waiting && !self.pop_op()?.truthy() {
+                    self.push_op(Value::Bool(false));
+                    return Ok(());
+                }
+                match steps.get(idx).cloned() {
+                    None => self.push_op(Value::Bool(true)),
+                    Some(None) => self.push_op(Value::Bool(false)),
+                    Some(Some((a, b))) => {
+                        self.push_task(Task::EqAll {
+                            steps,
+                            idx: idx + 1,
+                            waiting: true,
+                        });
+                        self.item_eq(a, b)?;
+                    }
+                }
+            }
+            Task::EqSearch {
+                items,
+                needle,
+                idx,
+                goal,
+                mut found,
+                waiting,
+            } => {
+                if waiting && self.pop_op()?.truthy() {
+                    match &goal {
+                        EqGoal::In { negate } => {
+                            self.push_op(Value::Bool(!negate));
+                            return Ok(());
+                        }
+                        EqGoal::Index => {
+                            self.push_op(Value::Int(idx as i64 - 1));
+                            return Ok(());
+                        }
+                        EqGoal::Remove(list) => {
+                            // An __eq__ may have changed the list meanwhile.
+                            let mut list = list.borrow_mut();
+                            if idx - 1 < list.len() {
+                                list.remove(idx - 1);
+                            }
+                            drop(list);
+                            self.push_op(Value::None);
+                            return Ok(());
+                        }
+                        EqGoal::Count => found += 1,
+                    }
+                }
+                let Some(item) = items.get(idx).cloned() else {
+                    match goal {
+                        EqGoal::In { negate } => self.push_op(Value::Bool(negate)),
+                        EqGoal::Count => self.push_op(Value::Int(found)),
+                        EqGoal::Index => {
+                            return Err(crate::messages::VALUE_NOT_IN_SEQUENCE.text.to_string());
+                        }
+                        EqGoal::Remove(_) => {
+                            return Err(crate::messages::VALUE_LIST_REMOVE.text.to_string());
+                        }
+                    }
+                    return Ok(());
+                };
+                self.push_task(Task::EqSearch {
+                    items,
+                    needle: needle.clone(),
+                    idx: idx + 1,
+                    goal,
+                    found,
+                    waiting: true,
+                });
+                self.schedule_eq(item, needle)?;
             }
             Task::HostCall(module, func, n) => {
                 let mut args = Vec::with_capacity(n);
@@ -4008,6 +4235,9 @@ impl Vm {
                     // A function can call a method on a module variable. A
                     // list, dict or set is shared, so a copy changes it too.
                     let mut recv = self.lookup(&name).ok_or_else(|| self.unbound(&name))?;
+                    if self.eq_method(&recv, &method, &args) {
+                        return Ok(());
+                    }
                     let result = container_method(&mut recv, &method, args)?;
                     self.push_op(result);
                 }
@@ -4215,6 +4445,9 @@ impl Vm {
                     // Not an instance: a literal/temporary receiver (e.g.
                     // `"abc".upper()`, `[3, 1].sort()`) — mutation is
                     // harmless since the value is discarded after.
+                    if self.eq_method(&recv, &method, &args) {
+                        return Ok(());
+                    }
                     let out = container_method(&mut recv, &method, args)?;
                     self.push_op(out);
                     return Ok(());
@@ -4256,6 +4489,12 @@ impl Vm {
                         })?;
                     self.call_method_frame(&owner, &method, recv.clone(), args)?;
                 } else {
+                    let held = o.attrs.borrow().get(&attr).cloned();
+                    if let Some(held) = held
+                        && self.eq_method(&held, &method, &args)
+                    {
+                        return Ok(());
+                    }
                     let mut cell = o.attrs.borrow_mut();
                     let slot = cell.get_mut(&attr).ok_or_else(|| {
                         fill_msg(
@@ -4340,12 +4579,20 @@ impl Vm {
                 self.push_op(Value::Str(e.message().to_string()));
             }
             ExprKind::Call(name, args) => {
-                // `sorted(seq, reverse=<expr>)`: evaluate seq (bottom) then the
-                // reverse flag (top); SortedKw pops both.
-                if let Some((seq_e, rev_e)) = sorted_reverse_args(name, args) {
-                    self.push_task(Task::SortedKw);
-                    self.push_task(Task::Eval(Rc::new(rev_e.clone())));
-                    self.push_task(Task::Eval(Rc::new(seq_e.clone())));
+                // `sorted(seq, reverse=<expr>, key=<name>)`: evaluate seq
+                // (bottom) then the reverse flag (top), if there is one.
+                if let Some(call) = sorted_keywords(name, args) {
+                    self.push_task(match call.key {
+                        Some(key) => Task::SortedByKey {
+                            key: key.to_string(),
+                            has_reverse: call.reverse.is_some(),
+                        },
+                        None => Task::SortedKw,
+                    });
+                    if let Some(rev_e) = call.reverse {
+                        self.push_task(Task::Eval(Rc::new(rev_e.clone())));
+                    }
+                    self.push_task(Task::Eval(Rc::new(call.seq.clone())));
                     return Ok(());
                 }
                 // isinstance's kinds are names resolved now, never evaluated;
@@ -5152,6 +5399,78 @@ impl Vm {
         true
     }
 
+    /// Whether `v` is, or holds, an instance whose class has its own
+    /// `__eq__`: comparing it means calling that method.
+    fn has_own_eq(&self, v: &Value) -> bool {
+        let mut objs = Vec::new();
+        nested_objects(v, &mut objs);
+        objs.iter().any(
+            |x| matches!(x, Value::Object(o) if self.resolve_method(&o.class, "__eq__").is_some()),
+        )
+    }
+
+    /// `a == b` for two values met inside a container: the same instance is
+    /// equal without asking, as in CPython; another instance answers through
+    /// its `__eq__`.
+    fn item_eq(&mut self, a: Value, b: Value) -> Result<(), String> {
+        if let (Value::Object(x), Value::Object(y)) = (&a, &b)
+            && Rc::ptr_eq(x, y)
+        {
+            self.push_op(Value::Bool(true));
+            return Ok(());
+        }
+        if matches!(a, Value::Object(_)) || matches!(b, Value::Object(_)) {
+            return self.bin_dunder(BinOp::Eq, a, b);
+        }
+        self.push_op(Value::Bool(py_eq(&a, &b)));
+        Ok(())
+    }
+
+    /// Push `a == b`, calling each `__eq__` it takes as a frame.
+    fn schedule_eq(&mut self, a: Value, b: Value) -> Result<(), String> {
+        if !self.has_own_eq(&a) && !self.has_own_eq(&b) {
+            self.push_op(Value::Bool(py_eq(&a, &b)));
+            return Ok(());
+        }
+        let mut steps = Vec::new();
+        eq_steps(&a, &b, &mut steps);
+        self.push_task(Task::EqAll {
+            steps: Rc::new(steps),
+            idx: 0,
+            waiting: false,
+        });
+        Ok(())
+    }
+
+    /// `xs.index(v)`, `xs.count(v)` or `xs.remove(v)` where an instance's
+    /// own `__eq__` decides: start the walk and say so (true). Otherwise
+    /// false, and the caller answers it directly.
+    fn eq_method(&mut self, recv: &Value, method: &str, args: &[Value]) -> bool {
+        let [needle] = args else {
+            return false;
+        };
+        let (items, goal) = match (recv, method) {
+            (Value::List(l), "remove") => (l.borrow().clone(), EqGoal::Remove(l.clone())),
+            (Value::List(l), "index") => (l.borrow().clone(), EqGoal::Index),
+            (Value::List(l), "count") => (l.borrow().clone(), EqGoal::Count),
+            (Value::Tuple(t), "index") => (t.clone(), EqGoal::Index),
+            (Value::Tuple(t), "count") => (t.clone(), EqGoal::Count),
+            _ => return false,
+        };
+        if !self.has_own_eq(recv) && !self.has_own_eq(needle) {
+            return false;
+        }
+        self.push_task(Task::EqSearch {
+            items: Rc::new(items),
+            needle: needle.clone(),
+            idx: 0,
+            goal,
+            found: 0,
+            waiting: false,
+        });
+        true
+    }
+
     /// A binary operator with an instance operand: dispatch the dunder.
     /// `==`/`!=` try direct, then reflected, then identity (`!=` negates via
     /// a pre-pushed `not` task, so the method's own result flows through it).
@@ -5771,19 +6090,45 @@ fn check_import(names: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-/// If this call is `sorted(seq, reverse=<expr>)`, return `(seq, reverse-expr)`
-/// so both evaluators can handle the one keyword builtin. Any other keyword
-/// falls through to the normal (unsupported-kwarg) path.
-fn sorted_reverse_args<'a>(name: &str, args: &'a [Expr]) -> Option<(&'a Expr, &'a Expr)> {
-    if name == "sorted"
-        && args.len() == 2
-        && let ExprKind::Kwarg(k, val) = &args[1].kind
-        && k == "reverse"
-    {
-        return Some((&args[0], val));
-    }
-    None
+/// `sorted(seq, reverse=<expr>, key=<name>)`: one keyword or both, in
+/// either order.
+struct SortedCall<'a> {
+    seq: &'a Expr,
+    reverse: Option<&'a Expr>,
+    /// A function's name, as the compiler requires: a `def`, or a builtin.
+    key: Option<&'a str>,
 }
+
+/// This call's parts if it is `sorted` with keywords, so both evaluators can
+/// handle the one keyword builtin. Anything else (another keyword, a `key=`
+/// that isn't a name) falls through to the normal unsupported-keyword path.
+fn sorted_keywords<'a>(name: &str, args: &'a [Expr]) -> Option<SortedCall<'a>> {
+    if name != "sorted" || !(2..=3).contains(&args.len()) {
+        return None;
+    }
+    let mut call = SortedCall {
+        seq: &args[0],
+        reverse: None,
+        key: None,
+    };
+    for a in &args[1..] {
+        match &a.kind {
+            ExprKind::Kwarg(k, v) if k == "reverse" && call.reverse.is_none() => {
+                call.reverse = Some(&**v);
+            }
+            ExprKind::Kwarg(k, v) if k == "key" && call.key.is_none() => match &v.kind {
+                ExprKind::Name(f) => call.key = Some(f.as_str()),
+                _ => return None,
+            },
+            _ => return None,
+        }
+    }
+    Some(call)
+}
+
+/// The name the step-over mode binds each item to while it calls a `key=`
+/// function. No program can spell it.
+const SORT_ITEM: &str = "sorted item";
 
 /// Builtins beyond both debug evaluators' inline core set — numeric reductions,
 /// sorting, and the range/enumerate/zip materializers. Returns `Ok(None)` if
@@ -5965,19 +6310,30 @@ fn min_max_values(args: &[Value], want_min: bool) -> Result<Value, String> {
 }
 
 fn sorted_values(seq: &Value, reverse: bool) -> Result<Value, String> {
-    let mut items = to_elements(seq)?;
+    let items = to_elements(seq)?;
+    let keys = items.clone();
+    sort_by_keys(items, keys, reverse)
+}
+
+/// `items` as a new list, ordered by `keys` (one per item).
+fn sort_by_keys(
+    mut items: Vec<Value>,
+    mut keys: Vec<Value>,
+    reverse: bool,
+) -> Result<Value, String> {
     // Stable insertion sort — same shape as the compiled backends.
-    for i in 1..items.len() {
+    for i in 1..keys.len() {
         let mut j = i;
         while j > 0 {
             let shift = if reverse {
-                py_lt(&items[j - 1], &items[j])?
+                py_lt(&keys[j - 1], &keys[j])?
             } else {
-                py_lt(&items[j], &items[j - 1])?
+                py_lt(&keys[j], &keys[j - 1])?
             };
             if !shift {
                 break;
             }
+            keys.swap(j, j - 1);
             items.swap(j, j - 1);
             j -= 1;
         }
@@ -7583,6 +7939,28 @@ mod tests {
             vm_run(src),
             "asked\n[6, 10]\nasked\nasked\nasked\nasked\n[(3, 8), (3, 5), (5, 8)]\nTypeError: 'Bare' object is not iterable\nTypeError: iter() returned non-iterator of type 'int'\n"
         );
+    }
+
+    /// A class's own `__eq__` decides `in`, `index`, `count`, `remove` and
+    /// `==` of lists and tuples that hold its instances, called as a frame
+    /// in CPython's order (the item on the left, the same instance equal
+    /// without asking); `sorted(key=...)` calls its function the same way.
+    /// Expected output is CPython's.
+    #[test]
+    fn containers_ask_a_class_for_its_eq_and_sorted_calls_its_key() {
+        let src = "class Stop:\n    def __init__(self, name, km):\n        self.name = name\n        self.km = km\n\n    def __eq__(self, other):\n        print(\"compare\", self.name, other.name)\n        return self.name == other.name\n\n    def __repr__(self):\n        return \"Stop(\" + self.name + \")\"\n\n\nclass Plain:\n    pass\n\n\nclass Trip:\n    def __init__(self):\n        self.stops = [Stop(\"dock\", 4), Stop(\"ramp\", 1)]\n\n    def drop(self, name):\n        self.stops.remove(Stop(name, 0))\n        return self.stops.count(Stop(\"ramp\", 0))\n\n\ndef by_km(stop):\n    return stop.km\n\n\ndef name_of(stop):\n    print(\"key\", stop.name)\n    return stop.name\n\n\nroute = [Stop(\"dock\", 4), Stop(\"ramp\", 1), Stop(\"goal\", 9)]\nprint(Stop(\"ramp\", 0) in route)\nprint(Stop(\"pit\", 0) not in route)\nprint(route[2] in route)\nprint(route.index(Stop(\"goal\", 0)))\nprint(route.count(Stop(\"ramp\", 0)))\nprint(Stop(\"a\", 1) in (Stop(\"a\", 2), Stop(\"b\", 3)))\nprint((Stop(\"a\", 1), Stop(\"b\", 1)).index(Stop(\"b\", 0)))\nprint(route == [Stop(\"dock\", 0), Stop(\"ramp\", 0), Stop(\"goal\", 0)])\nprint(route != [Stop(\"dock\", 0), Stop(\"ramp\", 0), Stop(\"x\", 0)])\nprint(route == [Stop(\"dock\", 0), Stop(\"ramp\", 0)])\nprint((Stop(\"a\", 1), 2) == (Stop(\"a\", 5), 2))\nprint((Stop(\"a\", 1), 2) == (Stop(\"a\", 5), 3))\nprint([[Stop(\"a\", 1)], 7] == [[Stop(\"a\", 2)], 7])\nprint([Stop(\"a\", 1)] in [[Stop(\"b\", 1)], [Stop(\"a\", 1)]])\np = Plain()\nprint(p in [Plain(), p], Plain() in [p], [p] == [p], [p] == [Plain()])\nprint(sorted(route, key=by_km))\nprint(sorted(route, key=by_km, reverse=True))\nprint(sorted(route, reverse=True, key=name_of))\nprint(sorted([\"ramp\", \"to\", \"goal\"], key=len), sorted([-3, 1, -2], key=abs, reverse=True))\nroute.remove(Stop(\"ramp\", 0))\nprint(route)\nt = Trip()\nprint(t.drop(\"dock\"), t.stops)\ntry:\n    route.remove(Stop(\"pit\", 0))\nexcept ValueError as e:\n    print(\"ValueError:\", e)\ntry:\n    print(route.index(Stop(\"pit\", 0)))\nexcept ValueError as e:\n    print(\"ValueError\")\n";
+        let want = "compare dock ramp\ncompare ramp ramp\nTrue\ncompare dock pit\ncompare ramp pit\ncompare goal pit\nTrue\ncompare dock goal\ncompare ramp goal\nTrue\ncompare dock goal\ncompare ramp goal\ncompare goal goal\n2\ncompare dock ramp\ncompare ramp ramp\ncompare goal ramp\n1\ncompare a a\nTrue\ncompare a b\ncompare b b\n1\ncompare dock dock\ncompare ramp ramp\ncompare goal goal\nTrue\ncompare dock dock\ncompare ramp ramp\ncompare goal x\nTrue\nFalse\ncompare a a\nTrue\ncompare a a\nFalse\ncompare a a\nTrue\ncompare b a\ncompare a a\nTrue\nTrue False True False\n[Stop(ramp), Stop(dock), Stop(goal)]\n[Stop(goal), Stop(dock), Stop(ramp)]\nkey dock\nkey ramp\nkey goal\n[Stop(ramp), Stop(goal), Stop(dock)]\n['to', 'ramp', 'goal'] [-3, -2, 1]\ncompare dock ramp\ncompare ramp ramp\n[Stop(dock), Stop(goal)]\ncompare dock dock\ncompare ramp ramp\n1 [Stop(ramp)]\ncompare dock pit\ncompare goal pit\nValueError: list.remove(x): x not in list\ncompare dock pit\ncompare goal pit\nValueError\n";
+        assert_eq!(vm_run(src), want);
+    }
+
+    /// `sorted(key=...)` in the step-over mode, which has no classes.
+    #[test]
+    fn sorted_with_a_key_in_step_over_mode() {
+        let src = "def last(word):\n    return word[-1]\nwords = [\"ramp\", \"to\", \"goal\"]\nprint(sorted(words, key=len), sorted(words, key=last, reverse=True))\nprint(sorted([-3, 1, -2], reverse=True, key=abs), words)\n";
+        let want =
+            "['to', 'ramp', 'goal'] ['ramp', 'to', 'goal']\n[-3, -2, 1] ['ramp', 'to', 'goal']\n";
+        assert_eq!(run_to_end(src), want);
+        assert_eq!(vm_run(src), want);
     }
 
     /// A call inside a comprehension is stepped into, and the comprehension

@@ -155,9 +155,12 @@ under the same `DebugAdapter`.
    (true reference semantics).
    An instance nested inside a printed container shows its own `__repr__`
    (since 2026-12-04: each runs as a frame, then the container's text is
-   assembled; it used to show the default `<Dog object>`). Debugger-only
-   narrowing, documented here: `in`/dict-key lookups compare instances by
-   identity rather than `__eq__`. Remaining niceties: writing globals from a function
+   assembled; it used to show the default `<Dog object>`). A class's own
+   `__eq__` also decides `in`, `index`, `count`, `remove` and `==` of lists
+   and tuples that hold its instances (since 2026-12-19: each call is a
+   frame, in CPython's order), and `sorted(key=...)` calls its function the
+   same way. Debugger-only narrowing, documented here: dict-key and set
+   lookups compare instances by identity rather than `__eq__`. Remaining niceties: writing globals from a function
    (`global`), and calling user functions inside a watch expression.
 2. Native LLVM backend — ✅ **exists** (textual-IR emitter + `no_std` RC
    runtime with the Perceus-style reuse tier; cross-compiles/links for RP2350

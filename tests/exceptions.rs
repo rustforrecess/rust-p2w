@@ -19,13 +19,6 @@ use std::path::{Path, PathBuf};
 /// Not in the browser test: its host has no files.
 const NEEDS_FILES: &[&str] = &["./missing_file"];
 
-/// What the step debugger can't run yet: `sorted(key=...)`, which it says, and
-/// `==` of a class inside `list.index`, which it gets wrong.
-const DEBUGGER_GAPS: &[&str] = &[
-    "./containers_after_a_failure",
-    "./errors_from_special_methods",
-];
-
 fn programs(folder: &str) -> Vec<(String, PathBuf, String)> {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/exceptions")
@@ -118,11 +111,7 @@ fn the_step_debugger_runs_them_too() {
                 Some(m) => format!("{out}\n{m}"),
                 None => out,
             };
-            let right = got.trim() == expected(&path).trim();
-            let gap = DEBUGGER_GAPS.contains(&name.as_str());
-            if right && gap {
-                wrong.push(format!("{name}: right now, so no longer a gap"));
-            } else if !right && !gap {
+            if got.trim() != expected(&path).trim() {
                 wrong.push(format!("{name}: {got}"));
             }
         }
