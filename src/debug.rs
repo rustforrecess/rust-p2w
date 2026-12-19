@@ -320,8 +320,9 @@ fn py_eq(a: &Value, b: &Value) -> bool {
     match (a, b) {
         // Instances compare by IDENTITY here. Where a class's own __eq__
         // decides (==, !=, `in`, index, count, remove), the call-stack mode
-        // calls it before reaching this (see `schedule_eq`); a dict's keys
-        // and a set's items are still matched by identity.
+        // calls it before reaching this (see `schedule_eq`), and swaps a
+        // dict key or set item for the equal one already held (see
+        // `Task::Canon`), so identity is enough here.
         (Value::Object(x), Value::Object(y)) => Rc::ptr_eq(x, y),
         (Value::Str(x), Value::Str(y)) => x == y,
         (Value::None, Value::None) => true,
@@ -2510,6 +2511,52 @@ enum EqGoal {
     Count,
     /// `xs.remove(v)`, from this list.
     Remove(Rc<std::cell::RefCell<Vec<Value>>>),
+    /// Where the first equal item is, or -1.
+    Find,
+}
+
+/// Where a `Task::Canon` is with the key it is on.
+enum CanonStage {
+    /// Start the next key.
+    Next,
+    /// Call `__hash__` on each instance in the key (`waiting`: pop the last
+    /// answer), then look for an equal key already held.
+    Hash { waiting: bool },
+    /// Pop where the equal key is.
+    Found,
+}
+
+/// Where a finished `Task::Canon` puts its keys.
+enum CanonThen {
+    /// One key: the operand `depth` below the top.
+    Key { depth: usize },
+    /// The keys of the `n` key-value pairs on top of the operand stack.
+    DictPairs(usize),
+    /// The operand on top becomes a list of the keys.
+    Items,
+    /// A comprehension's collected elements (`dict`: every other one).
+    Acc {
+        acc: Rc<std::cell::RefCell<Vec<Value>>>,
+        dict: bool,
+    },
+}
+
+/// The instances a key is made of: itself, or those inside a tuple.
+fn key_objects(v: &Value, out: &mut Vec<Value>) {
+    match v {
+        Value::Object(_) => out.push(v.clone()),
+        Value::Tuple(items) => items.iter().for_each(|x| key_objects(x, out)),
+        _ => {}
+    }
+}
+
+/// A dict's keys or a set's items.
+fn held_keys(v: &Value) -> Option<Vec<Value>> {
+    match v {
+        Value::Dict(d) => Some(d.borrow().iter().map(|(k, _)| k.clone()).collect()),
+        Value::Set(items) => Some(items.borrow().clone()),
+        _ => None,
+    }
 }
 
 /// The comparisons `a == b` comes down to, in the order CPython makes them:
@@ -2552,6 +2599,20 @@ enum Task {
         goal: EqGoal,
         found: i64,
         waiting: bool,
+    },
+    /// Ask the instances among `new` keys what a dict or set asks, as
+    /// frames: each one's `__hash__` (a class with `__eq__` and no
+    /// `__hash__` has one that raises, see hashing.rs), then `==` against
+    /// the keys already `held`. A key equal to a held one is swapped for
+    /// it, so the task underneath, which matches instances by identity,
+    /// finds it. Then `then` puts the keys back for that task.
+    Canon {
+        new: Rc<Vec<Value>>,
+        held: Vec<Value>,
+        out: Vec<Value>,
+        to_hash: Vec<Value>,
+        stage: CanonStage,
+        then: CanonThen,
     },
     /// Pop the reverse flag (if the call gave one) then the sequence of
     /// `sorted(seq, key=...)`.
@@ -2891,6 +2952,9 @@ pub struct Vm {
     /// The error being raised again: its first line and class, which its text
     /// can't say.
     again: Option<Caught>,
+    /// Set by a finished `Task::Canon` for the one task after it: its keys
+    /// have been asked, so it goes ahead instead of asking again.
+    keys_ready: bool,
 }
 
 impl Vm {
@@ -2931,6 +2995,7 @@ impl Vm {
             open_files: Vec::new(),
             rnd: rnd_seed(42),
             again: None,
+            keys_ready: false,
         };
         vm.settle();
         vm.skip_library();
@@ -3460,6 +3525,7 @@ impl Vm {
                             | "__sub__"
                             | "__mul__"
                             | "__eq__"
+                            | "__hash__"
                             | "__ne__"
                             | "__iter__"
                             | "__next__"
@@ -3570,6 +3636,7 @@ impl Vm {
             return Ok(());
         }
         let task = self.top().work.pop().unwrap();
+        let keys_ready = std::mem::take(&mut self.keys_ready);
         match task {
             Task::Next(stmts, idx) => {
                 // Only reached for an exhausted block (idx >= len); a live one is
@@ -3591,6 +3658,19 @@ impl Vm {
                         !both_none
                     };
                     self.push_op(Value::Bool(is));
+                } else if !keys_ready
+                    && matches!(op, BinOp::In | BinOp::NotIn)
+                    && let Some(held) = held_keys(&r)
+                    && self.keys_ask(std::slice::from_ref(&l), &held)
+                {
+                    let key = l.clone();
+                    self.ask_keys(
+                        Task::Bin(op),
+                        vec![l, r],
+                        vec![key],
+                        held,
+                        CanonThen::Key { depth: 1 },
+                    );
                 } else if matches!(op, BinOp::In | BinOp::NotIn)
                     && matches!(r, Value::List(_) | Value::Tuple(_))
                     && (self.has_own_eq(&l) || self.has_own_eq(&r))
@@ -3722,6 +3802,119 @@ impl Vm {
                     None => self.push_op(sort_by_keys(items.to_vec(), keys, reverse)?),
                 }
             }
+            Task::Canon {
+                new,
+                mut held,
+                mut out,
+                mut to_hash,
+                mut stage,
+                then,
+            } => {
+                while let Some(key) = new.get(out.len()).cloned() {
+                    match stage {
+                        CanonStage::Next => {
+                            key_objects(&key, &mut to_hash);
+                            to_hash.retain(|x| {
+                                matches!(x, Value::Object(o)
+                                    if self.resolve_method(&o.class, crate::hashing::HASH).is_some())
+                            });
+                            to_hash.reverse();
+                            stage = CanonStage::Hash { waiting: false };
+                        }
+                        CanonStage::Hash { waiting } => {
+                            if waiting {
+                                self.pop_op()?;
+                            }
+                            if let Some(obj) = to_hash.pop() {
+                                let Value::Object(o) = &obj else {
+                                    unreachable!("only instances are asked")
+                                };
+                                let (owner, _) = self
+                                    .resolve_method(&o.class, crate::hashing::HASH)
+                                    .ok_or("internal: __hash__ went away")?;
+                                self.push_task(Task::Canon {
+                                    new,
+                                    held,
+                                    out,
+                                    to_hash,
+                                    stage: CanonStage::Hash { waiting: true },
+                                    then,
+                                });
+                                return self.call_method_frame(
+                                    &owner,
+                                    crate::hashing::HASH,
+                                    obj.clone(),
+                                    Vec::new(),
+                                );
+                            }
+                            if self.has_own_eq(&key) || held.iter().any(|h| self.has_own_eq(h)) {
+                                let items = Rc::new(held.clone());
+                                self.push_task(Task::Canon {
+                                    new,
+                                    held,
+                                    out,
+                                    to_hash,
+                                    stage: CanonStage::Found,
+                                    then,
+                                });
+                                self.push_task(Task::EqSearch {
+                                    items,
+                                    needle: key,
+                                    idx: 0,
+                                    goal: EqGoal::Find,
+                                    found: 0,
+                                    waiting: false,
+                                });
+                                return Ok(());
+                            }
+                            match held.iter().find(|h| py_eq(h, &key)) {
+                                Some(h) => out.push(h.clone()),
+                                None => {
+                                    held.push(key.clone());
+                                    out.push(key);
+                                }
+                            }
+                            stage = CanonStage::Next;
+                        }
+                        CanonStage::Found => {
+                            match self.pop_op()? {
+                                Value::Int(i) if i >= 0 => out.push(held[i as usize].clone()),
+                                _ => {
+                                    held.push(key.clone());
+                                    out.push(key);
+                                }
+                            }
+                            stage = CanonStage::Next;
+                        }
+                    }
+                }
+                self.keys_ready = true;
+                match then {
+                    CanonThen::Key { depth } => {
+                        let ops = &mut self.top().operands;
+                        let at = ops.len() - 1 - depth;
+                        ops[at] = out.swap_remove(0);
+                    }
+                    CanonThen::DictPairs(n) => {
+                        let ops = &mut self.top().operands;
+                        let base = ops.len() - 2 * n;
+                        for (i, k) in out.into_iter().enumerate() {
+                            ops[base + 2 * i] = k;
+                        }
+                    }
+                    CanonThen::Items => {
+                        self.pop_op()?;
+                        self.push_op(Value::list(out));
+                    }
+                    CanonThen::Acc { acc, dict } => {
+                        let step = if dict { 2 } else { 1 };
+                        let mut acc = acc.borrow_mut();
+                        for (i, k) in out.into_iter().enumerate() {
+                            acc[i * step] = k;
+                        }
+                    }
+                }
+            }
             Task::EqAll {
                 steps,
                 idx,
@@ -3758,7 +3951,7 @@ impl Vm {
                             self.push_op(Value::Bool(!negate));
                             return Ok(());
                         }
-                        EqGoal::Index => {
+                        EqGoal::Index | EqGoal::Find => {
                             self.push_op(Value::Int(idx as i64 - 1));
                             return Ok(());
                         }
@@ -3779,6 +3972,7 @@ impl Vm {
                     match goal {
                         EqGoal::In { negate } => self.push_op(Value::Bool(negate)),
                         EqGoal::Count => self.push_op(Value::Int(found)),
+                        EqGoal::Find => self.push_op(Value::Int(-1)),
                         EqGoal::Index => {
                             return Err(crate::messages::VALUE_NOT_IN_SEQUENCE.text.to_string());
                         }
@@ -3855,7 +4049,32 @@ impl Vm {
             Task::Pop => {
                 self.pop_op()?;
             }
-            Task::Call(name, argc) => self.do_call(&name, argc)?,
+            Task::Call(name, argc) => {
+                if !keys_ready
+                    && name == "set"
+                    && argc == 1
+                    && !self.funcs.contains_key("set")
+                    && let Some(arg) = self.top().operands.last().cloned()
+                    && !matches!(arg, Value::Object(_))
+                    && let Ok(items) = to_elements(&arg)
+                {
+                    // (An iterator is used up by that, so the list of what
+                    // it gave takes its place either way.)
+                    self.pop_op()?;
+                    self.push_op(Value::list(items.clone()));
+                    if self.keys_ask(&items, &[]) {
+                        self.ask_keys(
+                            Task::Call(name, argc),
+                            Vec::new(),
+                            items,
+                            Vec::new(),
+                            CanonThen::Items,
+                        );
+                        return Ok(());
+                    }
+                }
+                self.do_call(&name, argc)?
+            }
             Task::Raise(class) => {
                 let m = self.pop_op()?;
                 return Err(raised(&class, &m));
@@ -4131,6 +4350,28 @@ impl Vm {
                 acc.borrow_mut().extend(vals);
             }
             Task::CompFinish { spec, acc, saved } => {
+                let step = match spec.kind {
+                    CompKind::List => 0,
+                    CompKind::Set => 1,
+                    CompKind::Dict => 2,
+                };
+                if !keys_ready && step > 0 {
+                    let keys: Vec<Value> = acc.borrow().iter().step_by(step).cloned().collect();
+                    if self.keys_ask(&keys, &[]) {
+                        let then = CanonThen::Acc {
+                            acc: acc.clone(),
+                            dict: step == 2,
+                        };
+                        self.ask_keys(
+                            Task::CompFinish { spec, acc, saved },
+                            Vec::new(),
+                            keys,
+                            Vec::new(),
+                            then,
+                        );
+                        return Ok(());
+                    }
+                }
                 let scope = &mut self.frames.last_mut().expect("a running frame").scope;
                 comp_restore(scope, saved);
                 let built = spec.build(std::mem::take(&mut *acc.borrow_mut()))?;
@@ -4142,6 +4383,17 @@ impl Vm {
                     flat.push(self.pop_op()?);
                 }
                 flat.reverse(); // now [k0, v0, k1, v1, ...]
+                let keys: Vec<Value> = flat.iter().step_by(2).cloned().collect();
+                if !keys_ready && self.keys_ask(&keys, &[]) {
+                    self.ask_keys(
+                        Task::BuildDict(n),
+                        flat,
+                        keys,
+                        Vec::new(),
+                        CanonThen::DictPairs(n),
+                    );
+                    return Ok(());
+                }
                 let mut pairs = Vec::with_capacity(n);
                 let mut i = 0;
                 while i + 1 < flat.len() {
@@ -4153,6 +4405,21 @@ impl Vm {
             Task::IndexGet => {
                 let idx = self.pop_op()?;
                 let obj = self.pop_op()?;
+                if !keys_ready
+                    && let Value::Dict(_) = &obj
+                    && let Some(held) = held_keys(&obj)
+                    && self.keys_ask(std::slice::from_ref(&idx), &held)
+                {
+                    let key = idx.clone();
+                    self.ask_keys(
+                        Task::IndexGet,
+                        vec![obj, idx],
+                        vec![key],
+                        held,
+                        CanonThen::Key { depth: 0 },
+                    );
+                    return Ok(());
+                }
                 if let Value::Object(o) = &obj {
                     let (owner, _) = self
                         .resolve_method(&o.class, "__getitem__")
@@ -4235,6 +4502,17 @@ impl Vm {
                     // A function can call a method on a module variable. A
                     // list, dict or set is shared, so a copy changes it too.
                     let mut recv = self.lookup(&name).ok_or_else(|| self.unbound(&name))?;
+                    if !keys_ready && let Some(held) = self.keyed_method(&recv, &method, &args) {
+                        let key = args[0].clone();
+                        self.ask_keys(
+                            Task::MethodOnName(name, method, argc),
+                            args,
+                            vec![key],
+                            held,
+                            CanonThen::Key { depth: argc - 1 },
+                        );
+                        return Ok(());
+                    }
                     if self.eq_method(&recv, &method, &args) {
                         return Ok(());
                     }
@@ -4349,6 +4627,21 @@ impl Vm {
                 let value = self.pop_op()?;
                 let index = self.pop_op()?;
                 let target = self.pop_op()?;
+                if !keys_ready
+                    && let Value::Dict(_) = &target
+                    && let Some(held) = held_keys(&target)
+                    && self.keys_ask(std::slice::from_ref(&index), &held)
+                {
+                    let key = index.clone();
+                    self.ask_keys(
+                        Task::StoreIndex,
+                        vec![target, index, value],
+                        vec![key],
+                        held,
+                        CanonThen::Key { depth: 1 },
+                    );
+                    return Ok(());
+                }
                 // An instance: its __setitem__ runs as a real frame (step
                 // into it); its None result is discarded.
                 if let Value::Object(o) = &target
@@ -4445,6 +4738,19 @@ impl Vm {
                     // Not an instance: a literal/temporary receiver (e.g.
                     // `"abc".upper()`, `[3, 1].sort()`) — mutation is
                     // harmless since the value is discarded after.
+                    if !keys_ready && let Some(held) = self.keyed_method(&recv, &method, &args) {
+                        let key = args[0].clone();
+                        let mut operands = vec![recv];
+                        operands.extend(args);
+                        self.ask_keys(
+                            Task::CallMethodValue(method, argc),
+                            operands,
+                            vec![key],
+                            held,
+                            CanonThen::Key { depth: argc - 1 },
+                        );
+                        return Ok(());
+                    }
                     if self.eq_method(&recv, &method, &args) {
                         return Ok(());
                     }
@@ -4490,6 +4796,22 @@ impl Vm {
                     self.call_method_frame(&owner, &method, recv.clone(), args)?;
                 } else {
                     let held = o.attrs.borrow().get(&attr).cloned();
+                    if !keys_ready
+                        && let Some(recv) = &held
+                        && let Some(keys) = self.keyed_method(recv, &method, &args)
+                    {
+                        let key = args[0].clone();
+                        let mut operands = vec![basev.clone()];
+                        operands.extend(args);
+                        self.ask_keys(
+                            Task::CallMethodOnAttr(attr, method, argc),
+                            operands,
+                            vec![key],
+                            keys,
+                            CanonThen::Key { depth: argc - 1 },
+                        );
+                        return Ok(());
+                    }
                     if let Some(held) = held
                         && self.eq_method(&held, &method, &args)
                     {
@@ -5407,6 +5729,59 @@ impl Vm {
         objs.iter().any(
             |x| matches!(x, Value::Object(o) if self.resolve_method(&o.class, "__eq__").is_some()),
         )
+    }
+
+    /// Whether using `keys` in a dict or set that holds `held` means asking
+    /// an instance something: a key's `__hash__` or `__eq__`, or a held
+    /// key's `__eq__`.
+    fn keys_ask(&self, keys: &[Value], held: &[Value]) -> bool {
+        let hashes = |k: &Value| {
+            let mut objs = Vec::new();
+            key_objects(k, &mut objs);
+            objs.iter().any(|x| {
+                matches!(x, Value::Object(o)
+                    if self.resolve_method(&o.class, crate::hashing::HASH).is_some())
+            })
+        };
+        keys.iter().any(|k| hashes(k) || self.has_own_eq(k))
+            || (!keys.is_empty() && held.iter().any(|h| self.has_own_eq(h)))
+    }
+
+    /// Put `operands` back and run `again` after the `new` keys are asked.
+    fn ask_keys(
+        &mut self,
+        again: Task,
+        operands: Vec<Value>,
+        new: Vec<Value>,
+        held: Vec<Value>,
+        then: CanonThen,
+    ) {
+        for v in operands {
+            self.push_op(v);
+        }
+        self.push_task(again);
+        self.push_task(Task::Canon {
+            new: Rc::new(new),
+            held,
+            out: Vec::new(),
+            to_hash: Vec::new(),
+            stage: CanonStage::Next,
+            then,
+        });
+    }
+
+    /// The keys `recv` holds, if `recv.method(key, ...)` looks one up and
+    /// that means asking an instance (see `keys_ask`).
+    fn keyed_method(&self, recv: &Value, method: &str, args: &[Value]) -> Option<Vec<Value>> {
+        let key = args.first()?;
+        let keyed = match recv {
+            Value::Dict(_) => matches!(method, "get" | "pop" | "setdefault"),
+            Value::Set(_) => matches!(method, "add" | "remove" | "discard"),
+            _ => false,
+        };
+        let held = held_keys(recv).filter(|_| keyed)?;
+        self.keys_ask(std::slice::from_ref(key), &held)
+            .then_some(held)
     }
 
     /// `a == b` for two values met inside a container: the same instance is
@@ -7169,10 +7544,16 @@ fn container_method(recv: &mut Value, method: &str, args: Vec<Value>) -> Result<
         }
         Value::Dict(pairs) => {
             let mut pairs = pairs.borrow_mut();
-            if let ("pop" | "setdefault", [k, ..]) = (method, args.as_slice()) {
+            if let ("get" | "pop" | "setdefault", [k, ..]) = (method, args.as_slice()) {
                 must_hash(k)?;
             }
             match (method, args.as_slice()) {
+                ("get", [k] | [k, _]) => Ok(pairs
+                    .iter()
+                    .find(|(dk, _)| py_eq(dk, k))
+                    .map(|(_, v)| v.clone())
+                    .or_else(|| args.get(1).cloned())
+                    .unwrap_or(Value::None)),
                 ("pop", [k, default]) => match pairs.iter().position(|(dk, _)| py_eq(dk, k)) {
                     Some(i) => Ok(pairs.remove(i).1),
                     None => Ok(default.clone()),

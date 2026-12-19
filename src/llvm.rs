@@ -588,6 +588,7 @@ const DUNDER_OPS: &[(&str, i32, usize)] = &[
     ("__getitem__", 9, 2),
     ("__truediv__", 10, 2),
     ("__neg__", 11, 1),
+    ("__hash__", 15, 1),
     ("__matmul__", 12, 2),
     ("__ne__", 13, 2),
     ("__pow__", 14, 2),
@@ -1071,7 +1072,9 @@ fn emit_class_glue(classes: &ClassTable, dispatchers: &[(String, usize)]) -> (St
                 0 | 1 | 2 | 10 | 11 | 14 => "badnum",
                 _ => "bad",
             };
-            let miss = if is_eq {
+            let miss = if *code == 15 {
+                "nohash".to_string()
+            } else if is_eq {
                 format!("refl{code}")
             } else if reflected.is_some() {
                 format!("rop{code}")
@@ -1172,6 +1175,8 @@ fn emit_class_glue(classes: &ClassTable, dispatchers: &[(String, usize)]) -> (St
              %net = xor i1 %eqt, true\n  %ne32 = zext i1 %net to i32\n  \
              %neb = call i32 @p2w_bool(i32 %ne32)\n  ret i32 %neb\n",
         );
+        // A class with no __hash__: nothing to ask, any key will do.
+        b.push_str("nohash:\n  %nh = call i32 @p2w_bool(i32 0)\n  ret i32 %nh\n");
         b.push_str("bad:\n  %t = call i32 @p2w_unsupported_operand()\n  ret i32 %t\n}\n");
     }
     defs.push_str(&b);

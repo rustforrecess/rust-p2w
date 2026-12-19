@@ -2463,8 +2463,15 @@ fn runtime_helpers(uses_math: bool) -> Vec<Func> {
     // $must_hash: a dict key or set member can't be something that changes: a
     // list, dict or set, or a tuple holding one. Looking for one is the same
     // TypeError, except a set in a set ($finding 1), which CPython allows.
+    // An instance is asked for its __hash__ when its class has one: a class
+    // with __eq__ and no __hash__ of its own was given one that raises
+    // (hashing.rs).
     let mut b = Body::new();
     b.push("(if (i32.or (ref.test (ref i31) (local.get $v)) (call $is_str (local.get $v))) (then (return)))");
+    b.push(format!(
+        "(if (call $obj_has (local.get $v) {n}) (then (drop (call $obj_call0 (local.get $v) {n})) (return)))",
+        n = str_lit(crate::hashing::HASH)
+    ));
     b.push("(if (ref.test (ref $TUPLE) (local.get $v))");
     b.push_in(1, "(then");
     b.push_in(2, "(local.set $t (ref.cast (ref $TUPLE) (local.get $v)))");

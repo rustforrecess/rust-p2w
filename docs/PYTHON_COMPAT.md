@@ -37,6 +37,17 @@ Differences:
   **tuple** is allowed (tuples are immutable). We don't yet check a tuple's
   *contents*, so `{(1, [2])}` is accepted here though CPython rejects it — a minor
   leniency.
+- **An object as a dict key or set member follows Python's rule.** A class
+  that defines `__eq__` and no `__hash__` of its own can't be one
+  (`TypeError: unhashable type: 'Reading'`), even if a parent class has a
+  `__hash__`; a class with both, or with neither, can. `__hash__` is called
+  when the object is used as a key, and that is all it is for: with no hash
+  table behind a dict (see above), the key is then found by `==` against each
+  key already there. So two things differ from CPython. How many times
+  `__hash__` runs isn't CPython's count. And `__eq__` may be asked about a
+  key CPython would have skipped because the hashes differ: an `__eq__` that
+  only works on its own class (`other.number`) fails when the same dict also
+  holds a different kind of key.
 - **Set methods take a set argument.** `.add()`, `.remove()`, `.discard()`,
   `.pop()`, `.clear()`, `.copy()`, `.union()`, `.intersection()`, `.difference()`,
   `.symmetric_difference()`, `.issubset()`, `.issuperset()` all work; the

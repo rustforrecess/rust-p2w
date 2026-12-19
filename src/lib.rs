@@ -45,6 +45,7 @@ pub mod every_input;
 mod evidence;
 mod floatfmt;
 mod fnval;
+mod hashing;
 mod hoist;
 mod hostmod;
 mod lexer;

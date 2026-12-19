@@ -1,0 +1,18 @@
+True False
+dock
+2 ramp
+2 True False
+2
+True False
+tag is a key: 1
+marker is a key: 1
+reading TypeError: unhashable type: 'Reading'
+wide tag is a key: 1
+loose tag TypeError: unhashable type: 'LooseTag'
+fixed tag is a key: 1
+pair with a reading TypeError: unhashable type: 'Reading'
+TypeError: unhashable type: 'Reading'
+TypeError: unhashable type: 'Reading'
+True True
+
+TypeError: unhashable type: 'Reading'

@@ -159,8 +159,13 @@ under the same `DebugAdapter`.
    `__eq__` also decides `in`, `index`, `count`, `remove` and `==` of lists
    and tuples that hold its instances (since 2026-12-19: each call is a
    frame, in CPython's order), and `sorted(key=...)` calls its function the
-   same way. Debugger-only narrowing, documented here: dict-key and set
-   lookups compare instances by identity rather than `__eq__`. Remaining niceties: writing globals from a function
+   same way. An instance used as a dict key or set member is asked for its
+   `__hash__` and then compared with `==` against the keys already there,
+   each as a frame (`Task::Canon`), for `in`, `d[k]`, `d[k] = v`, `get`,
+   `pop`, `setdefault`, `add`, `remove`, `discard`, `set(...)`, dict and set
+   displays and comprehensions. Debugger-only narrowing, documented here:
+   set algebra (`|`, `&`, `-`, `^`, `<=`), `==` between two dicts or two
+   sets, and `update` still match instances by identity. Remaining niceties: writing globals from a function
    (`global`), and calling user functions inside a watch expression.
 2. Native LLVM backend — ✅ **exists** (textual-IR emitter + `no_std` RC
    runtime with the Perceus-style reuse tier; cross-compiles/links for RP2350

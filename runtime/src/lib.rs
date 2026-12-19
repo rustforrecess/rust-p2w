@@ -2602,12 +2602,17 @@ fn dict_val(o: usize, i: usize) -> Value {
 }
 /// A dict key or set member can't be something that changes: a list, dict or
 /// set, or a tuple holding one. Looking for one is the same TypeError, except
-/// a set in a set (`finding_in_set`), which CPython allows.
+/// a set in a set (`finding_in_set`), which CPython allows. An instance is
+/// asked for its `__hash__` when its class has one: a class with `__eq__` and
+/// no `__hash__` of its own was given one that raises (src/hashing.rs).
 fn must_hash(v: Value, finding_in_set: bool) -> R<()> {
     if !is_heap(v) {
         return Ok(());
     }
     match obj_tag(v) {
+        T_OBJECT => {
+            let _hash = Held(call_obj_op(OP_HASH, v, V_NONE)?);
+        }
         T_SET if finding_in_set => {}
         T_LIST | T_DICT | T_SET | T_IARRAY | T_FARRAY => {
             return Err(raise_type(&messages::TYPE_UNHASHABLE, type_label(v)));
@@ -3013,6 +3018,7 @@ const OP_NEG: i32 = 11;
 const OP_MATMUL: i32 = 12;
 const OP_NE: i32 = 13;
 const OP_POW: i32 = 14;
+const OP_HASH: i32 = 15;
 
 /// A fresh instance of class `class_id` with `slots` value slots and
 /// `floats` float fields, all unset. Layout:
