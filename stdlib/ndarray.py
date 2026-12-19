@@ -255,7 +255,27 @@ def _apply(x, y, op):
         return x * y
     if op == "/":
         return x / y
+    if op == "max":
+        return _larger(x, y)
+    if op == "min":
+        return _smaller(x, y)
     return _power(x, y)
+
+
+# The larger and the smaller of two numbers, as NumPy picks them: nan if
+# either is nan, and the second when they are equal (so 0.0 and -0.0 give
+# whichever came second).
+
+def _larger(x, y):
+    if x != x:
+        return x
+    return x if x > y else y
+
+
+def _smaller(x, y):
+    if x != x:
+        return x
+    return x if x < y else y
 
 
 # NumPy answers nan or inf where Python's own math raises an error, so the
@@ -289,6 +309,8 @@ def _binary(a, b, op):
     kind = "i"
     if op == "/" or _kind_of(a) == "f" or _kind_of(b) == "f":
         kind = "f"
+    elif (op == "max" or op == "min") and _kind_of(a) == "b" and _kind_of(b) == "b":
+        kind = "b"
     shape = (0,)
     xs = []
     ys = []
@@ -488,6 +510,43 @@ def abs(a):
     for v in a._values():
         out.append(v if v >= 0 else -v)
     return _new(out, a.shape, a.kind)
+
+
+def _pick(a, b, op):
+    if isinstance(a, ndarray) or isinstance(b, ndarray):
+        return _binary(a, b, op)
+    v = _apply(a, b, op)
+    if isinstance(a, float) or isinstance(b, float):
+        return float(v)
+    return v
+
+
+def maximum(a, b):
+    # The larger of each pair of items, or of each item and one number.
+    return _pick(a, b, "max")
+
+
+def minimum(a, b):
+    return _pick(a, b, "min")
+
+
+def _flat(a):
+    if isinstance(a, ndarray):
+        return a._values()
+    return [a]
+
+
+def outer(a, b):
+    # A table: every item of a times every item of b, one row for each
+    # item of a. A matrix is read row by row first, as NumPy does.
+    kind = "f" if _kind_of(a) == "f" or _kind_of(b) == "f" else "i"
+    xs = _flat(a)
+    ys = _flat(b)
+    out = []
+    for x in xs:
+        for y in ys:
+            out.append(_store(x * y, kind))
+    return _new(out, (len(xs), len(ys)), kind)
 
 
 pi = math.pi
