@@ -2534,6 +2534,11 @@ enum CanonThen {
     DictPairs(usize),
     /// The operand on top becomes a list of the keys.
     Items,
+    /// The operand `depth` below the top, a whole set, dict, list or tuple
+    /// of keys, becomes one holding these keys: a dict keeps its values,
+    /// the others become a set. `hashed`: the keys came out of a set or
+    /// dict, which doesn't ask for their hashes again.
+    Whole { depth: usize, hashed: bool },
     /// A comprehension's collected elements (`dict`: every other one).
     Acc {
         acc: Rc<std::cell::RefCell<Vec<Value>>>,
@@ -2560,7 +2565,8 @@ fn held_keys(v: &Value) -> Option<Vec<Value>> {
 }
 
 /// The comparisons `a == b` comes down to, in the order CPython makes them:
-/// lists and tuples pair their items up, anything else is one comparison.
+/// lists and tuples pair their items up, dicts the values under each key,
+/// anything else is one comparison.
 /// `None` is a pair of different lengths, which is unequal on the spot.
 fn eq_steps(a: &Value, b: &Value, out: &mut Vec<Option<(Value, Value)>>) {
     let mut pair_up = |x: &[Value], y: &[Value]| {
@@ -2575,6 +2581,20 @@ fn eq_steps(a: &Value, b: &Value, out: &mut Vec<Option<(Value, Value)>>) {
     match (a, b) {
         (Value::List(x), Value::List(y)) => pair_up(&x.borrow(), &y.borrow()),
         (Value::Tuple(x), Value::Tuple(y)) => pair_up(x, y),
+        // (Keys that are instances were matched up before this: `whole_keys`.)
+        (Value::Dict(x), Value::Dict(y)) => {
+            let (x, y) = (x.borrow(), y.borrow());
+            if x.len() != y.len() {
+                out.push(None);
+                return;
+            }
+            for (k, v) in x.iter() {
+                match y.iter().find(|(yk, _)| py_eq(yk, k)) {
+                    Some((_, w)) => eq_steps(v, w, out),
+                    None => out.push(None),
+                }
+            }
+        }
         _ => out.push(Some((a.clone(), b.clone()))),
     }
 }
@@ -3671,6 +3691,23 @@ impl Vm {
                         held,
                         CanonThen::Key { depth: 1 },
                     );
+                } else if !keys_ready
+                    && matches!(
+                        op.base(),
+                        BinOp::BitOr
+                            | BinOp::BitAnd
+                            | BinOp::BitXor
+                            | BinOp::Sub
+                            | BinOp::Eq
+                            | BinOp::Ne
+                    )
+                    && matches!(
+                        (&l, &r),
+                        (Value::Set(_), Value::Set(_)) | (Value::Dict(_), Value::Dict(_))
+                    )
+                    && let Some((new, held, then)) = self.whole_keys(&l, &r, 0)
+                {
+                    self.ask_keys(Task::Bin(op), vec![l, r], new, held, then);
                 } else if matches!(op, BinOp::In | BinOp::NotIn)
                     && matches!(r, Value::List(_) | Value::Tuple(_))
                     && (self.has_own_eq(&l) || self.has_own_eq(&r))
@@ -3813,7 +3850,9 @@ impl Vm {
                 while let Some(key) = new.get(out.len()).cloned() {
                     match stage {
                         CanonStage::Next => {
-                            key_objects(&key, &mut to_hash);
+                            if !matches!(then, CanonThen::Whole { hashed: true, .. }) {
+                                key_objects(&key, &mut to_hash);
+                            }
                             to_hash.retain(|x| {
                                 matches!(x, Value::Object(o)
                                     if self.resolve_method(&o.class, crate::hashing::HASH).is_some())
@@ -3905,6 +3944,30 @@ impl Vm {
                     CanonThen::Items => {
                         self.pop_op()?;
                         self.push_op(Value::list(out));
+                    }
+                    CanonThen::Whole { depth, .. } => {
+                        let ops = &mut self.top().operands;
+                        let at = ops.len() - 1 - depth;
+                        let whole = match &ops[at] {
+                            Value::Dict(d) => {
+                                let values = d
+                                    .borrow()
+                                    .iter()
+                                    .map(|(_, v)| v.clone())
+                                    .collect::<Vec<_>>();
+                                Value::dict(out.into_iter().zip(values).collect())
+                            }
+                            _ => {
+                                let mut keys: Vec<Value> = Vec::new();
+                                for k in out {
+                                    if !keys.iter().any(|y| py_eq(y, &k)) {
+                                        keys.push(k);
+                                    }
+                                }
+                                Value::set(keys)
+                            }
+                        };
+                        ops[at] = whole;
                     }
                     CanonThen::Acc { acc, dict } => {
                         let step = if dict { 2 } else { 1 };
@@ -4502,14 +4565,15 @@ impl Vm {
                     // A function can call a method on a module variable. A
                     // list, dict or set is shared, so a copy changes it too.
                     let mut recv = self.lookup(&name).ok_or_else(|| self.unbound(&name))?;
-                    if !keys_ready && let Some(held) = self.keyed_method(&recv, &method, &args) {
-                        let key = args[0].clone();
+                    if !keys_ready
+                        && let Some((new, held, then)) = self.keyed_method(&recv, &method, &args)
+                    {
                         self.ask_keys(
                             Task::MethodOnName(name, method, argc),
                             args,
-                            vec![key],
+                            new,
                             held,
-                            CanonThen::Key { depth: argc - 1 },
+                            then,
                         );
                         return Ok(());
                     }
@@ -4738,16 +4802,17 @@ impl Vm {
                     // Not an instance: a literal/temporary receiver (e.g.
                     // `"abc".upper()`, `[3, 1].sort()`) — mutation is
                     // harmless since the value is discarded after.
-                    if !keys_ready && let Some(held) = self.keyed_method(&recv, &method, &args) {
-                        let key = args[0].clone();
+                    if !keys_ready
+                        && let Some((new, held, then)) = self.keyed_method(&recv, &method, &args)
+                    {
                         let mut operands = vec![recv];
                         operands.extend(args);
                         self.ask_keys(
                             Task::CallMethodValue(method, argc),
                             operands,
-                            vec![key],
+                            new,
                             held,
-                            CanonThen::Key { depth: argc - 1 },
+                            then,
                         );
                         return Ok(());
                     }
@@ -4798,17 +4863,16 @@ impl Vm {
                     let held = o.attrs.borrow().get(&attr).cloned();
                     if !keys_ready
                         && let Some(recv) = &held
-                        && let Some(keys) = self.keyed_method(recv, &method, &args)
+                        && let Some((new, keys, then)) = self.keyed_method(recv, &method, &args)
                     {
-                        let key = args[0].clone();
                         let mut operands = vec![basev.clone()];
                         operands.extend(args);
                         self.ask_keys(
                             Task::CallMethodOnAttr(attr, method, argc),
                             operands,
-                            vec![key],
+                            new,
                             keys,
-                            CanonThen::Key { depth: argc - 1 },
+                            then,
                         );
                         return Ok(());
                     }
@@ -5770,18 +5834,65 @@ impl Vm {
         });
     }
 
-    /// The keys `recv` holds, if `recv.method(key, ...)` looks one up and
-    /// that means asking an instance (see `keys_ask`).
-    fn keyed_method(&self, recv: &Value, method: &str, args: &[Value]) -> Option<Vec<Value>> {
+    /// For `recv.method(key, ...)` that looks a key up, or
+    /// `recv.method(other)` that takes a whole set or dict, when that means
+    /// asking an instance (see `keys_ask`): the keys to ask, the keys
+    /// `recv` holds, and where the asked keys go.
+    fn keyed_method(
+        &self,
+        recv: &Value,
+        method: &str,
+        args: &[Value],
+    ) -> Option<(Vec<Value>, Vec<Value>, CanonThen)> {
         let key = args.first()?;
-        let keyed = match recv {
-            Value::Dict(_) => matches!(method, "get" | "pop" | "setdefault"),
-            Value::Set(_) => matches!(method, "add" | "remove" | "discard"),
-            _ => false,
+        let (keyed, whole) = match recv {
+            Value::Dict(_) => (
+                matches!(method, "get" | "pop" | "setdefault"),
+                method == "update",
+            ),
+            Value::Set(_) => (
+                matches!(method, "add" | "remove" | "discard"),
+                matches!(
+                    method,
+                    "union"
+                        | "intersection"
+                        | "difference"
+                        | "symmetric_difference"
+                        | "issubset"
+                        | "issuperset"
+                ),
+            ),
+            _ => (false, false),
         };
+        if whole && args.len() == 1 {
+            return self.whole_keys(recv, key, 0);
+        }
         let held = held_keys(recv).filter(|_| keyed)?;
+        let depth = args.len() - 1;
         self.keys_ask(std::slice::from_ref(key), &held)
-            .then_some(held)
+            .then(|| (vec![key.clone()], held, CanonThen::Key { depth }))
+    }
+
+    /// For a set or dict `recv` combined or compared with a whole `other`
+    /// (the operand `depth` below the top), when that means asking an
+    /// instance: `other`'s keys, `recv`'s, and where the asked keys go. A
+    /// set also takes a list or tuple of items, which are hashed first.
+    fn whole_keys(
+        &self,
+        recv: &Value,
+        other: &Value,
+        depth: usize,
+    ) -> Option<(Vec<Value>, Vec<Value>, CanonThen)> {
+        let held = held_keys(recv)?;
+        let (new, hashed) = match (recv, other) {
+            (Value::Set(_), Value::Set(_)) | (Value::Dict(_), Value::Dict(_)) => {
+                (held_keys(other)?, true)
+            }
+            (Value::Set(_), Value::List(_) | Value::Tuple(_)) => (to_elements(other).ok()?, false),
+            _ => return None,
+        };
+        self.keys_ask(&new, &held)
+            .then_some((new, held, CanonThen::Whole { depth, hashed }))
     }
 
     /// `a == b` for two values met inside a container: the same instance is

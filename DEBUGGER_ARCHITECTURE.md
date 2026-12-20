@@ -163,9 +163,11 @@ under the same `DebugAdapter`.
    `__hash__` and then compared with `==` against the keys already there,
    each as a frame (`Task::Canon`), for `in`, `d[k]`, `d[k] = v`, `get`,
    `pop`, `setdefault`, `add`, `remove`, `discard`, `set(...)`, dict and set
-   displays and comprehensions. Debugger-only narrowing, documented here:
-   set algebra (`|`, `&`, `-`, `^`, `<=`), `==` between two dicts or two
-   sets, and `update` still match instances by identity. Remaining niceties: writing globals from a function
+   displays and comprehensions. Two whole sets or dicts are matched up the
+   same way before the operation runs: `|`, `&`, `-`, `^` and their
+   in-place forms, `==` and `!=`, the set methods (`union`, `issubset`,
+   ...) and `dict.update`; keys that come out of a set or dict are not
+   asked for their hash again. Remaining niceties: writing globals from a function
    (`global`), and calling user functions inside a watch expression.
 2. Native LLVM backend — ✅ **exists** (textual-IR emitter + `no_std` RC
    runtime with the Perceus-style reuse tier; cross-compiles/links for RP2350
