@@ -1,0 +1,4 @@
+inner finally
+outer finally
+caught first
+caught 'second'

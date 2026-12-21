@@ -169,6 +169,76 @@ const TABLE: &[Kid] = &[
         "Check what's in the text.",
     ),
     kid(
+        &msg::MATH_DOMAIN,
+        "That number has no answer in this calculation, like the square root of a negative number.",
+        "Check the number first, like `if x >= 0:`.",
+    ),
+    kid(
+        &msg::MATH_RANGE,
+        "The answer is too big for the computer to store.",
+        "Use smaller numbers.",
+    ),
+    kid(
+        &msg::INT_FROM_INFINITY,
+        "This number is infinity, so it can't become a whole number.",
+        "Find out where the number got too big.",
+    ),
+    kid(
+        &msg::INT_FROM_NAN,
+        "This value is nan (\"not a number\"), so it can't become a whole number.",
+        "Find out which calculation gave nan.",
+    ),
+    kid(
+        &msg::SHIFT_NEGATIVE,
+        "You can't shift by a negative amount.",
+        "Use >> to go the other way.",
+    ),
+    kid(
+        &msg::POW_COMPLEX,
+        "A negative number to a fractional power gives a complex number, which isn't supported here.",
+        "Check that the number isn't negative first.",
+    ),
+    kid(
+        &msg::VALUE_EMPTY_SEPARATOR,
+        "split() needs something to split on, and this text is empty.",
+        "Use split() with nothing inside to split on spaces, or list(text) for the letters.",
+    ),
+    kid(
+        &msg::TYPE_JOIN_ITEM,
+        "join() puts pieces of text together, but item {index} is a '{type}'.",
+        "Turn each item into text first, like `[str(x) for x in items]`.",
+    ),
+    kid(
+        &msg::TYPE_NOT_AN_INTEGER,
+        "This needs a whole number, but it got a '{type}'.",
+        "Use a whole number, or int(...) to make one.",
+    ),
+    kid(
+        &msg::TYPE_OPERANDS,
+        "This operator doesn't work on these two values.",
+        "Check what kind of value is on each side.",
+    ),
+    kid(
+        &msg::TYPE_FILE_TEXT,
+        "{what} must be text, but this is a '{type}'.",
+        "Use text, or str(...) to make some.",
+    ),
+    kid(
+        &msg::TYPE_UPDATE_PAIRS,
+        "update() needs another dict here.",
+        "Put the new items in a dict first, or set them one at a time, like `d[key] = value`.",
+    ),
+    kid(
+        &msg::TYPE_SET_ONE_ARGUMENT,
+        "A set method takes one set at a time here.",
+        "Join sets with the operators, like `a | b | c`, or call the method once for each.",
+    ),
+    kid(
+        &msg::INPUT_END,
+        "Your program asked for input, but there was nothing left to read.",
+        "Give it one line of input for each input() it runs.",
+    ),
+    kid(
         &msg::VALUE_LIST_REMOVE,
         "You asked to remove something that isn't in the list.",
         "Check with `in` first, like `if x in items:`.",
@@ -266,7 +336,10 @@ const TABLE: &[Kid] = &[
 ];
 
 /// Match `line` against a `{slot}` template, returning each slot's value.
-fn match_template<'a>(template: &'a str, line: &'a str) -> Option<Vec<(&'a str, &'a str)>> {
+pub(crate) fn match_template<'a>(
+    template: &'a str,
+    line: &'a str,
+) -> Option<Vec<(&'a str, &'a str)>> {
     let mut slots = Vec::new();
     let mut rest = line;
     let mut parts = template.split('{');
@@ -339,7 +412,7 @@ mod tests {
 
     #[test]
     fn every_runtime_message_has_a_kid_version() {
-        let declared = include_str!("messages.rs").matches("Msg = m(").count();
+        let declared = msg::ALL.len();
         assert_eq!(TABLE.len(), declared);
         let keys: std::collections::HashSet<_> = TABLE.iter().map(|k| k.msg.key).collect();
         assert_eq!(keys.len(), TABLE.len(), "a message is listed twice");

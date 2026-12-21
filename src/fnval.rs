@@ -511,6 +511,11 @@ fn each_clause_mut(clauses: &mut [crate::ast::CompClause], f: &mut impl FnMut(&m
 /// one function's body never silently wanders into another scope.
 fn same_scope_blocks_mut(s: &mut Stmt, f: &mut impl FnMut(&mut Vec<Stmt>)) {
     match &mut s.kind {
+        StmtKind::Try { .. } | StmtKind::TryFinally { .. } => {
+            for b in s.try_blocks_mut() {
+                f(b);
+            }
+        }
         StmtKind::If {
             body,
             elifs,
@@ -540,7 +545,8 @@ mod tests {
     fn run(src: &str) -> Result<Vec<Stmt>, String> {
         let toks = lexer::lex(src).unwrap();
         let stmts = parser::parse(&toks).unwrap();
-        let mut stmts = crate::hoist::hoist_nested_functions(stmts).map_err(|e| e.to_string())?;
+        let mut stmts =
+            crate::hoist::hoist_nested_functions(stmts, src).map_err(|e| e.to_string())?;
         resolve(&mut stmts).map_err(|e| e.to_string())?;
         Ok(stmts)
     }

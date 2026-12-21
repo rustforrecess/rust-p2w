@@ -43,6 +43,11 @@ Results and printed output must equal NumPy's, character for character:
   `sign * exp(sum of log|pivot|)`, NumPy's formula, not a product: that is
   why `det([[1, 2], [3, 4]])` is `-2.0000000000000004` in NumPy.
 - **trapezoid** is `sum(d * (y[1:] + y[:-1]) / 2.0)`, in that order.
+- **maximum** and **minimum** answer nan when either item is nan, and pick
+  the second item when the two are equal, so `0.0` against `-0.0` gives
+  whichever came second. Two bool arrays give a bool array.
+- **outer** reads a matrix row by row first, and gives `a.size` rows of
+  `b.size` columns.
 - **Math functions** (`sqrt`, `sin`, `exp`, `log`, `**` and the rest) are
   correctly rounded on every surface (src/crmath_core.rs, ported from
   CORE-MATH), so they give the true value to the last digit. NumPy's own

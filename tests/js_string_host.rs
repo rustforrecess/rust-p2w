@@ -48,6 +48,7 @@ fn js_string_polyfill_honors_the_contract() {
     let mut config = Config::new();
     config.wasm_gc(true);
     config.wasm_function_references(true);
+    config.wasm_exceptions(true);
     let engine = Engine::new(&config).expect("engine");
     let module = Module::new(&engine, wat::parse_str(WAT).expect("wat")).expect("module");
     let mut store: Store<()> = Store::new(&engine, ());

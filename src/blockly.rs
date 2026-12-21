@@ -400,6 +400,7 @@ impl Builder {
                 }
                 _ => unsupported("this statement"),
             },
+            StmtKind::If { .. } if s.assert_parts().is_some() => unsupported("`assert`"),
             StmtKind::If {
                 cond,
                 body,
@@ -526,6 +527,13 @@ impl Builder {
                     next,
                 ))
             }
+            StmtKind::Def { name, .. } if name.starts_with(crate::parser::DECORATOR_MARK) => {
+                Err(format!(
+                    "line {}: `@{}` (a decorator) has no block yet (edit it in the text pane)",
+                    s.line,
+                    &name[crate::parser::DECORATOR_MARK.len()..]
+                ))
+            }
             StmtKind::Def {
                 name,
                 params,
@@ -592,7 +600,9 @@ impl Builder {
             }
             StmtKind::ClassDef { .. } => unsupported("classes"),
             StmtKind::Global(_) => unsupported("`global` statements"),
-            StmtKind::Raise { .. } => unsupported("`raise`"),
+            StmtKind::Raise { .. } | StmtKind::Reraise => unsupported("`raise`"),
+            StmtKind::TryFinally { .. } if s.with_body().is_some() => unsupported("`with`"),
+            StmtKind::Try { .. } | StmtKind::TryFinally { .. } => unsupported("`try`"),
             StmtKind::Return(value) => {
                 let inputs = match value {
                     Some(e) => input("VALUE", &self.value_block(e)?),

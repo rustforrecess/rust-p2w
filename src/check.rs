@@ -365,6 +365,28 @@ impl Checker {
                     }
                     join_into(env, &outcomes);
                 }
+                StmtKind::Reraise => {}
+                StmtKind::Try {
+                    body,
+                    handlers,
+                    else_body,
+                } => {
+                    let stopped = self.may_stop(body, env, &ret);
+                    self.block(else_body, env, ret.clone());
+                    let mut outcomes = vec![env.clone()];
+                    for h in handlers {
+                        let mut e = stopped.clone();
+                        self.block(&h.body, &mut e, ret.clone());
+                        outcomes.push(e);
+                    }
+                    join_into(env, &outcomes);
+                }
+                StmtKind::TryFinally { body, finally } => {
+                    let mut stopped = self.may_stop(body, env, &ret);
+                    join_into(&mut stopped, std::slice::from_ref(env));
+                    self.block(finally, &mut stopped, ret.clone());
+                    *env = stopped;
+                }
                 StmtKind::While { cond, body } => {
                     self.expr(cond, env);
                     self.loop_body(body, env, &ret);
@@ -559,6 +581,28 @@ impl Checker {
                 fact.ty = fact.ty.clone(); // type kept; existence is a lint's job
             }
         }
+    }
+
+    /// Check a `try` body. Returns what is known if it stopped anywhere
+    /// inside: a name it sets can have any type it had on the way.
+    fn may_stop(
+        &mut self,
+        body: &[Stmt],
+        env: &mut HashMap<String, Fact>,
+        ret: &Option<(Ty, usize, &str)>,
+    ) -> HashMap<String, Fact> {
+        let mut stopped = env.clone();
+        self.block(body, env, ret.clone());
+        let mut set = std::collections::BTreeSet::new();
+        crate::roles::for_each_stmt(body, &mut |s| crate::reuse::vars_assigned(s, &mut set));
+        for name in set {
+            if let Some(f) = stopped.get_mut(&name).or(env.get_mut(&name)) {
+                f.ty = Ty::Dyn;
+                let f = f.clone();
+                stopped.insert(name, f);
+            }
+        }
+        stopped
     }
 
     /// Infer an expression's type. The second value is provenance for the
@@ -935,7 +979,7 @@ impl Checker {
         }
         // Builtins the derivations lean on.
         let ret = match name {
-            "input" => Ty::Str,
+            "input" | crate::parser::ERROR_TEXT => Ty::Str,
             "str" => Ty::Str,
             "int" => Ty::Int,
             "float" | "read_temperature" => Ty::Float,
@@ -969,7 +1013,7 @@ impl Checker {
             "range" => Ty::Dyn,
             "abs" | "round" | "sum" | "min" | "max" => Ty::Dyn,
             "sorted" | "list" => Ty::List(Box::new(Ty::Dyn)),
-            "set" => Ty::Set,
+            "set" | "frozenset" => Ty::Set,
             "tuple" => Ty::Tuple,
             "dict" => Ty::Dict,
             "print" => Ty::NoneT,
@@ -1119,16 +1163,26 @@ fn falls_off_the_end(stmts: &[Stmt]) -> bool {
                 || elifs.iter().any(|(_, b)| falls_off_the_end(b))
                 || falls_off_the_end(else_body)
         }
+        Some(StmtKind::Try {
+            body,
+            handlers,
+            else_body,
+        }) => {
+            handlers.iter().any(|h| falls_off_the_end(&h.body))
+                || (falls_off_the_end(body) && falls_off_the_end(else_body))
+        }
+        Some(StmtKind::TryFinally { body, finally }) => {
+            falls_off_the_end(body) && !finally.iter().any(diverges)
+        }
         _ => true,
     }
 }
 
 /// `while True:` whose body has no `break` bound to it. Any `return` inside
 /// is fine — that path returns a value; the point is only that control never
-/// reaches the statement after the loop. A `raise` diverges too: with no
-/// `try` yet it ends the program, so nothing after it runs.
-fn diverges(s: &Stmt) -> bool {
-    if matches!(s.kind, StmtKind::Raise { .. }) {
+/// reaches the statement after the loop. A `raise` diverges too.
+pub(crate) fn diverges(s: &Stmt) -> bool {
+    if matches!(s.kind, StmtKind::Raise { .. } | StmtKind::Reraise) {
         return true;
     }
     if let StmtKind::While { cond, body } = &s.kind
@@ -1153,6 +1207,9 @@ fn has_own_break(stmts: &[Stmt]) -> bool {
             has_own_break(body)
                 || elifs.iter().any(|(_, b)| has_own_break(b))
                 || else_body.as_deref().is_some_and(has_own_break)
+        }
+        StmtKind::Try { .. } | StmtKind::TryFinally { .. } => {
+            s.try_blocks().into_iter().any(|b| has_own_break(b))
         }
         _ => false,
     })
@@ -1457,7 +1514,7 @@ mod tests {
     fn findings(src: &str) -> Vec<TypeFinding> {
         let toks = crate::lexer::lex(src).expect("lex");
         let stmts = crate::parser::parse(&toks).expect("parse");
-        let stmts = crate::hoist::hoist_nested_functions(stmts).expect("hoist");
+        let stmts = crate::hoist::hoist_nested_functions(stmts, src).expect("hoist");
         type_findings(&stmts)
     }
 

@@ -716,7 +716,20 @@ fn shim_c(exports: &[WitExport], imports: &[&'static str]) -> String {
          extern int p2w_index(int list, int i);\n\
          extern void p2w_release(int v);\n\
          extern int p2w_live(void);\n\
-         int p2w_getc(void) { return -1; } /* components have no stdin */\n\n\
+         int p2w_getc(void) { return -1; } /* components have no stdin */\n\
+         /* An error ends the component with a trap: its host gets the error and\n\
+            can start a new instance. It controls nothing that must be made safe. */\n\
+         void p2w_host_make_safe(void) { }\n\
+         void p2w_host_stopped(void) { __builtin_trap(); }\n\
+         /* nor files: open() finds nothing. The rest link because the runtime\n\
+            closes a file when it is released. */\n\
+         int p2w_host_file_open(const char* n, int nl, const char* m, int ml) {\n\
+           (void)n; (void)nl; (void)m; (void)ml; return -1;\n\
+         }\n\
+         int p2w_host_file_readline(int h) { (void)h; return p2w_str((const unsigned char*)\"\", 0); }\n\
+         int p2w_host_file_read(int h) { (void)h; return p2w_str((const unsigned char*)\"\", 0); }\n\
+         void p2w_host_file_write(int h, const char* t, int n) { (void)h; (void)t; (void)n; }\n\
+         void p2w_host_file_close(int h) { (void)h; }\n\n\
          /* canonical-ABI guest allocator: a bump over a static page, reset per\n\
             export call (lowered params are consumed into p2w values at entry) */\n\
          static unsigned char cabi_buf[65536];\n\
@@ -1010,7 +1023,7 @@ mod tests {
         // at teardown and still keep working (next call re-interns).
         let toks = crate::lexer::lex(GRID).unwrap();
         let stmts = crate::parser::parse(&toks).unwrap();
-        let ir = crate::llvm::emit_llvm_ir(&stmts).expect("emit");
+        let ir = crate::llvm::emit_llvm_ir(&stmts, crate::llvm::Unwind::Tries).expect("emit");
         let dispose = ir
             .split("define void @p2w_dispose()")
             .nth(1)
@@ -1042,7 +1055,7 @@ mod tests {
     fn host_caps_lower_to_shim_symbols_in_the_ir() {
         let toks = crate::lexer::lex(GRID).unwrap();
         let stmts = crate::parser::parse(&toks).unwrap();
-        let ir = crate::llvm::emit_llvm_ir(&stmts).expect("emit");
+        let ir = crate::llvm::emit_llvm_ir(&stmts, crate::llvm::Unwind::Tries).expect("emit");
         // The call is a void call on the shim-resolved symbol…
         assert!(ir.contains("call void @p2w_host_set_text(i32"), "{ir}");
         // …declared in the runtime ABI header.
@@ -1227,7 +1240,7 @@ mod tests {
         // …and the IR calls it as a VALUE (not void).
         let toks = crate::lexer::lex(src).unwrap();
         let stmts = crate::parser::parse(&toks).unwrap();
-        let ir = crate::llvm::emit_llvm_ir(&stmts).expect("emit");
+        let ir = crate::llvm::emit_llvm_ir(&stmts, crate::llvm::Unwind::Tries).expect("emit");
         assert!(ir.contains("call i32 @p2w_host_get_field(i32"), "{ir}");
         // poll_bump's `option` is BORROW-masked (it never escapes), so the
         // shim — the caller — must release the string it built, or one

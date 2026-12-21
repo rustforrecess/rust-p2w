@@ -100,7 +100,7 @@ The kinds are resolved at compile time (a built-in type, a class the program def
 | `isinstance(Wheel(), (int, Tag, Part))` | value | `True` |
 | `isinstance(3, Part)` | value | `False` |
 | `xs: list[int] = [1, 2]; isinstance(xs, list)` | value | `True` |
-| `isinstance(3, Robot)` | compile error | `line 1: isinstance(..., Robot): `Robot` isn't a kind of value. Use a class you wrote, or one of int, float, str, bool, list, tuple, set, dict` |
+| `isinstance(3, Robot)` | compile error | `line 1: isinstance(..., Robot): `Robot` isn't a kind of value. Use a class you wrote, or one of int, float, str, bool, list, tuple, set, dict, frozenset` |
 
 ## float() through __float__
 
@@ -234,7 +234,7 @@ A method's last parameters may have defaults, as in CPython: `Sensor('ir')` fill
 
 ## Trigonometry
 
-sin/cos/tan/asin/acos/atan/atan2/hypot/tanh through the same vendored libm as exp/log (bit-identical on WASM and native); radians/degrees are CPython's own one multiply by pi/180. Robots need these for heading and distance to x/y, the bearing to a target, and latitude/longitude to metres. `from math import pi` binds a float where the import runs, as in CPython. Known gap: outside a function's domain (asin(2.0), log(-1.0)) CPython raises ValueError; p2w returns nan.
+sin/cos/tan/asin/acos/atan/atan2/hypot/tanh, correctly rounded, from the same CORE-MATH port as exp/log (bit-identical on WASM, native and the Stepper); radians/degrees are CPython's own one multiply by pi/180. Robots need these for heading and distance to x/y, the bearing to a target, and latitude/longitude to metres. `from math import pi` binds a float where the import runs, as in CPython. Outside a function's domain see "Numbers with no answer".
 
 | program | where | result |
 |---|---|---|
@@ -315,7 +315,7 @@ CPython's rule, and it means a type system cannot treat `bool` as unrelated to `
 | `'café'.upper()` | value | `CAFé` |
 | `'  a  bb   c  '.split()` | value | `['a', 'bb', 'c']` |
 | `'a,,b,'.split(',')` | value | `['a', '', 'b', '']` |
-| `'xy'.split('')` | value | `['xy']` |
+| `'xy'.split('')` | trap | `ValueError: empty separator` |
 | `', '.join(['a', 'bb', 'c'])` | value | `a, bb, c` |
 | `'-'.join([])` | value | (no output) |
 | `'abcabc'.find('bc')` | value | `1` |
@@ -519,3 +519,125 @@ A function's `global` names are the module's variables: assigning one sets the m
 | `nested` | value | `1 15` |
 | `unpack` | value | `1 2` |
 | `toplevel` | value | `3` |
+
+## Leaving a with
+
+`__exit__` runs once on every way out of the body, after a `return`'s value is worked out, as in CPython (docs/EXCEPTIONS.md, rule 19). The parser places the calls, so both backends agree by construction.
+
+| program | where | result |
+|---|---|---|
+| `break and continue` | value | `in 0 ⏎ body 0 ⏎ out 0 ⏎ in 1 ⏎ out 1 ⏎ in 2 ⏎ out 2 ⏎ end` |
+| `return t(5): the value, then __exit__` | value | `in a ⏎ t 5 ⏎ out a ⏎ 5` |
+| `nested, inner first` | value | `in a ⏎ in b ⏎ out b ⏎ out a ⏎ end ⏎ in a ⏎ in b ⏎ out b ⏎ out a ⏎ r ⏎ in a ⏎ in b ⏎ out b ⏎ between ⏎ out a ⏎ in a ⏎ in b ⏎ ou…` |
+| `a loop inside keeps its own break` | value | `in a ⏎ 0 ⏎ 1 ⏎ body ⏎ out a` |
+| `returns a list[int]` | value | `in a ⏎ out a ⏎ [3] [9, 9]` |
+
+## Augmented assignment works out its target once
+
+`xs[f()] += g()` calls `f` once, before `g`, as in CPython. The parser stores the parts of the target whenever reading them again could differ.
+
+| program | where | result |
+|---|---|---|
+| `xs[t(1)] += t(5)` | value | `t 1 ⏎ t 5 ⏎ [1, 7]` |
+| `b[t(1)][t(0)] += t(10)` | value | `t 1 ⏎ t 0 ⏎ t 10 ⏎ [[1, 2], [13, 4]]` |
+| `c[q.pop()] += 1` | value | `[1, 2] []` |
+| `the right side changes self.i` | value | `[15, 20] 1` |
+| `the right side changes a global index` | value | `[15, 20]` |
+
+## Loop variables
+
+The loop keeps its own counter, so changing the variable doesn't change the loop. Afterwards it holds the last value, or what it held before if the loop never ran, as in CPython.
+
+| program | where | result |
+|---|---|---|
+| `after a loop` | value | `(2, 1)` |
+| `changed in the body` | value | `1 ⏎ 2 ⏎ 3 ⏎ 4 ⏎ 4` |
+| `a loop that never runs` | value | `7` |
+| `a nested loop on the same variable` | value | `2 ⏎ 2` |
+| `reused for text` | value | `0 ⏎ 1 ⏎ b` |
+| `over a list[int]` | value | `9 8` |
+
+## Variables with no value yet
+
+Reading one is a NameError wherever it happens, even when the value is only passed on. The analysis (src/unset.rs) is shared: a variable that could be read too early is checked at each read, and every other one is proved set and costs nothing.
+
+| program | where | result |
+|---|---|---|
+| `set in one branch` | trap | `1 ⏎  ⏎ NameError: a variable was used before it was given a value` |
+| `typed, set in one branch` | trap | `1.5 ⏎  ⏎ NameError: a variable was used before it was given a value` |
+| `a loop variable` | trap | `2 ⏎  ⏎ NameError: a variable was used before it was given a value` |
+| `only passed on` | trap | `1 ⏎  ⏎ NameError: a variable was used before it was given a value` |
+| `only copied` | trap | `5 ⏎  ⏎ NameError: a variable was used before it was given a value` |
+| `added to` | trap | `ab ⏎  ⏎ NameError: a variable was used before it was given a value` |
+| `a global read too early` | trap | `start ⏎  ⏎ NameError: a variable was used before it was given a value` |
+| `a global read too early by a method` | trap | `start ⏎  ⏎ NameError: a variable was used before it was given a value` |
+| `every branch sets it` | value | `one two none` |
+
+## Numbers with no answer
+
+CPython's errors, not nan or a wrapped number: a math function asked for an answer it doesn't have, a float with no whole number, a shift by a negative amount. A whole number past 32 bits is an overflow however it was made. nan and infinity that go in still come out. Float powers are correctly rounded on every surface.
+
+| program | where | result |
+|---|---|---|
+| `float powers, to the last digit` | value | `6.002500000000001 148760548.7272944 0.06799887801851268 ⏎ 171.60999999999999 2.9019986680524635e+23 0.00044482185107275467 ⏎ 96.23610000000001 6.68419567367…` |
+| `0, 1 and -1 to a huge power` | value | `1 -1 1 0` |
+| `inf and nan pass through` | value | `inf 0.0 inf nan inf inf` |
+| `shifts` | value | `1073741824 -2147483648 0 0 -1` |
+| `math.sqrt(-1.0)` | trap | `ValueError: math domain error` |
+| `math.log(0)` | trap | `ValueError: math domain error` |
+| `math.asin(2)` | trap | `ValueError: math domain error` |
+| `math.exp(1000)` | trap | `OverflowError: math range error` |
+| `math.pow(0, -1)` | trap | `ValueError: math domain error` |
+| `0 ** -1` | trap | `ZeroDivisionError: division by zero` |
+| `2 ** 31` | trap | `OverflowError: this calculation went outside the range of whole numbers we can store (-2147483648 to 2147483647)` |
+| `int(inf)` | trap | `OverflowError: cannot convert float infinity to integer` |
+| `round(nan)` | trap | `ValueError: cannot convert float NaN to integer` |
+| `nan compares as False` | value | `False False False False False False True ⏎ inf -inf True` |
+| `int(3e9)` | trap | `OverflowError: this calculation went outside the range of whole numbers we can store (-2147483648 to 2147483647)` |
+| `1 << 31` | trap | `OverflowError: this calculation went outside the range of whole numbers we can store (-2147483648 to 2147483647)` |
+| `1 << -1` | trap | `ValueError: negative shift count` |
+| `(-8.0) ** 0.5` | trap | `ValueError: a negative number to a fractional power is a complex number, which isn't supported here` |
+
+## Keys, and errors that name their class
+
+A dict key or set member can't be a list, a dict, a set, or a tuple holding one, whether storing or looking up. Every runtime error a program can cause starts with CPython's class, on both backends, because `except` will match on it (docs/EXCEPTIONS.md).
+
+| program | where | result |
+|---|---|---|
+| `tuple keys and set lookups` | value | `1 True True False` |
+| `a dict literal, pair by pair` | value | `a ⏎ 1 ⏎ b ⏎ 2 ⏎ a ⏎ 3 ⏎ {'a': 3, 'b': 2} 2` |
+| `d.pop(key, default)` | value | `0 a {2: [5]} ⏎ [5] {} [7]` |
+| `set methods take any iterable` | value | `[1, 2, 3] True True` |
+| `d[[2]] = 1` | trap | `TypeError: unhashable type: 'list'` |
+| `{(1, [2]): 1}` | trap | `TypeError: unhashable type: 'list'` |
+| `[2] in d` | trap | `TypeError: unhashable type: 'list'` |
+| `[2] in a set` | trap | `TypeError: unhashable type: 'list'` |
+| `text.split('')` | trap | `ValueError: empty separator` |
+| `join() of a number` | trap | `TypeError: sequence item 1: expected str instance, int found` |
+| `a method text doesn't have` | trap | `1 ⏎  ⏎ AttributeError: 'str' object has no attribute 'pop'` |
+| `a method with too few arguments` | trap | `TypeError: method called with the wrong number of arguments` |
+| `d.update(5)` | trap | `TypeError: 'int' object is not iterable` |
+
+## repr() and str() ask once
+
+A class's `__repr__` runs once each time its text is wanted, as in CPython. Native used to ask twice, once for the length and once for the text, and wrote past its memory when the second was longer.
+
+| program | where | result |
+|---|---|---|
+| `repr runs once` | value | `asked ⏎ asked ⏎ asked ⏎ [R] RR (RRR, 1) ⏎ asked ⏎ [RRRR]` |
+| `a container's text comes whole` | trap | `asked ⏎ {'a': R} ⏎ x asked ⏎ asked ⏎ [R, (R, 1)] asked ⏎ {1: [R]} y ⏎ before  ⏎ ValueError: no repr` |
+| `repr that grows` | value | `42 1600 ['before'] ['after']` |
+| `str of text is itself` | value | `hi hi! 12 True` |
+
+## sum() of floats
+
+Adding floats one at a time loses a little at each step. `sum()` keeps what was lost and puts it back at the end, as CPython does from 3.12 on, so ten 0.1s come to 1.0. A loop with `+=` still gives 0.9999999999999999, in CPython too.
+
+| program | where | result |
+|---|---|---|
+| `ten tenths` | value | `0.9999999999999999 1.0` |
+| `a big number in the middle` | value | `1.0 7.8` |
+| `ints among the floats` | value | `1.6 3.0 6` |
+| `a place to start` | value | `10.299999999999999 0.6 15 2.5` |
+| `past the largest float` | value | `inf 0.0` |
+| `start must be a number` | trap | `TypeError: expected a number, got 'str'` |

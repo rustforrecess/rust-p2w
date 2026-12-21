@@ -9,6 +9,12 @@
 #
 # Requires: clang (LLVM) + cargo + git-bash. Skips cleanly if clang is absent.
 # Usage: tools/native_run.sh   (run from the rust-p2w crate root)
+#
+# P2W_UNWIND=1 makes every function check for an error and pass it on
+# (src/unwind.rs); every case must behave just the same. P2W_INJECT=1 also runs
+# each program again and again inside one `try`, making a different call fail
+# each time: whatever fails, nothing may be leaked or released twice.
+# ONLY='global|print' runs just the cases whose names match.
 set -u
 cd "$(dirname "$0")/.." || exit 1
 
@@ -27,7 +33,22 @@ cargo rustc --manifest-path runtime/Cargo.toml --release \
   echo "FAIL: runtime staticlib build"; exit 1; }
 LIB=$(cargo metadata --manifest-path runtime/Cargo.toml --format-version 1 --no-deps \
   | sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p')/release/p2w_rt.lib
+[ -f "$LIB" ] || LIB=$(dirname "$LIB")/libp2w_rt.a # its name on Linux and macOS
 [ -f "$LIB" ] || { echo "FAIL: staticlib not found at $LIB"; exit 1; }
+
+# The emitter, built once and run directly: one build for the whole run, so
+# every case uses the same compiler (a per-case `cargo run` costs ~3 s of
+# cargo and would pick up any source edited mid-run).
+echo "building the emitter…"
+cargo build -q --example emit_ll >/dev/null 2>&1 || {
+  echo "FAIL: emitter build"; exit 1; }
+EMIT=$(cargo metadata --format-version 1 --no-deps \
+  | sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p')/debug/examples/emit_ll
+[ -f "$EMIT" ] || [ -f "$EMIT.exe" ] || { echo "FAIL: emitter not found at $EMIT"; exit 1; }
+
+# Cases run JOBS at a time (each writes only $OUT/<its name>.*); their
+# reports are printed in the order the cases are listed, after all finish.
+JOBS=${JOBS:-6}
 
 # Byte sink for p2w_print + a leak readout: at process exit, print the live
 # heap-object count to stderr so the harness can gate on RC correctness.
@@ -47,12 +68,55 @@ extern int p2w_str(const char *ptr, int len);
 /* Module globals outlive main (a board's callbacks still read them), so the
  * program's own dispose releases them before the leak count is taken. */
 extern void p2w_dispose(void);
+static long printed = 0, safe_at = -1;
+static int quiet = 0;
+#ifdef INJECT
+#include <signal.h>
+extern int main(void);
+extern void p2w_try_enter(void);
+extern void p2w_error_clear(void);
+static long asked = 0, fail_at = 0;
+_Bool p2w_test_fails(void) { return ++asked == fail_at; }
+static void crashed(int sig) {
+  fprintf(stderr, "INJECT_BAD: crashed (signal %d) when call %ld failed\n", sig, fail_at);
+  _Exit(72);
+}
+/* The program has run once. Run it again for each call it made, failing that
+ * one. At most 300 of them, spread evenly, so a long loop doesn't take all day. */
+static void inject(void) {
+  long calls = asked, step = calls / 300 + 1, bad = 0, tried = 0;
+  quiet = 1;
+  signal(SIGSEGV, crashed);
+  signal(SIGILL, crashed);
+  for (long n = 1; n <= calls; n += step, tried++) {
+    int before = p2w_live();
+    asked = 0;
+    fail_at = n;
+    main();
+    p2w_error_clear();
+    p2w_dispose();
+    if (p2w_live() != before && bad++ < 3)
+      fprintf(stderr, "INJECT_BAD: %+d objects when call %ld failed\n", p2w_live() - before, n);
+  }
+  fprintf(stderr, "INJECT_TRIED=%ld\n", tried);
+}
+#endif
 static void report(void) {
+#ifdef INJECT
+  p2w_error_clear();
+#endif
   p2w_dispose();
   fprintf(stderr, "P2W_LIVE=%d\n", p2w_live());
+#ifdef INJECT
+  if (safe_at < 0) inject();
+#endif
   fprintf(stderr, "P2W_ALLOCS=%d\n", p2w_allocs());
 }
-void p2w_putc(unsigned char c) { putchar(c); }
+void p2w_putc(unsigned char c) { if (quiet) return; putchar(c); printed++; }
+/* A program that stopped on an error: exit 70, or 71 if its message began
+ * before it was made safe. */
+void p2w_host_make_safe(void) { if (safe_at < 0) safe_at = printed; }
+void p2w_host_stopped(void) { exit(safe_at >= 0 && safe_at < printed ? 70 : 71); }
 int p2w_host_seed(void) { return 42; }
 extern int p2w_float(double);
 int p2w_host_read_temperature(void) { return p2w_float(21.0); }
@@ -112,27 +176,44 @@ void p2w_host_file_close(int handle) {
   fclose(open_files[handle]);
   open_files[handle] = NULL;
 }
-__attribute__((constructor)) static void init(void) { atexit(report); }
+__attribute__((constructor)) static void init(void) {
+#ifdef INJECT
+  p2w_try_enter(); /* the whole program is inside one `try` */
+#endif
+  atexit(report);
+}
 EOF
 
 # The same shim, flushing every character: for programs that end in an error
 # (run_case_trap), whose output must survive the halt.
-sed 's/void p2w_putc(unsigned char c) { putchar(c); }/void p2w_putc(unsigned char c) { putchar(c); fflush(stdout); }/' \
+sed 's/putchar(c); printed++;/putchar(c); fflush(stdout); printed++;/' \
   "$OUT/putc.c" > "$OUT/putc_flush.c"
-grep -q 'fflush(stdout); }' "$OUT/putc_flush.c" || { echo "FAIL: couldn't make the flushing shim"; exit 1; }
+grep -q 'putchar(c); fflush(stdout); printed++; }' "$OUT/putc_flush.c" || { echo "FAIL: couldn't make the flushing shim"; exit 1; }
+for shim in putc putc_flush; do
+  clang ${P2W_INJECT:+-DINJECT} -c "$OUT/$shim.c" -o "$OUT/$shim.o" 2>"$OUT/$shim.err" || {
+    echo "FAIL: compiling $shim.c"; cat "$OUT/$shim.err"; exit 1; }
+done
+
+# What making each call fail found, for the case `name` (see P2W_INJECT above).
+_injected() {
+  [ -n "${P2W_INJECT:-}" ] || return 0
+  if grep -q INJECT_BAD "$1" || ! grep -q INJECT_TRIED "$1"; then
+    echo "FAIL [$name]: $(grep INJECT_BAD "$1" | tr -d '\r' | head -3 | tr '\n' ';')"
+    grep -q INJECT_TRIED "$1" || echo "  ...and did not finish trying"
+    return 1
+  fi
+}
 
 # A case: name | source | expected-stdout.  Use \n in source for newlines.
-run_case() {
+_run_case() {
   local name="$1" src="$2" want="$3"
-  printf '%b' "$src" | cargo run -q --example emit_ll > "$OUT/$name.ll" 2>"$OUT/$name.err" || {
+  printf '%b' "$src" | "$EMIT" > "$OUT/$name.ll" 2>"$OUT/$name.err" || {
     echo "FAIL [$name]: emit"; cat "$OUT/$name.err"; return 1; }
-  clang -Wno-override-module -c "$OUT/$name.ll" -o "$OUT/$name.o" 2>"$OUT/$name.err" || {
-    echo "FAIL [$name]: clang compile"; cat "$OUT/$name.err"; return 1; }
-  clang -Wno-override-module "$OUT/$name.o" "$OUT/putc.c" "$LIB" -o "$OUT/$name.exe" \
-    2>"$OUT/$name.err" || { echo "FAIL [$name]: link"; cat "$OUT/$name.err"; return 1; }
-  # strip CR: the Windows CRT writes \n as \r\n in text mode. A runtime trap
-  # spin-loops (device behavior), so cap each run — a hang is a bug, not a pass.
-  local got; got=$(timeout 10 "$OUT/$name.exe" 2>"$OUT/$name.live" | tr -d '\r')
+  clang -Wno-override-module "$OUT/$name.ll" "$OUT/putc.o" "$LIB" -o "$OUT/$name.exe" \
+    2>"$OUT/$name.err" || { echo "FAIL [$name]: build"; cat "$OUT/$name.err"; return 1; }
+  # strip CR: the Windows CRT writes \n as \r\n in text mode. Cap each run: a
+  # hang is a bug, not a pass.
+  local got; got=$(timeout $LIMIT "$OUT/$name.exe" 2>"$OUT/$name.live" | tr -d '\r')
   if [ $? -eq 124 ]; then
     echo "FAIL [$name]: timed out (likely a runtime trap / use-after-free)"
     return 1
@@ -147,42 +228,54 @@ run_case() {
     echo "LEAK [$name]: output ok but live=$live (expected 0)"
     return 1
   fi
+  _injected "$OUT/$name.live" || return 1
   echo "PASS [$name]  live=$live"
   return 0
 }
 
-# Like run_case, for a program that ends in an error. On a board the runtime
-# prints the message and halts (it spins: there is no process to exit), so
-# the run must time out, and everything printed, the message included, must
-# match. It links the flushing shim, so nothing printed is lost in the buffer
-# when the run is stopped. No leak check: a halted program frees nothing.
-run_case_trap() {
+# Like run_case, for a program that ends in an error: it must print exactly
+# this, the message included, and stop through the host's hooks, made safe
+# before the message began (exit 70). It links the flushing shim, so a crash
+# can't lose what was printed. There is nothing to read on stdin. No leak
+# check: a stopped program frees nothing.
+_run_case_trap() {
   local name="$1" src="$2" want="$3"
-  printf '%b' "$src" | cargo run -q --example emit_ll > "$OUT/$name.ll" 2>"$OUT/$name.err" || {
+  printf '%b' "$src" | "$EMIT" > "$OUT/$name.ll" 2>"$OUT/$name.err" || {
     echo "FAIL [$name]: emit"; cat "$OUT/$name.err"; return 1; }
-  clang -Wno-override-module "$OUT/$name.ll" "$OUT/putc_flush.c" "$LIB" -o "$OUT/$name.exe" \
+  clang -Wno-override-module "$OUT/$name.ll" "$OUT/putc_flush.o" "$LIB" -o "$OUT/$name.exe" \
     2>"$OUT/$name.err" || { echo "FAIL [$name]: build"; cat "$OUT/$name.err"; return 1; }
-  timeout 5 "$OUT/$name.exe" > "$OUT/$name.out" 2>/dev/null
+  timeout $LIMIT "$OUT/$name.exe" < /dev/null > "$OUT/$name.out" 2>"$OUT/$name.live"
   local code=$?
-  local got; got=$(tr -d '\r' < "$OUT/$name.out")
-  if [ "$code" -ne 124 ]; then
-    echo "FAIL [$name]: exited ($code) instead of halting on the error"; return 1
+  if [ -n "${P2W_INJECT:-}" ] && [ "$code" != 70 ]; then
+    # The error came out of the program instead of stopping it.
+    local live; live=$(sed -n 's/.*P2W_LIVE=\(-\?[0-9]*\).*/\1/p' "$OUT/$name.live")
+    [ "${live:-?}" = 0 ] || { echo "LEAK [$name]: its own error left live=${live:-?}"; return 1; }
+    _injected "$OUT/$name.live" || return 1
+    echo "PASS [$name]  its error came out"
+    return 0
   fi
+  local got; got=$(tr -d '\r' < "$OUT/$name.out")
+  case "$code" in
+    70) ;;
+    71) echo "FAIL [$name]: the message began before the program was made safe"; return 1 ;;
+    124) echo "FAIL [$name]: timed out instead of stopping on the error"; return 1 ;;
+    *) echo "FAIL [$name]: exited ($code) instead of stopping on the error"; return 1 ;;
+  esac
   if [ "$got" != "$(printf '%b' "$want")" ]; then
     echo "FAIL [$name]: got [$got] want [$(printf '%b' "$want")]"; return 1
   fi
-  echo "PASS [$name]  halted on the error"
+  echo "PASS [$name]  stopped on the error"
   return 0
 }
 
 # Like run_case, but cd's into $OUT before running the exe, so a relative
 # open("name") resolves against $OUT — where fixture files for the file-
 # capability cases below are staged — rather than the crate root.
-run_case_file() {
+_run_case_file() {
   local name="$1" src="$2" want="$3"
-  printf '%b' "$src" | cargo run -q --example emit_ll > "$OUT/$name.ll" 2>"$OUT/$name.err" || {
+  printf '%b' "$src" | "$EMIT" > "$OUT/$name.ll" 2>"$OUT/$name.err" || {
     echo "FAIL [$name]: emit"; cat "$OUT/$name.err"; return 1; }
-  clang -Wno-override-module "$OUT/$name.ll" "$OUT/putc.c" "$LIB" -o "$OUT/$name.exe" \
+  clang -Wno-override-module "$OUT/$name.ll" "$OUT/putc.o" "$LIB" -o "$OUT/$name.exe" \
     2>"$OUT/$name.err" || { echo "FAIL [$name]: build"; cat "$OUT/$name.err"; return 1; }
   local got; got=$(cd "$OUT" && timeout 10 "./$name.exe" 2>"$name.live" | tr -d '\r')
   if [ $? -eq 124 ]; then
@@ -202,11 +295,11 @@ run_case_file() {
 
 # Like run_case, but with a 4th argument piped to the program's stdin
 # (for input() cases; p2w_getc reads it via getchar).
-run_case_in() {
+_run_case_in() {
   local name="$1" src="$2" want="$3" give="$4"
-  printf '%b' "$src" | cargo run -q --example emit_ll > "$OUT/$name.ll" 2>"$OUT/$name.err" || {
+  printf '%b' "$src" | "$EMIT" > "$OUT/$name.ll" 2>"$OUT/$name.err" || {
     echo "FAIL [$name]: emit"; cat "$OUT/$name.err"; return 1; }
-  clang -Wno-override-module "$OUT/$name.ll" "$OUT/putc.c" "$LIB" -o "$OUT/$name.exe" \
+  clang -Wno-override-module "$OUT/$name.ll" "$OUT/putc.o" "$LIB" -o "$OUT/$name.exe" \
     2>"$OUT/$name.err" || { echo "FAIL [$name]: build"; cat "$OUT/$name.err"; return 1; }
   local got; got=$(printf '%b' "$give" | timeout 10 "$OUT/$name.exe" 2>"$OUT/$name.live" | tr -d '\r')
   if [ $? -eq 124 ]; then
@@ -227,7 +320,46 @@ run_case_in() {
 # The emitter RC pass is in, so leaks are regressions: gate on live==0 by
 # default. Set GATE_LEAKS=0 to only check output (e.g. when diagnosing).
 GATE_LEAKS=${GATE_LEAKS:-1}
+LIMIT=10 # seconds for one case
+[ -z "${P2W_INJECT:-}" ] || LIMIT=90
 fails=0
+
+# Launch a case in the background, at most JOBS at once. Its report goes to
+# $OUT/<name>.result and its exit status to $OUT/<name>.status; `finish`
+# prints them in launch order. Names are file names, so a repeated name is
+# a failure of its own rather than two cases writing the same files.
+rm -f "$OUT"/*.result "$OUT"/*.status
+ORDER=()
+declare -A SEEN
+launch() {
+  local name="$2"
+  # An empty pattern is an error in bash, which would skip every case.
+  [[ "$name" =~ ${ONLY:-.} ]] || return 0
+  if [ -n "${SEEN[$name]:-}" ]; then
+    echo "FAIL [$name]: two cases share this name" > "$OUT/$name.dup"
+    ORDER+=("$name.dup")
+    return 0
+  fi
+  SEEN[$name]=1
+  ORDER+=("$name")
+  while [ "$(jobs -rp | wc -l)" -ge "$JOBS" ]; do wait -n; done
+  ( "$@" > "$OUT/$name.result" 2>&1; echo $? > "$OUT/$name.status" ) &
+}
+run_case() { launch _run_case "$@"; }
+run_case_trap() { launch _run_case_trap "$@"; }
+run_case_file() { launch _run_case_file "$@"; }
+run_case_in() { launch _run_case_in "$@"; }
+finish() {
+  wait
+  local n
+  for n in "${ORDER[@]}"; do
+    case "$n" in
+      *.dup) cat "$OUT/$n"; fails=$((fails+1)); continue ;;
+    esac
+    cat "$OUT/$n.result"
+    [ "$(cat "$OUT/$n.status" 2>/dev/null)" = "0" ] || fails=$((fails+1))
+  done
+}
 run_case ints      'print(6 * 7)\nprint(10 - 3)\n'                              '42\n7'        || fails=$((fails+1))
 run_case floats    'print(7 / 2)\nprint(2 ** 10)\nprint(1.5 + 2)\n'            '3.5\n1024\n3.5' || fails=$((fails+1))
 run_case nativearith 'print(2 + 3 * 4)\nprint((10 - 3) * 2)\nprint(1 - 5)\n'    '14\n14\n-4'    || fails=$((fails+1))
@@ -243,6 +375,10 @@ run_case globals_float   'g: float = 9.5\ndef f():\n    return g / 2\nprint(f())
 run_case globals_str     'name = "bot"\ndef hi():\n    print("hi " + name)\nhi()\n' 'hi bot' || fails=$((fails+1))
 run_case globals_method  'limit = 3\nclass R:\n    def ok(self, v):\n        return v < limit\nr = R()\nprint(r.ok(2))\nprint(r.ok(5))\n' 'True\nFalse' || fails=$((fails+1))
 run_case globals_loopvar 'for i in range(3):\n    y = i\ndef f():\n    return i\nprint(f())\n' '2' || fails=$((fails+1))
+# Rewriting a global list in place would show `f` a half-written one.
+run_case globals_list_rebuilt 'xs = [1, 2]\ndef f():\n    return xs[0]\nxs = [5, f()]\nprint(xs)\n' '[5, 1]' || fails=$((fails+1))
+# The `return` comes before the line that first sets `y`, which is set by then.
+run_case return_from_a_loop 'def f():\n    for n in range(3):\n        if n == 2:\n            return n\n        y = "a" * (n + 5)\n        print(y)\n    return 0\nprint(f())\n' 'aaaaa\naaaaaa\n2' || fails=$((fails+1))
 # `pass` was unsupported on native: an empty if-branch, a placeholder def.
 run_case global_counter   'score = 0\ndef hit():\n    global score\n    score = score + 1\nhit()\nhit()\nprint(score)\n' '2' || fails=$((fails+1))
 run_case global_created   'def setup():\n    global name\n    name = "robot"\nsetup()\nprint(name)\n' 'robot' || fails=$((fails+1))
@@ -263,6 +399,11 @@ run_case_trap unit_vs_angle 'from units import inches, degrees, mm, seconds\ndef
 run_case_trap unit_duration_number 'from units import inches, degrees, mm, seconds\ndef show_add(x, y):\n    print(x + y)\ndef show_lt(x, y):\n    print(x < y)\ndef times(x, y):\n    return x * y\nshow_add(seconds(1), 4)\n' "\nTypeError: a duration can only be added to, taken from or compared with another duration: say which unit a plain number is, like ms(500)" || fails=$((fails+1))
 run_case_trap unit_times_unit 'from units import inches, degrees, mm, seconds\ndef show_add(x, y):\n    print(x + y)\ndef show_lt(x, y):\n    print(x < y)\ndef times(x, y):\n    return x * y\nprint(times(inches(2), inches(3)))\n' "\nTypeError: a distance times a distance is an area, which isn't a unit here yet: multiply by a plain number, like x * 2" || fails=$((fails+1))
 run_case unit_fine 'from units import inches, degrees, mm, seconds\ndef show_add(x, y):\n    print(x + y)\ndef show_lt(x, y):\n    print(x < y)\ndef times(x, y):\n    return x * y\nprint(inches(12) + mm(10), inches(2) * 3, mm(5) < inches(1), degrees(30) == degrees(30))\n' '12.393700787401574 inches 6.0 inches True True' || fails=$((fails+1))
+# Contracts (docs/CONTRACTS.md): the front end rewrote them into checks, so
+# the board stops with CPython's AssertionError and message.
+run_case_trap contract_requires 'from contracts import requires, invariant\n\n\ndef half(n: int) -> int:\n    requires(n >= 0)\n    return n // 2\n\n\nprint(half(8))\nprint(half(-3))\n' "4\n\nAssertionError: \`half\` needs n >= 0, but was called with n = -3 (line 5)." || fails=$((fails+1))
+run_case_trap contract_ensures 'from contracts import ensures\n\n\n@ensures(lambda n, result: result * 2 == n)\ndef half(n: int) -> int:\n    return n // 2\n\n\nprint(half(8))\nprint(half(9))\n' "4\n\nAssertionError: \`half\` promised result * 2 == n, but returned 4 for n = 9 (line 4)." || fails=$((fails+1))
+run_case_trap contract_invariant 'from contracts import requires, invariant\n\n\ndef walk(n: int) -> int:\n    s = 10\n    for k in range(n):\n        invariant(s > 0)\n        s = s - k\n    return s\n\n\nprint(walk(9))\n' "\nAssertionError: the loop on line 6 should keep s > 0, but s = 0 (line 7)." || fails=$((fails+1))
 run_case robot_subscriptions 'import robot\ndef tilt_changed():\n    if robot.tilt_state() == robot.Tilt.FLIPPED:\n        print("help!")\ndef tag_changed():\n    if robot.tag_state() == robot.Tag.TAGGED:\n        print("frozen")\ndef setup():\n    robot.on_tag(tag_changed)\nrobot.on_tilt(tilt_changed)\nsetup()\nprint("waiting")\n' 'waiting' || fails=$((fails+1))
 run_case pass_stmt       'x = 1\nif x > 0:\n    pass\ndef later():\n    pass\nlater()\nfor i in range(2):\n    pass\nprint(x)\n' '1' || fails=$((fails+1))
 # `is None` / `is not None`: once printed the UN-negated value for `is not`.
@@ -729,7 +870,8 @@ run_case shift_aug 'x = 3\nx <<= 4\nx >>= 1\nprint(x)\n' '24' || fails=$((fails+
 run_case bitwise_ints 'print(5 | 2)\nprint(6 & 3)\nprint(5 ^ 3)\n' '7\n2\n6' || fails=$((fails+1))
 run_case_in input_line 'x = input()\nprint("got " + x)\n' 'got hello' 'hello\n' || fails=$((fails+1))
 run_case_in input_prompt 'name = input("Who? ")\nprint("Hi " + name)\n' 'Who? Hi Ana' 'Ana\n' || fails=$((fails+1))
-run_case_in input_eof 'x = input()\nprint(len(x))\n' '0' '' || fails=$((fails+1))
+run_case_in input_last_line_unended 'x = input()\ny = input()\nprint(len(x), y)\n' '0 end' '\nend' || fails=$((fails+1))
+run_case_trap input_eof 'print("hi")\nx = input()\nprint(len(x))\n' 'hi\n\nEOFError: EOF when reading a line' || fails=$((fails+1))
 run_case_in input_loop 'a = input()\nb = input()\nprint(b + a)\n' 'ba' 'a\nb\n' || fails=$((fails+1))
 # math + random: expected strings are the WASM-GC backend's output for the
 # SAME programs (p2w run, seed 42) — cross-backend parity, bit for bit.
@@ -754,17 +896,81 @@ printf 'one\ntwo' > "$OUT/filetest_data.txt"
 run_case_file file_read 'f = open("filetest_data.txt")\nprint(f.readline())\nprint(f.read())\nf.close()\n' 'one\n\ntwo' || fails=$((fails+1))
 run_case_file file_write 'out = open("filetest_out.txt", "w")\nn = out.write("hi")\nprint(n)\nout.close()\nf2 = open("filetest_out.txt")\nprint(f2.read())\nf2.close()\n' '2\nhi' || fails=$((fails+1))
 run_case_file file_with 'with open("filetest_data.txt") as f:\n    print(f.readline())\nprint("done")\n' 'one\n\ndone' || fails=$((fails+1))
-# A missing file traps (FileNotFoundError), and every native trap spin-loops
-# by device-emulation design — this harness has no way to distinguish an
-# expected trap from a hang, so that path is covered at the Rust unit-test
-# level instead (runtime/src/lib.rs's file_open_rejects_an_unstaged_name).
+# Leaving a `with` early, `+=` on a target that makes a call, and a list
+# returned through another name (expected output from CPython).
+run_case with_break_continue 'class G:\n    def __init__(self, n):\n        self.n = n\n    def __enter__(self):\n        print("in", self.n)\n        return self\n    def __exit__(self, a, b, c):\n        print("out", self.n)\nfor i in range(4):\n    with G(i) as g:\n        if i == 1:\n            continue\n        if i == 2:\n            break\n        print("body", i)\nprint("end")\n' "in 0\nbody 0\nout 0\nin 1\nout 1\nin 2\nout 2\nend" || fails=$((fails+1))
+run_case with_return_value 'class G:\n    def __init__(self, n):\n        self.n = n\n    def __enter__(self):\n        print("in", self.n)\n        return self\n    def __exit__(self, a, b, c):\n        print("out", self.n)\ndef t(x):\n    print("t", x)\n    return x\ndef f():\n    with G("a") as g:\n        return t(5)\nprint(f())\n' "in a\nt 5\nout a\n5" || fails=$((fails+1))
+run_case with_nested 'class G:\n    def __init__(self, n):\n        self.n = n\n    def __enter__(self):\n        print("in", self.n)\n        return self\n    def __exit__(self, a, b, c):\n        print("out", self.n)\ndef f(n):\n    for i in range(2):\n        with G("a") as a:\n            with G("b") as b:\n                if n == 0:\n                    break\n                if n == 1:\n                    return "r"\n            print("between")\n    return "end"\nfor n in range(3):\n    print(f(n))\n' "in a\nin b\nout b\nout a\nend\nin a\nin b\nout b\nout a\nr\nin a\nin b\nout b\nbetween\nout a\nin a\nin b\nout b\nbetween\nout a\nend" || fails=$((fails+1))
+run_case with_loop_inside 'class G:\n    def __init__(self, n):\n        self.n = n\n    def __enter__(self):\n        print("in", self.n)\n        return self\n    def __exit__(self, a, b, c):\n        print("out", self.n)\nwith G("a") as a:\n    for i in range(5):\n        if i == 2:\n            break\n        print(i)\n    print("body")\n' "in a\n0\n1\nbody\nout a" || fails=$((fails+1))
+run_case with_typed_list 'class G:\n    def __init__(self, n):\n        self.n = n\n    def __enter__(self):\n        print("in", self.n)\n        return self\n    def __exit__(self, a, b, c):\n        print("out", self.n)\ndef f(n: int) -> list[int]:\n    xs: list[int] = [n]\n    with G("a") as g:\n        return xs\na = f(3)\nb = [9, 9]\nprint(a, b)\n' "in a\nout a\n[3] [9, 9]" || fails=$((fails+1))
+run_case augmented_index_once 'def t(x):\n    print("t", x)\n    return x\nxs = [1, 2]\nxs[t(1)] += t(5)\nprint(xs)\n' "t 1\nt 5\n[1, 7]" || fails=$((fails+1))
+run_case augmented_nested_index_once 'def t(x):\n    print("t", x)\n    return x\nb = [[1, 2], [3, 4]]\nb[t(1)][t(0)] += t(10)\nprint(b)\n' "t 1\nt 0\nt 10\n[[1, 2], [13, 4]]" || fails=$((fails+1))
+run_case augmented_pop_index 'q = [0, 1, 1]\nc = [0, 0]\nwhile len(q) > 0:\n    c[q.pop()] += 1\nprint(c, q)\n' "[1, 2] []" || fails=$((fails+1))
+run_case augmented_attr_moves 'class P:\n    def __init__(self):\n        self.i = 0\n        self.xs = [10, 20]\n    def step(self):\n        self.i = 1\n        return 5\n    def go(self):\n        self.xs[self.i] += self.step()\np = P()\np.go()\nprint(p.xs, p.i)\n' "[15, 20] 1" || fails=$((fails+1))
+run_case augmented_global_moves 'i = 0\nxs = [10, 20]\ndef step():\n    global i\n    i = 1\n    return 5\nxs[i] += step()\nprint(xs)\n' "[15, 20]" || fails=$((fails+1))
+run_case return_alias_of_typed_list 'def g(n: int) -> list[int]:\n    xs: list[int] = [n]\n    y = xs\n    return y\na = g(3)\nb = [9, 9]\nprint(a, b)\n' "[3] [9, 9]" || fails=$((fails+1))
+# __repr__ runs once (values from CPython).
+run_case repr_once 'class R:\n    def __init__(self):\n        self.n = 0\n    def __repr__(self):\n        print("asked")\n        self.n = self.n + 1\n        return "R" * self.n\nr = R()\nprint(str([r]), repr(r), f"{(r, 1)}")\nprint([r])\n' 'asked\nasked\nasked\n[R] RR (RRR, 1)\nasked\n[RRRR]' || fails=$((fails+1))
+run_case_trap repr_whole 'class R:\n    def __repr__(self):\n        print("asked")\n        return "R"\nr = R()\nprint({"a": r})\nprint("x", [r, (r, 1)], {1: [r]}, "y")\nclass B:\n    def __repr__(self):\n        raise ValueError("no repr")\nprint("before", [1, B()])\n' "asked\n{'a': R}\nx asked\nasked\n[R, (R, 1)] asked\n{1: [R]} y\nbefore \nValueError: no repr" || fails=$((fails+1))
+run_case repr_grows 'class G:\n    def __init__(self):\n        self.n = 1\n    def __repr__(self):\n        self.n = self.n * 40\n        return "g" * self.n\ng = G()\nkeep = ["before"]\ns = str([g])\nafter = ["after"]\nprint(len(s), len(repr(g)), keep, after)\n' '42 1600 ['\''before'\''] ['\''after'\'']' || fails=$((fails+1))
+run_case str_of_text 'a = "hi"\nb = str(a)\nb += "!"\nprint(a, b, str(12), str("é" * 40) == "é" * 40)\n' 'hi hi! 12 True' || fails=$((fails+1))
+# Keys, and errors that name their class (values from CPython).
+run_case hash_ok 'd = {}\nk = (1, (2, "a"))\nd[k] = 1\ns = {1, (2, 3)}\nprint(d[k], k in d, (2, 3) in s, {1} in s)\n' '1 True True False' || fails=$((fails+1))
+run_case dict_literal 'def t(x):\n    print(x)\n    return x\nd = {t("a"): t(1), t("b"): t(2), t("a"): t(3)}\nprint(d, len(d))\n' 'a\n1\nb\n2\na\n3\n{'\''a'\'': 3, '\''b'\'': 2} 2' || fails=$((fails+1))
+run_case dict_pop_default 'd = {1: "a", 2: [5]}\nprint(d.pop(9, 0), d.pop(1, 0), d)\nx = d.pop(2, [])\nprint(x, d, d.pop(2, [7]))\n' '0 a {2: [5]}\n[5] {} [7]' || fails=$((fails+1))
+run_case set_any_iterable 's = {1, 2}\nprint(sorted(s.union([2, 3])), s.issubset([1, 2, 3]), s.issuperset((1,)))\n' '[1, 2, 3] True True' || fails=$((fails+1))
+run_case_trap err_key_list 'd = {}\nk = [2]\nd[k] = 1\n' '\nTypeError: unhashable type: '\''list'\''' || fails=$((fails+1))
+run_case_trap err_key_tuple 'k = (1, [2])\nprint({k: 1})\n' '\nTypeError: unhashable type: '\''list'\''' || fails=$((fails+1))
+run_case_trap err_key_in 'd = {1: 1}\nk = [2]\nprint(k in d)\n' '\nTypeError: unhashable type: '\''list'\''' || fails=$((fails+1))
+run_case_trap err_set_in 's = {1}\nk = [2]\nprint(k in s)\n' '\nTypeError: unhashable type: '\''list'\''' || fails=$((fails+1))
+run_case_trap err_split_empty 's = ""\nprint("ab".split(s))\n' '\nValueError: empty separator' || fails=$((fails+1))
+run_case_trap err_join_item 'def f(a):\n    return ",".join(a)\nprint(f(["a", 2]))\n' '\nTypeError: sequence item 1: expected str instance, int found' || fails=$((fails+1))
+run_case_trap err_no_method 'def f(a):\n    return a.pop()\nprint(f([[1], "ab"][0]))\nprint(f([[1], "ab"][1]))\n' '1\n\nAttributeError: '\''str'\'' object has no attribute '\''pop'\''' || fails=$((fails+1))
+run_case_trap err_method_few 'class A:\n    def m(self, x):\n        return x\ndef f(o):\n    return o.m()\nprint(f([1, A()][1]))\n' '\nTypeError: method called with the wrong number of arguments' || fails=$((fails+1))
+run_case_trap err_update_int 'd = {1: 1}\ndef f(a):\n    d.update(a)\nf([{2: 2}, 5][1])\n' '\nTypeError: '\''int'\'' object is not iterable' || fails=$((fails+1))
+# Numbers with no answer, and float powers (values from CPython).
+run_case num_pow_digits 'for b in [2.45, 13.1, 9.81, 0.6]:\n    print(b ** 2, b ** 21, b ** -3)\nprint(10.0 ** -320, 2 ** -3)\n' '6.002500000000001 148760548.7272944 0.06799887801851268\n171.60999999999999 2.9019986680524635e+23 0.00044482185107275467\n96.23610000000001 6.684195673679901e+20 0.0010592365981633254\n0.36 2.193695064037784e-05 4.62962962962963\n1e-320 0.125' || fails=$((fails+1))
+run_case num_pow_small_base 'n = 2000000001\nprint(1 ** n, (-1) ** n, (-1) ** (n + 1), 0 ** n)\n' '1 -1 1 0' || fails=$((fails+1))
+run_case num_math_inf 'import math\nx = 1e308 * 10\nn = x - x\nprint(math.sqrt(x), math.exp(-x), math.log(x), math.sqrt(n), x ** 2, math.hypot(1.7e308, 1.7e308))\n' 'inf 0.0 inf nan inf inf' || fails=$((fails+1))
+run_case num_shift_range 'print(1 << 30, -1 << 31, 0 << 99, 5 >> 40, -5 >> 40)\n' '1073741824 -2147483648 0 0 -1' || fails=$((fails+1))
+run_case_trap num_err_sqrt 'import math\nx = -1.0\nprint(math.sqrt(x))\n' '\nValueError: math domain error' || fails=$((fails+1))
+run_case_trap num_err_log 'import math\nx = 0\nprint(math.log(x))\n' '\nValueError: math domain error' || fails=$((fails+1))
+run_case_trap num_err_asin 'import math\nx = 2\nprint(math.asin(x))\n' '\nValueError: math domain error' || fails=$((fails+1))
+run_case_trap num_err_exp 'import math\nx = 1000\nprint(math.exp(x))\n' '\nOverflowError: math range error' || fails=$((fails+1))
+run_case_trap num_err_mathpow 'import math\nx = 0\nprint(math.pow(x, -1))\n' '\nValueError: math domain error' || fails=$((fails+1))
+run_case_trap num_err_zeropow 'x = 0\nn = -1\nprint(x ** n)\n' '\nZeroDivisionError: division by zero' || fails=$((fails+1))
+run_case_trap num_err_intpow 'n = 31\nprint(2 ** n)\n' '\nOverflowError: this calculation went outside the range of whole numbers we can store (-2147483648 to 2147483647)' || fails=$((fails+1))
+run_case_trap num_err_intinf 'x = 1e308 * 10\nprint(int(x))\n' '\nOverflowError: cannot convert float infinity to integer' || fails=$((fails+1))
+run_case_trap num_err_intnan 'x = 1e308 * 10\nprint(round(x - x))\n' '\nValueError: cannot convert float NaN to integer' || fails=$((fails+1))
+run_case_trap num_err_intbig 'x = 3e9\nprint(int(x))\n' '\nOverflowError: this calculation went outside the range of whole numbers we can store (-2147483648 to 2147483647)' || fails=$((fails+1))
+run_case_trap num_err_shl 'n = 31\nprint(1 << n)\n' '\nOverflowError: this calculation went outside the range of whole numbers we can store (-2147483648 to 2147483647)' || fails=$((fails+1))
+run_case_trap num_err_shiftneg 'n = -1\nprint(1 << n)\n' '\nValueError: negative shift count' || fails=$((fails+1))
+run_case_trap num_err_complex 'x = -8.0\nprint(x ** 0.5)\n' '\nValueError: a negative number to a fractional power is a complex number, which isn'\''t supported here' || fails=$((fails+1))
+# Loop variables, and variables read before they have a value (expected
+# output from CPython).
+run_case loopvar_after 'def f():\n    for i in range(3):\n        pass\n    for j in range(10, 0, -3):\n        pass\n    return i, j\nprint(f())\n' '(2, 1)' || fails=$((fails+1))
+run_case loopvar_changed 'def f():\n    for i in range(4):\n        i += 1\n        print(i)\n    return i\nprint(f())\n' '1\n2\n3\n4\n4' || fails=$((fails+1))
+run_case loopvar_empty 'def f():\n    i = 7\n    for i in range(0):\n        pass\n    return i\nprint(f())\n' '7' || fails=$((fails+1))
+run_case loopvar_nested 'def f():\n    for i in range(2):\n        for i in range(3):\n            pass\n        print(i)\nf()\n' '2\n2' || fails=$((fails+1))
+run_case loopvar_reused 'def f():\n    i = "a"\n    for i in range(2):\n        print(i)\n    i = "b"\n    return i\nprint(f())\n' '0\n1\nb' || fails=$((fails+1))
+run_case loopvar_typed 'def f(xs: list[int]):\n    v = 9\n    for v in xs:\n        v = v * 2\n    return v\nprint(f([]), f([4]))\n' '9 8' || fails=$((fails+1))
+run_case_trap unset_branch 'def f(a):\n    if a:\n        x = 1\n    return x\nprint(f(True))\nprint(f(False))\n' '1\n\nNameError: a variable was used before it was given a value' || fails=$((fails+1))
+run_case_trap unset_typed 'def f(a: bool) -> float:\n    if a:\n        x: float = 1.5\n    return x\nprint(f(True))\nprint(f(False))\n' '1.5\n\nNameError: a variable was used before it was given a value' || fails=$((fails+1))
+run_case_trap unset_loop 'def f(n):\n    for i in range(n):\n        pass\n    return i\nprint(f(3))\nprint(f(0))\n' '2\n\nNameError: a variable was used before it was given a value' || fails=$((fails+1))
+run_case_trap unset_passed 'def g(v):\n    return 1\ndef f(a):\n    if a:\n        n = 0\n    return g(n)\nprint(f(True))\nprint(f(False))\n' '1\n\nNameError: a variable was used before it was given a value' || fails=$((fails+1))
+run_case_trap unset_copied 'def f(a):\n    if a:\n        s = [1]\n    t = s\n    return 5\nprint(f(True))\nprint(f(False))\n' '5\n\nNameError: a variable was used before it was given a value' || fails=$((fails+1))
+run_case_trap unset_added 'def f(a):\n    if a:\n        s = "a"\n    s += "b"\n    return s\nprint(f(True))\nprint(f(False))\n' 'ab\n\nNameError: a variable was used before it was given a value' || fails=$((fails+1))
+run_case_trap unset_global 'def f():\n    return g\nprint("start")\nprint(f())\ng = 5\n' 'start\n\nNameError: a variable was used before it was given a value' || fails=$((fails+1))
+run_case_trap unset_method 'class A:\n    def m(self):\n        return g + 1\na = A()\nprint("start")\nprint(a.m())\ng = 5\n' 'start\n\nNameError: a variable was used before it was given a value' || fails=$((fails+1))
+run_case unset_every 'def f(a):\n    if a == 1:\n        x = "one"\n    elif a == 2:\n        x = "two"\n    else:\n        return "none"\n    return x\nprint(f(1), f(2), f(3))\n' 'one two none' || fails=$((fails+1))
+run_case_trap file_missing 'f = open("no_such_file.txt")\nprint(f.read())\n' "\nFileNotFoundError: can't open 'no_such_file.txt' — it isn't one of this program's available files" || fails=$((fails+1))
 
 # --- string case/strip methods (ASCII-only on every backend, by design —
 # non-ASCII bytes pass through untouched; see runtime/src/lib.rs's
 # str_case_shift) ---
 run_case str_case_strip 's = "  Hello World  "\nprint(s.strip())\nprint(s.lstrip())\nprint(s.rstrip())\nprint("Hello World".upper())\nprint("Hello World".lower())\nprint("hELLO wORLD".capitalize())\nprint("hELLO wORLD".title())\n' 'Hello World\nHello World  \n  Hello World\nHELLO WORLD\nhello world\nHello world\nHello World' || fails=$((fails+1))
 # split()/join() used to hang on native (the generic "unknown method" trap
-# spin-loops, with zero output) — this is the regression guard.
+# then looped, with zero output) — this is the regression guard.
 run_case str_split_join 'print("  a  bb   c  ".split())\nprint("a,,b,".split(","))\nprint(", ".join(["a", "bb", "c"]))\n' "['a', 'bb', 'c']\n['a', '', 'b', '']\na, bb, c" || fails=$((fails+1))
 # find/count/index/startswith/endswith/isdigit/isalpha/zfill/replace — same
 # shape as split/join: used to hang on native (zero output), not error.
@@ -838,9 +1044,30 @@ for ecase in tests/numpy/errors/*.py; do
   run_case_trap "$ename" "$(cat "$ecase")" "$(cat "${ecase%.py}.out")" || fails=$((fails+1))
 done
 
+case_text() { sed 's/\\/\\\\/g' "$1" | tr -d '\r'; }
+
+# Whole programs against what CPython prints (tests/native/NAME.out).
+for pcase in tests/native/*.py; do
+  run_case "program_$(basename "$pcase" .py)" "$(case_text "$pcase")" "$(case_text "${pcase%.py}.out")" || fails=$((fails+1))
+done
+
+# Errors and `try` (tests/exceptions): the first two folders print what CPython
+# prints; `errors/` ends in an error nothing caught.
+for tcase in tests/exceptions/*.py tests/exceptions/missing_errors/*.py; do
+  run_case "try_$(basename "$tcase" .py)" "$(case_text "$tcase")" "$(case_text "${tcase%.py}.out")" || fails=$((fails+1))
+done
+for ecase in tests/exceptions/errors/*.py; do
+  run_case_trap "try_error_$(basename "$ecase" .py)" "$(case_text "$ecase")" "$(case_text "${ecase%.py}.out")" || fails=$((fails+1))
+done
+
+finish
 echo "---"
+if [ "${#ORDER[@]}" -eq 0 ]; then
+  echo "FAIL: no case ran"
+  exit 1
+fi
 if [ "$fails" -eq 0 ]; then
-  echo "all native-run cases passed"
+  echo "all ${#ORDER[@]} native-run cases passed"
 else
   echo "$fails case(s) FAILED"
 fi

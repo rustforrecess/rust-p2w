@@ -1,0 +1,4 @@
+drive: motors off
+program: lights off
+
+ValueError: wheel slipped

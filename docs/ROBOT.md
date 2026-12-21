@@ -10,7 +10,7 @@ where they still fit.
 
 ## What it is for
 
-One 150 g robot design for a whole class, under $80, programmed in p2w. The
+One 150 g robot design for a whole class, under $90, programmed in p2w. The
 first games are sumo with judo-style scoring, tag, and human/code handover.
 Every program runs in the browser simulator and on a Raspberry Pi Pico 2 W
 unchanged: **both targets or neither**, as for the rest of the language.
@@ -201,6 +201,23 @@ overridden. Every number is a setting, tuned in play.
 | Gap in the beam still counted as tagged | none: one missed frame releases (a setting; see "IR") |
 | Immunity after a tag releases | 3 s |
 | Signal or power loss | stop |
+| The program stops on an error | motors off before the message is sent; stays off until reset |
+| The program is silent too long | motors off, then as above; starting value 250 ms |
+
+The last two must work before a real motor is connected (step 4):
+
+- **On an error** the runtime calls `p2w_host_make_safe` (device/boot.c,
+  device/esp32s3). It is built, and calls `robot_stop`, which does nothing
+  until there is a motor driver. The driver turns the motors off there.
+- **A limit on silence** covers what raises no error: `while True: pass`. The
+  real-time layer (docs/TIMING.md, part 2) sees that the program has stopped
+  answering, turns the motors off and says so. Behind it, a hardware
+  watchdog resets the board if that layer itself stops. Neither is built. After a
+  watchdog reset the board must not run the program again by itself: it reports, and waits for
+  a person, as after an error.
+- **Motors are off at power-up**, from the first instruction and in
+  hardware (a resistor holding the driver's enable pin off), so no reset
+  can start them.
 
 Tilt is measured by the firmware, not reported by student code, so a
 program cannot claim to be upright. Scoring for lifts and flips is the game

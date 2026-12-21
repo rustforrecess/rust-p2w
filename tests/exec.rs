@@ -22,6 +22,7 @@ fn engine() -> &'static Engine {
         let mut config = Config::new();
         config.wasm_gc(true);
         config.wasm_function_references(true);
+        config.wasm_exceptions(true);
         config.cranelift_opt_level(OptLevel::None);
         Engine::new(&config).expect("engine")
     })
@@ -434,6 +435,28 @@ fn assert_raises(src: &str, message_contains: &str) {
     assert!(
         out.contains(message_contains),
         "expected {message_contains:?} in output, got:\n{out}\nprogram:\n{src}"
+    );
+}
+
+/// CPython lets six set methods take several sets at once; here each takes
+/// one, and says what to write. An instance's own method of that name is
+/// still called with all its arguments.
+#[test]
+fn a_set_method_takes_one_argument() {
+    let says = "a set method takes one argument here";
+    for call in [
+        "a.union({2}, {3})",
+        "a.intersection({2}, {3})",
+        "a.difference({2}, {3})",
+        "a.update({2}, {3})",
+        "a.intersection_update({2}, {3})",
+        "a.difference_update({2}, {3}, {4})",
+    ] {
+        assert_raises(&format!("a = {{1}}\n{call}\n"), says);
+    }
+    assert_output(
+        "class Crew:\n    def union(self, a, b):\n        return a + b\n\n\nprint(Crew().union(2, 3))\n",
+        "5\n",
     );
 }
 
@@ -1210,6 +1233,97 @@ fn index_and_key_errors() {
     );
 }
 
+/// Contracts (docs/CONTRACTS.md): a failing `requires` or `invariant` stops
+/// the program with CPython's AssertionError and message, built from the
+/// student's own text, the function or loop, the line and the values.
+/// Every expected line is what CPython 3.12 prints with stdlib/ on its path.
+#[test]
+fn contracts_fail_with_cpythons_message() {
+    for (src, want) in [
+        (
+            "from contracts import requires, invariant, implies\n\n\ndef half(n: int) -> int:\n    requires(n >= 0)\n    return n // 2\n\n\nprint(half(8))\nprint(half(-3))\n",
+            "4\n\nAssertionError: `half` needs n >= 0, but was called with n = -3 (line 5).\n",
+        ),
+        (
+            "from contracts import requires, invariant, implies\n\n\ndef span(lo: int, hi: int) -> int:\n    requires(lo <= hi and abs(lo) < 100)\n    return hi - lo\n\n\nprint(span(2, 9))\nprint(span(9,  2))\n",
+            "7\n\nAssertionError: `span` needs lo <= hi and abs(lo) < 100, but was called with lo = 9, hi = 2 (line 5).\n",
+        ),
+        (
+            "from contracts import requires, invariant, implies\n\n\ndef total(n: int) -> int:\n    t = 0\n    i = 0\n    while i < n:\n        invariant(t >= i)\n        t = t + i - 3\n        i = i + 1\n    return t\n\n\nprint(total(5))\n",
+            "\nAssertionError: the loop on line 7 should keep t >= i, but t = -3, i = 1 (line 8).\n",
+        ),
+        (
+            "from contracts import requires, invariant, implies\n\n\ndef walk(n: int) -> int:\n    s = 10\n    for k in range(n):\n        invariant(s > 0)\n        s = s - k\n    return s\n\n\nprint(walk(9))\n",
+            "\nAssertionError: the loop on line 6 should keep s > 0, but s = 0 (line 7).\n",
+        ),
+        (
+            "from contracts import requires, invariant, implies\n\n\ndef f(n: int, m: int) -> int:\n    requires(implies(n > 0, m > 0))\n    return n + m\n\n\nprint(f(-1, -5))\nprint(f(2, -5))\n",
+            "-6\n\nAssertionError: `f` needs implies(n > 0, m > 0), but was called with n = 2, m = -5 (line 5).\n",
+        ),
+        (
+            "from contracts import requires, invariant, implies\n\n\ndef g(a: int, b: int) -> int:\n    requires(all(x >= 0 for x in [a, b]))\n    return a + b\n\n\nprint(g(1, 2))\nprint(g(1, -2))\n",
+            "3\n\nAssertionError: `g` needs all(x >= 0 for x in [a, b]), but was called with a = 1, b = -2 (line 5).\n",
+        ),
+        (
+            "import contracts as c\n\n\ndef h(n: int) -> int:\n    c.requires(n != 7)\n    return n\n\n\nprint(h(3))\nprint(h(7))\n",
+            "3\n\nAssertionError: `h` needs n != 7, but was called with n = 7 (line 5).\n",
+        ),
+        (
+            "from contracts import requires as need\n\n\ndef h(n: int) -> int:\n    need(n < 10)\n    return n\n\n\nprint(h(3))\nprint(h(12))\n",
+            "3\n\nAssertionError: `h` needs n < 10, but was called with n = 12 (line 5).\n",
+        ),
+        // `ensures`: checked at each return, against the arguments as
+        // passed (`tri` changes `n`), nearest promise first when stacked.
+        (
+            "from contracts import requires, ensures, invariant\n\n\n@ensures(lambda n, result: result * 2 == n)\ndef half(n: int) -> int:\n    return n // 2\n\n\nprint(half(8))\nprint(half(9))\n",
+            "4\n\nAssertionError: `half` promised result * 2 == n, but returned 4 for n = 9 (line 4).\n",
+        ),
+        (
+            "from contracts import requires, ensures, invariant\n\n\n@ensures(lambda n, result: result == n * (n + 1) // 2)\ndef tri(n: int) -> int:\n    t = 0\n    while n > 0:\n        t = t + n\n        n = n - 1\n    return t + 1\n\n\nprint(tri(4))\n",
+            "\nAssertionError: `tri` promised result == n * (n + 1) // 2, but returned 11 for n = 4 (line 4).\n",
+        ),
+        (
+            "from contracts import requires, ensures, invariant\n\n\n@ensures(lambda a, b, r: r >= a and r >= b)\ndef big(x: int, y: int) -> int:\n    if x > y:\n        return x\n    return x\n\n\nprint(big(5, 2))\nprint(big(2, 5))\n",
+            "5\n\nAssertionError: `big` promised r >= a and r >= b, but returned 2 for x = 2, y = 5 (line 4).\n",
+        ),
+        (
+            "from contracts import requires, ensures, invariant\n\n\n@ensures(lambda n, result: result >= 0)\n@ensures(lambda n, result: result <= n)\ndef f(n: int) -> int:\n    return n - 10\n\n\nprint(f(20))\nprint(f(3))\n",
+            "10\n\nAssertionError: `f` promised result >= 0, but returned -7 for n = 3 (line 4).\n",
+        ),
+        (
+            "from contracts import requires, ensures, invariant\n\n\n@ensures(lambda n, result: result > 0)\ndef fact(n: int) -> int:\n    if n <= 1:\n        return 0\n    return n * fact(n - 1)\n\n\nprint(fact(3))\n",
+            "\nAssertionError: `fact` promised result > 0, but returned 0 for n = 1 (line 4).\n",
+        ),
+        (
+            "import contracts\n\n\n@contracts.ensures(lambda s, result: len(result) > len(s))\ndef shout(s: str) -> str:\n    return s.upper()\n\n\nprint(shout('hi'))\n",
+            "\nAssertionError: `shout` promised len(result) > len(s), but returned HI for s = hi (line 4).\n",
+        ),
+        (
+            "from contracts import ensures, implies\n\n\n@ensures(lambda n, result: implies(n > 0, result > 0))\ndef g(n: int) -> int:\n    return n - 1\n\n\nprint(g(5))\nprint(g(1))\n",
+            "4\n\nAssertionError: `g` promised implies(n > 0, result > 0), but returned 0 for n = 1 (line 4).\n",
+        ),
+        (
+            "from contracts import ensures\n\n\n@ensures(lambda xs, result: len(xs) > 0)\ndef clear(xs: list[int]) -> None:\n    while len(xs) > 0:\n        xs.pop()\n\n\nclear([1, 2])\n",
+            "\nAssertionError: `clear` promised len(xs) > 0, but returned None for xs = [] (line 4).\n",
+        ),
+    ] {
+        assert_eq!(run_expect_error(src), want, "program:\n{src}");
+    }
+    // All of them holding: nothing to see.
+    assert_eq!(
+        run(
+            "from contracts import requires, invariant, implies\n\n\ndef ok(n: int) -> int:\n    requires(n >= 0)\n    t = 0\n    i = 0\n    while i < n:\n        invariant(t >= 0)\n        invariant(implies(i > 0, t > 0))\n        t = t + i + 1\n        i = i + 1\n    return t\n\n\nprint(ok(4), ok(0))\n"
+        ),
+        "10 0\n"
+    );
+    assert_eq!(
+        run(
+            "from contracts import ensures\n\n\n@ensures(lambda n, result: result >= 0)\ndef half(n: int) -> int:\n    return n // 2\n\n\nprint(half(9), half(0))\n"
+        ),
+        "4 0\n"
+    );
+}
+
 /// `raise`: the program stops, printing the last line of CPython's
 /// traceback, `Class: message`. CPython prints `str()` of the argument
 /// (`repr()` for KeyError) and no colon when that is empty. Every expected
@@ -1241,13 +1355,13 @@ fn raise_stops_with_cpythons_last_line() {
     }
 }
 
-/// What `raise` refuses, and `try`, which isn't supported yet: each is real
-/// Python, so each is a "not supported" refusal with advice, not a syntax
-/// error.
+/// What `raise` refuses: each is real Python, so each is a "not supported"
+/// refusal with advice, not a syntax error. (What `try` refuses is in
+/// tests/exceptions/refused.)
 #[test]
 fn raise_forms_not_supported_say_what_to_write() {
     for (src, says) in [
-        ("raise\n", "name the error"),
+        ("raise\n", "Name an error"),
         (
             "raise ValueError(\"a\") from None\n",
             "raise the error on its own",
@@ -1262,10 +1376,6 @@ fn raise_forms_not_supported_say_what_to_write() {
         ),
         ("raise ValueError(\"a\", \"b\")\n", "one message"),
         ("raise ValueError(msg=\"a\")\n", "without a name"),
-        (
-            "try:\n    x = 1\nexcept ValueError:\n    x = 2\n",
-            "`try` / `except` isn't supported yet",
-        ),
     ] {
         let err = rust_p2w::try_compile(src).expect_err(src);
         assert!(err.to_string().contains(says), "{src}: got {err}");
@@ -2972,4 +3082,118 @@ fn define_host_stand_ins(linker: &mut Linker<Io>, engine: &Engine) {
                 .expect("define host stand-in");
         }
     }
+}
+
+/// The probes of these groups (tests/common) in the Stepper, which must
+/// print what the compiled programs do.
+#[test]
+fn control_flow_probes_match_in_the_stepper() {
+    let mut ran = 0;
+    for g in common::groups() {
+        if ![
+            "Leaving a with",
+            "Augmented assignment works out its target once",
+            "Loop variables",
+            "Variables with no value yet",
+            "Numbers with no answer",
+            "Keys, and errors that name their class",
+            "repr() and str() ask once",
+            "sum() of floats",
+        ]
+        .contains(&g.title)
+        {
+            continue;
+        }
+        for p in g.probes {
+            let (want, stops) = match common::probe(p.src) {
+                common::Outcome::Value(v) => (v, false),
+                common::Outcome::Trap(v) => (v, true),
+                common::Outcome::CompileError(e) => panic!("{}: {e}", p.shown),
+            };
+            let mut vm = rust_p2w::Vm::new(p.src).expect("compiles");
+            while vm.is_paused() {
+                vm.step();
+            }
+            if stops {
+                let rust_p2w::Status::Error { message, .. } = vm.status() else {
+                    panic!("{}: should stop with an error", p.shown);
+                };
+                let last = want.trim_end().lines().last().expect("a message");
+                // The Stepper names an unset variable, in CPython's words.
+                let unset = last.starts_with("NameError")
+                    && (message.contains("is not associated with a value")
+                        || message.contains("is not defined"));
+                // And it counts the arguments.
+                let arity = last == "TypeError: method called with the wrong number of arguments"
+                    && message.contains("but 0 were given");
+                assert!(unset || arity || message == last, "{}: {message}", p.shown);
+                let before = want.trim_end().strip_suffix(last).expect("ends in it");
+                assert_eq!(vm.output().trim_end(), before.trim_end(), "{}", p.shown);
+            } else {
+                assert_eq!(*vm.status(), rust_p2w::Status::Finished, "{}", p.shown);
+                assert_eq!(vm.output().trim_end(), want.trim_end(), "{}", p.shown);
+            }
+            ran += 1;
+        }
+    }
+    assert_eq!(ran, 66);
+}
+
+/// The parser stores parts of `with` and `+=` under names no program can
+/// write. A diagnostic must never show one to a student.
+#[test]
+fn diagnostics_never_show_the_parsers_own_names() {
+    let src = "def at(n):\n    return n\ndef f():\n    xs = [1]\n    with open(\"a\") as g:\n        xs[at(0)] += at(1)\n        return xs\nprint(f())\n";
+    let (_, lints) = rust_p2w::analyze(src);
+    assert!(!lints.is_empty(), "the program should have some advice");
+    for l in lints {
+        assert!(!l.message.contains("`."), "{}", l.message);
+    }
+}
+
+/// CPython's rule: EOFError only when nothing at all is left. A blank line is
+/// `""`, and a last line without its newline still counts.
+#[test]
+fn input_with_nothing_left_is_an_eof_error() {
+    assert_io("print(len(input()), input())", "\nend", "0 end\n");
+    let src = "print(input())\nprint(input())";
+    let common::Outcome::Trap(out) = common::probe("print(\"hi\")\nx = input()\nprint(x)") else {
+        panic!("input() with no input should stop the program");
+    };
+    assert_eq!(out, "hi\n\nEOFError: EOF when reading a line");
+    let mut vm = rust_p2w::Vm::new(src).expect("compiles");
+    vm.set_stdin("only one");
+    while vm.is_paused() {
+        vm.step();
+    }
+    assert_eq!(vm.output(), "only one\n");
+    assert!(
+        matches!(vm.status(), rust_p2w::Status::Error { message, .. }
+            if message == "EOFError: EOF when reading a line"),
+        "{:?}",
+        vm.status()
+    );
+}
+
+/// `sum()` of floats gives CPython's last digit (3.12 on: what each step
+/// loses to rounding is put back at the end), in the browser and in the step
+/// debugger. `tools/native_run.sh` runs the same file natively.
+#[test]
+fn sum_of_floats_is_cpythons() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/native");
+    let src = std::fs::read_to_string(dir.join("sum_of_floats.py")).expect("the program");
+    let want = std::fs::read_to_string(dir.join("sum_of_floats.out"))
+        .expect("CPython's output")
+        .replace("\r\n", "\n");
+    assert_eq!(run(&src), want, "browser");
+    let mut vm = rust_p2w::Vm::new(&src).expect("compiles");
+    while vm.is_paused() {
+        vm.step();
+    }
+    assert!(
+        matches!(vm.status(), rust_p2w::Status::Finished),
+        "{:?}",
+        vm.status()
+    );
+    assert_eq!(vm.output(), want, "step debugger");
 }

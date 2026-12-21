@@ -30,7 +30,11 @@ cat > "$OUT/run.cjs" <<'EOF'
 const fs = require('fs');
 const bytes = fs.readFileSync(process.argv[2]);
 const out = [];
-const env = { p2w_putc: (c) => out.push(c & 0xff) };
+const env = {
+  p2w_putc: (c) => out.push(c & 0xff),
+  p2w_host_make_safe: () => {},
+  p2w_host_stopped: () => { throw new Error('stopped: ' + Buffer.from(out).toString('utf8')); },
+};
 WebAssembly.instantiate(bytes, { env }).then(({ instance }) => {
   const entry = instance.exports.main || instance.exports._start;
   if (typeof entry !== 'function') throw new Error('no main/_start export');
@@ -97,6 +101,8 @@ EOF
 __attribute__((import_module("poc:guest/env"), import_name("p2w-putc")))
 extern void canon_putc(int c);
 void p2w_putc(int c) { canon_putc(c); }
+void p2w_host_make_safe(void) { }
+void p2w_host_stopped(void) { __builtin_trap(); }
 int p2w_getc(void) { return -1; } /* component PoC: no input stream yet */
 extern int main(void);
 extern int p2w_live(void);

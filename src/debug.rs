@@ -27,6 +27,21 @@ use std::rc::Rc;
 use crate::ast::{BinOp, Expr, ExprKind, Stmt, StmtKind, UnOp};
 use crate::error::CompileError;
 
+/// A set's items, and whether it is a frozenset: the same thing to read,
+/// with nothing that changes it.
+#[derive(Debug)]
+pub struct SetCell {
+    items: std::cell::RefCell<Vec<Value>>,
+    frozen: bool,
+}
+
+impl std::ops::Deref for SetCell {
+    type Target = std::cell::RefCell<Vec<Value>>;
+    fn deref(&self) -> &Self::Target {
+        &self.items
+    }
+}
+
 /// A runtime value in the debugger's own little interpreter. Distinct from the
 /// compiler's WASM representation — this one only needs to be inspectable and to
 /// print like Python.
@@ -49,8 +64,9 @@ pub enum Value {
     Tuple(Vec<Value>),
     /// Insertion-ordered unique elements (matches the compiled backends; sets are
     /// conceptually unordered, so equality below ignores order). `Rc`-shared
-    /// for the same reference-type reason as `List`.
-    Set(Rc<std::cell::RefCell<Vec<Value>>>),
+    /// for the same reference-type reason as `List`. A frozenset is one of
+    /// these with its cell marked frozen.
+    Set(Rc<SetCell>),
     /// Insertion-ordered key/value pairs, like Python dicts. `Rc`-shared for
     /// the same reference-type reason as `List`.
     Dict(Rc<std::cell::RefCell<Vec<(Value, Value)>>>),
@@ -176,7 +192,20 @@ impl Value {
         Value::List(Rc::new(std::cell::RefCell::new(v)))
     }
     fn set(v: Vec<Value>) -> Value {
-        Value::Set(Rc::new(std::cell::RefCell::new(v)))
+        Value::set_like(v, false)
+    }
+    fn frozenset(v: Vec<Value>) -> Value {
+        Value::set_like(v, true)
+    }
+    /// A set (`frozen` false) or a frozenset of these items.
+    fn set_like(v: Vec<Value>, frozen: bool) -> Value {
+        Value::Set(Rc::new(SetCell {
+            items: std::cell::RefCell::new(v),
+            frozen,
+        }))
+    }
+    fn is_frozen(&self) -> bool {
+        matches!(self, Value::Set(s) if s.frozen)
     }
     fn dict(v: Vec<(Value, Value)>) -> Value {
         Value::Dict(Rc::new(std::cell::RefCell::new(v)))
@@ -247,7 +276,9 @@ impl Value {
                 }
             }
             // Empty set prints `set()` (Python) — `{}` is an empty dict.
-            Value::Set(v) if v.borrow().is_empty() => "set()".to_string(),
+            Value::Set(v) if v.borrow().is_empty() => {
+                if v.frozen { "frozenset()" } else { "set()" }.to_string()
+            }
             Value::Set(v) => {
                 // Canonical *sorted* display when elements are homogeneously
                 // orderable; mixed-type sets fall back to insertion order. Display
@@ -258,7 +289,11 @@ impl Value {
                     .iter()
                     .map(|x| x.py_repr_with(obj))
                     .collect();
-                format!("{{{}}}", items.join(", "))
+                if v.frozen {
+                    format!("frozenset({{{}}})", items.join(", "))
+                } else {
+                    format!("{{{}}}", items.join(", "))
+                }
             }
             Value::Dict(d) => {
                 let items: Vec<String> = d
@@ -318,9 +353,11 @@ fn nested_objects(v: &Value, out: &mut Vec<Value>) {
 /// structural equality for strings/lists/dicts.
 fn py_eq(a: &Value, b: &Value) -> bool {
     match (a, b) {
-        // Instances compare by IDENTITY here (`in`, dict keys, nested
-        // containers); explicit ==/!= sites dispatch __eq__ before reaching
-        // this (see the Bin task).
+        // Instances compare by IDENTITY here. Where a class's own __eq__
+        // decides (==, !=, `in`, index, count, remove), the call-stack mode
+        // calls it before reaching this (see `schedule_eq`), and swaps a
+        // dict key or set item for the equal one already held (see
+        // `Task::Canon`), so identity is enough here.
         (Value::Object(x), Value::Object(y)) => Rc::ptr_eq(x, y),
         (Value::Str(x), Value::Str(y)) => x == y,
         (Value::None, Value::None) => true,
@@ -359,7 +396,10 @@ fn py_eq(a: &Value, b: &Value) -> bool {
 fn deep_clone(v: &Value) -> Value {
     match v {
         Value::List(items) => Value::list(items.borrow().iter().map(deep_clone).collect()),
-        Value::Set(items) => Value::set(items.borrow().iter().map(deep_clone).collect()),
+        Value::Set(items) => Value::set_like(
+            items.borrow().iter().map(deep_clone).collect(),
+            items.frozen,
+        ),
         Value::Dict(pairs) => Value::dict(
             pairs
                 .borrow()
@@ -504,7 +544,7 @@ impl Stepper {
         // Same closure conversion the compiler runs, so nested functions (and
         // their captures) behave identically here and under Run. The pass keeps
         // statement order, so stepping is unchanged for everything else.
-        let mut program = crate::hoist::hoist_nested_functions(program)?;
+        let mut program = crate::hoist::hoist_nested_functions(program, source)?;
         crate::fnval::resolve(&mut program)?; // same first-class-function desugar Run gets
         crate::check::gate(&program)?; // Step refuses what Run refuses
         let mut s = Stepper {
@@ -521,7 +561,31 @@ impl Stepper {
             watch_hit: None,
         };
         s.prime();
+        s.skip_library();
         Ok(s)
+    }
+
+    /// Run spliced library definitions (`units.py`'s, `contracts.py`'s) at
+    /// the top level without pausing: their line numbers are the library
+    /// file's, not the student's. Calls already run as one step here.
+    fn skip_library(&mut self) {
+        while self.is_paused()
+            && self
+                .pending
+                .as_ref()
+                .is_some_and(crate::modules::is_library_stmt)
+        {
+            let stmt = self.pending.take().expect("a pending statement");
+            if let Err(message) = self.exec(&stmt) {
+                // The line would be the library file's: name none.
+                self.status = Status::Error {
+                    line: None,
+                    message,
+                };
+                return;
+            }
+            self.prime();
+        }
     }
 
     /// Set the break-on-change watchpoints (expression sources). Unparseable
@@ -667,6 +731,7 @@ impl Stepper {
             return;
         }
         self.prime();
+        self.skip_library();
     }
 
     /// Run until the program finishes, errors, or is about to execute a line in
@@ -898,7 +963,7 @@ impl Stepper {
                 let stop = self.eval_int(end, "range() stop")?;
                 let step = self.eval_int(step, "range() step")?;
                 if step == 0 {
-                    return Err("range() step must not be zero".to_string());
+                    return Err("ValueError: range() step must not be zero".to_string());
                 }
                 self.stack.push(Cont::ForRange {
                     var: var.clone(),
@@ -972,7 +1037,11 @@ impl Stepper {
                 Err(raised(class, &m))
             }
             StmtKind::Import(names) => check_import(names),
-            StmtKind::ClassDef { .. } | StmtKind::SetAttr { .. } => Err(format!(
+            StmtKind::ClassDef { .. }
+            | StmtKind::SetAttr { .. }
+            | StmtKind::Reraise
+            | StmtKind::Try { .. }
+            | StmtKind::TryFinally { .. } => Err(format!(
                 "{} isn't in the step debugger yet — use Run for that",
                 describe_stmt(&s.kind)
             )),
@@ -1008,7 +1077,7 @@ impl Stepper {
 
     fn eval_int(&mut self, e: &Expr, what: &str) -> Result<i64, String> {
         let v = self.eval(e)?;
-        as_int(&v).ok_or_else(|| format!("{what} must be an integer"))
+        as_int(&v).ok_or_else(|| format!("TypeError: {what} must be an integer"))
     }
 
     /// What a for-each walks: the list itself (so the loop sees appends and
@@ -1050,7 +1119,7 @@ impl Stepper {
             ExprKind::Name(n) => scope
                 .get(n)
                 .cloned()
-                .ok_or_else(|| format!("name '{n}' is not defined")),
+                .ok_or_else(|| format!("NameError: name '{n}' is not defined")),
             ExprKind::Unary(op, inner) => {
                 let v = Self::eval_in(funcs, scope, out, inner)?;
                 match op {
@@ -1064,7 +1133,10 @@ impl Stepper {
                     UnOp::Invert => match v {
                         Value::Int(n) => Ok(Value::Int(!n)),
                         Value::Bool(b) => Ok(Value::Int(!(b as i64))),
-                        _ => Err(format!("bad operand type for unary ~: '{}'", type_name(&v))),
+                        _ => Err(format!(
+                            "TypeError: bad operand type for unary ~: '{}'",
+                            type_name(&v)
+                        )),
                     },
                 }
             }
@@ -1100,7 +1172,7 @@ impl Stepper {
                         Self::eval_in(funcs, scope, out, v)?,
                     ));
                 }
-                Ok(Value::dict(out_pairs))
+                build_dict(out_pairs)
             }
             ExprKind::Index(obj, idx) => {
                 let target = Self::eval_in(funcs, scope, out, obj)?;
@@ -1118,8 +1190,9 @@ impl Stepper {
                     |b: &Option<Box<Expr>>, what: &str| -> Result<Option<i64>, String> {
                         match b {
                             Some(e) => Ok(Some(
-                                as_int(&Self::eval_in(funcs, scope, out, e)?)
-                                    .ok_or_else(|| format!("slice {what} must be an integer"))?,
+                                as_int(&Self::eval_in(funcs, scope, out, e)?).ok_or_else(|| {
+                                    format!("TypeError: slice {what} must be an integer")
+                                })?,
                             )),
                             None => Ok(None),
                         }
@@ -1283,10 +1356,33 @@ impl Stepper {
             )));
         }
         // `sorted(seq, reverse=<bool>)` — the one builtin that takes a keyword.
-        if let Some((seq_e, rev_e)) = sorted_reverse_args(name, args) {
-            let seq = Self::eval_in(funcs, scope, out, seq_e)?;
-            let rev = Self::eval_in(funcs, scope, out, rev_e)?.truthy();
-            return sorted_values(&seq, rev);
+        if let Some(call) = sorted_keywords(name, args) {
+            let seq = Self::eval_in(funcs, scope, out, call.seq)?;
+            let rev = match call.reverse {
+                Some(e) => Self::eval_in(funcs, scope, out, e)?.truthy(),
+                None => false,
+            };
+            let Some(key) = call.key else {
+                return sorted_values(&seq, rev);
+            };
+            // key(item) for each item, as an ordinary call.
+            let item = Expr {
+                kind: ExprKind::Name(SORT_ITEM.to_string()),
+                ..call.seq.clone()
+            };
+            let key_call = Expr {
+                kind: ExprKind::Call(key.to_string(), vec![item]),
+                ..call.seq.clone()
+            };
+            let items = to_elements(&seq)?;
+            let mut keys = Vec::with_capacity(items.len());
+            for it in &items {
+                scope.insert(SORT_ITEM.to_string(), it.clone());
+                let k = Self::eval_in(funcs, scope, out, &key_call);
+                scope.remove(SORT_ITEM);
+                keys.push(k?);
+            }
+            return sort_by_keys(items, keys, rev);
         }
         let mut vals = Vec::with_capacity(args.len());
         for a in args {
@@ -1299,7 +1395,8 @@ impl Stepper {
         match (name, vals.as_slice()) {
             ("len", [v]) => match v {
                 Value::Str(s) => Ok(Value::Int(s.chars().count() as i64)),
-                Value::List(l) | Value::Set(l) => Ok(Value::Int(l.borrow().len() as i64)),
+                Value::List(l) => Ok(Value::Int(l.borrow().len() as i64)),
+                Value::Set(l) => Ok(Value::Int(l.borrow().len() as i64)),
                 Value::Tuple(l) => Ok(Value::Int(l.len() as i64)),
                 Value::Dict(d) => Ok(Value::Int(d.borrow().len() as i64)),
                 _ => Err(fill_msg(
@@ -1316,7 +1413,7 @@ impl Stepper {
             ("str", [v]) => Ok(Value::Str(v.py_str())),
             ("int", [v]) => match v {
                 Value::Int(n) => Ok(Value::Int(*n)),
-                Value::Float(f) => Ok(Value::Int(*f as i64)),
+                Value::Float(f) => float_to_int(*f),
                 Value::Bool(b) => Ok(Value::Int(if *b { 1 } else { 0 })),
                 Value::Str(s) => parse_int_str(s),
                 _ => Err(expected_number(v)),
@@ -1334,6 +1431,8 @@ impl Stepper {
             ("bool", [v]) => Ok(Value::Bool(v.truthy())),
             ("set", []) => Ok(Value::set(Vec::new())),
             ("set", [v]) => make_set(v),
+            ("frozenset", []) => Ok(Value::frozenset(Vec::new())),
+            ("frozenset", [v]) => make_set(v).map(|s| frozen(&s)),
             ("list", []) => Ok(Value::list(Vec::new())),
             ("list", [v]) => Ok(Value::list(to_elements(v)?)),
             ("tuple", []) => Ok(Value::Tuple(Vec::new())),
@@ -1556,13 +1655,14 @@ impl Stepper {
                 body,
                 ..
             } => {
-                let int =
-                    |v: Value, what: &str| as_int(&v).ok_or(format!("{what} must be an integer"));
+                let int = |v: Value, what: &str| {
+                    as_int(&v).ok_or(format!("TypeError: {what} must be an integer"))
+                };
                 let mut next = int(Self::eval_in(funcs, scope, out, start)?, "range() start")?;
                 let stop = int(Self::eval_in(funcs, scope, out, end)?, "range() stop")?;
                 let step = int(Self::eval_in(funcs, scope, out, step)?, "range() step")?;
                 if step == 0 {
-                    return Err("range() step must not be zero".to_string());
+                    return Err("ValueError: range() step must not be zero".to_string());
                 }
                 while (step > 0 && next < stop) || (step < 0 && next > stop) {
                     scope.insert(var.clone(), Value::Int(next));
@@ -1653,7 +1753,11 @@ impl Stepper {
                 "a nested function definition isn't in the step debugger yet — use Run".to_string(),
             ),
             StmtKind::Import(names) => check_import(names).map(|_| Flow::Normal),
-            StmtKind::ClassDef { .. } | StmtKind::SetAttr { .. } => Err(format!(
+            StmtKind::ClassDef { .. }
+            | StmtKind::SetAttr { .. }
+            | StmtKind::Reraise
+            | StmtKind::Try { .. }
+            | StmtKind::TryFinally { .. } => Err(format!(
                 "{} isn't in the step debugger yet — use Run for that",
                 describe_stmt(&s.kind)
             )),
@@ -1685,6 +1789,7 @@ fn assign_index_value(target: &Value, index: Value, value: Value) -> Result<(), 
             Ok(())
         }
         Value::Dict(pairs) => {
+            must_hash(&index)?;
             let mut pairs = pairs.borrow_mut();
             if let Some(slot) = pairs.iter_mut().find(|(k, _)| py_eq(k, &index)) {
                 slot.1 = value;
@@ -1746,12 +1851,17 @@ fn index_get(target: &Value, index: &Value) -> Result<Value, String> {
             }
             Ok(Value::Str(chars[real as usize].to_string()))
         }
-        Value::Dict(pairs) => pairs
-            .borrow()
-            .iter()
-            .find(|(k, _)| py_eq(k, index))
-            .map(|(_, v)| v.clone())
-            .ok_or_else(|| fill_msg(&crate::messages::KEY_MISSING, &[("key", &index.py_repr())])),
+        Value::Dict(pairs) => {
+            must_hash(index)?;
+            pairs
+                .borrow()
+                .iter()
+                .find(|(k, _)| py_eq(k, index))
+                .map(|(_, v)| v.clone())
+                .ok_or_else(|| {
+                    fill_msg(&crate::messages::KEY_MISSING, &[("key", &index.py_repr())])
+                })
+        }
         _ => Err(fill_msg(
             &crate::messages::TYPE_NOT_SUBSCRIPTABLE,
             &[("type", &type_label(target))],
@@ -1763,11 +1873,16 @@ fn index_get(target: &Value, index: &Value) -> Result<Value, String> {
 /// keys.
 fn contains(haystack: &Value, needle: &Value) -> Result<bool, String> {
     match haystack {
-        Value::List(items) | Value::Set(items) => {
+        Value::List(items) => Ok(items.borrow().iter().any(|v| py_eq(v, needle))),
+        Value::Set(items) => {
+            must_hash_in_set(needle)?;
             Ok(items.borrow().iter().any(|v| py_eq(v, needle)))
         }
         Value::Tuple(items) => Ok(items.iter().any(|v| py_eq(v, needle))),
-        Value::Dict(pairs) => Ok(pairs.borrow().iter().any(|(k, _)| py_eq(k, needle))),
+        Value::Dict(pairs) => {
+            must_hash(needle)?;
+            Ok(pairs.borrow().iter().any(|(k, _)| py_eq(k, needle)))
+        }
         Value::Str(s) => match needle {
             Value::Str(sub) => Ok(s.contains(sub.as_str())),
             _ => Err(fill_msg(
@@ -1783,14 +1898,49 @@ fn contains(haystack: &Value, needle: &Value) -> Result<bool, String> {
 }
 
 fn compare(op: BinOp, l: &Value, r: &Value) -> Result<Value, String> {
+    // Two sets: (proper) subset and superset.
+    if let (Value::Set(x), Value::Set(y)) = (l, r) {
+        let (x, y) = (x.borrow(), y.borrow());
+        let within = |a: &[Value], b: &[Value]| a.iter().all(|e| b.iter().any(|f| py_eq(f, e)));
+        return Ok(Value::Bool(match op {
+            BinOp::Lt => x.len() < y.len() && within(&x, &y),
+            BinOp::Le => within(&x, &y),
+            BinOp::Gt => y.len() < x.len() && within(&y, &x),
+            BinOp::Ge => within(&y, &x),
+            _ => unreachable!(),
+        }));
+    }
+    // Two lists or two tuples, item by item: the first pair that isn't
+    // equal decides, by the same operator; if one runs out, the lengths do.
+    let items = match (l, r) {
+        (Value::List(x), Value::List(y)) => Some((x.borrow().clone(), y.borrow().clone())),
+        (Value::Tuple(x), Value::Tuple(y)) => Some((x.clone(), y.clone())),
+        _ => None,
+    };
+    if let Some((x, y)) = items {
+        if let Some((p, q)) = x.iter().zip(&y).find(|(p, q)| !py_eq(p, q)) {
+            return compare(op, p, q);
+        }
+        let (na, nb) = (x.len(), y.len());
+        return Ok(Value::Bool(match op {
+            BinOp::Lt => na < nb,
+            BinOp::Le => na <= nb,
+            BinOp::Gt => na > nb,
+            BinOp::Ge => na >= nb,
+            _ => unreachable!(),
+        }));
+    }
     let ord = match (l, r) {
         (Value::Str(x), Value::Str(y)) => x.cmp(y),
         _ => {
             let (x, y) = (as_num(l), as_num(r));
             match (x, y) {
-                (Some(x), Some(y)) => x
-                    .partial_cmp(&y)
-                    .ok_or("can't compare these values (NaN?)")?,
+                // nan is neither less than, greater than nor equal to
+                // anything, so every one of these is False.
+                (Some(x), Some(y)) => match x.partial_cmp(&y) {
+                    Some(ord) => ord,
+                    None => return Ok(Value::Bool(false)),
+                },
                 _ => return Err(expected_number_bin(op, l, r)),
             }
         }
@@ -1804,6 +1954,51 @@ fn compare(op: BinOp, l: &Value, r: &Value) -> Result<Value, String> {
         _ => unreachable!(),
     };
     Ok(Value::Bool(res))
+}
+
+/// `sum(items, start)`. Floats are added the way CPython adds them (3.12 on):
+/// what each step loses to rounding is kept and put back at the end. The same
+/// steps as `try_sum` in runtime/src/lib.rs, which says more.
+fn sum_values(items: &Value, start: &Value) -> Result<Value, String> {
+    if !matches!(start, Value::Int(_) | Value::Bool(_) | Value::Float(_)) {
+        return Err(fill_msg(
+            &crate::messages::TYPE_EXPECTED_NUMBER,
+            &[("type", type_name(start))],
+        ));
+    }
+    let put_back = |total: f64, lost: f64| {
+        if lost != 0.0 && lost.is_finite() {
+            total + lost
+        } else {
+            total
+        }
+    };
+    let mut acc = start.clone();
+    let mut lost = 0.0f64;
+    for el in to_elements(items)? {
+        if let (Value::Float(total), Value::Float(x)) = (&acc, &el) {
+            let (total, x) = (*total, *x);
+            let next = total + x;
+            lost += if total.abs() >= x.abs() {
+                (total - next) + x
+            } else {
+                (x - next) + total
+            };
+            acc = Value::Float(next);
+            continue;
+        }
+        if let Value::Float(total) = acc
+            && !matches!(el, Value::Int(_) | Value::Bool(_))
+        {
+            acc = Value::Float(put_back(total, lost));
+            lost = 0.0;
+        }
+        acc = add(&acc, &el)?;
+    }
+    if let Value::Float(total) = acc {
+        acc = Value::Float(put_back(total, lost));
+    }
+    Ok(acc)
 }
 
 /// `+` — numeric add, string concat, or list concat.
@@ -1827,7 +2022,14 @@ fn add(l: &Value, r: &Value) -> Result<Value, String> {
 fn in_place(op: BinOp, l: &Value, r: &Value) -> Result<Value, String> {
     let out = apply_bin(op.base(), l, r)?;
     match (l, &out) {
-        (Value::List(x), Value::List(y)) | (Value::Set(x), Value::Set(y)) => {
+        (Value::List(x), Value::List(y)) => {
+            let items = y.borrow().clone();
+            *x.borrow_mut() = items;
+            Ok(l.clone())
+        }
+        // (A frozenset never changes: `fs |= x` is a new one, and only the
+        // name it is assigned to sees it.)
+        (Value::Set(x), Value::Set(y)) if !x.frozen => {
             let items = y.borrow().clone();
             *x.borrow_mut() = items;
             Ok(l.clone())
@@ -1908,12 +2110,12 @@ fn arith(op: BinOp, l: &Value, r: &Value) -> Result<Value, String> {
             Ok(num_result(x - (x / y).floor() * y, ints))
         }
         BinOp::Pow => {
-            let p = crate::crmath::cr_pow(x, y);
+            use crate::messages::{POW_COMPLEX, ZERO_DIVISION};
             // int ** non-negative int stays int.
             if ints && y >= 0.0 {
-                Ok(Value::Int(p as i64))
+                int_result(crate::crmath::cr_pow(x, y), true)
             } else {
-                Ok(Value::Float(p))
+                checked_pow(x, y, &POW_COMPLEX, &ZERO_DIVISION).map(Value::Float)
             }
         }
         _ => unreachable!(),
@@ -1937,6 +2139,41 @@ fn int_result(v: f64, ints: bool) -> Result<Value, String> {
         return Err(crate::messages::INT_OVERFLOW.text.to_string());
     }
     Ok(num_result(v, ints))
+}
+
+/// A float toward zero as a whole number, as `int()` gives it: the compiled
+/// backends' `$f_to_i` and `float_to_int`.
+fn float_to_int(x: f64) -> Result<Value, String> {
+    if x.is_nan() {
+        return Err(crate::messages::INT_FROM_NAN.text.into());
+    }
+    if x.is_infinite() {
+        return Err(crate::messages::INT_FROM_INFINITY.text.into());
+    }
+    int_result(x.trunc(), true)
+}
+
+/// `x` to the power `y`, or CPython's error: `no_answer` for a negative number
+/// to a fractional power, `pole` for zero to a negative one.
+fn checked_pow(
+    x: f64,
+    y: f64,
+    no_answer: &crate::messages::Msg,
+    pole: &crate::messages::Msg,
+) -> Result<f64, String> {
+    let r = crate::crmath::cr_pow(x, y);
+    if r.is_nan() && !x.is_nan() && !y.is_nan() {
+        return Err(no_answer.text.into());
+    }
+    if r.is_infinite() && x.is_finite() && y.is_finite() {
+        let m = if x == 0.0 {
+            pole
+        } else {
+            &crate::messages::MATH_RANGE
+        };
+        return Err(m.text.into());
+    }
+    Ok(r)
 }
 
 /// `int(<str>)` with the value model's range: a number outside i32 is an
@@ -2034,6 +2271,7 @@ fn type_name(v: &Value) -> &'static str {
         Value::Str(_) => "str",
         Value::List(_) => "list",
         Value::Tuple(_) => "tuple",
+        Value::Set(s) if s.frozen => "frozenset",
         Value::Set(_) => "set",
         Value::Dict(_) => "dict",
         Value::None => "NoneType",
@@ -2056,7 +2294,8 @@ fn describe_stmt(k: &StmtKind) -> &'static str {
     match k {
         StmtKind::Def { .. } => "defining a function",
         StmtKind::Return(_) => "`return`",
-        StmtKind::Raise { .. } => "`raise`",
+        StmtKind::Raise { .. } | StmtKind::Reraise => "`raise`",
+        StmtKind::Try { .. } | StmtKind::TryFinally { .. } => "`try`",
         StmtKind::ClassDef { .. } => "classes",
         StmtKind::SetAttr { .. } => "attribute assignment",
         StmtKind::UnpackAssign { .. } => "tuple unpacking",
@@ -2148,13 +2387,9 @@ impl CompSpec {
                 let mut pairs: Vec<(Value, Value)> = Vec::new();
                 let mut it = acc.into_iter();
                 while let (Some(k), Some(v)) = (it.next(), it.next()) {
-                    check_set_elem(&k)?;
-                    match pairs.iter_mut().find(|(x, _)| py_eq(x, &k)) {
-                        Some(slot) => slot.1 = v,
-                        None => pairs.push((k, v)),
-                    }
+                    pairs.push((k, v));
                 }
-                Ok(Value::dict(pairs))
+                build_dict(pairs)
             }
         }
     }
@@ -2174,12 +2409,10 @@ fn comp_restore(scope: &mut HashMap<String, Value>, saved: Vec<(String, Option<V
 }
 
 /// The items a comprehension's `for` walks. An instance's own `__iter__`
-/// would mean calling into it mid-loop; the step debugger doesn't yet.
+/// is a call: the call-stack mode makes it before coming here, and the
+/// step-over mode has no instances.
 fn comp_items(v: &Value) -> Result<Vec<Value>, String> {
     match v {
-        Value::Object(_) => Err(
-            "a comprehension over an object isn't in the step debugger yet — use Run".to_string(),
-        ),
         Value::Iter(_)
         | Value::List(_)
         | Value::Set(_)
@@ -2298,9 +2531,226 @@ struct VmFunc {
 /// with `None` condition meaning the `else`.
 type Branches = Rc<Vec<(Option<Expr>, Rc<Vec<Stmt>>)>>;
 
+/// An error a `try` can catch, on its way out or being handled.
+#[derive(Clone)]
+struct Caught {
+    /// Its number in `messages::CLASSES`.
+    class: usize,
+    /// `Class: message`, as it is printed if nothing catches it.
+    text: String,
+    /// The line that raised it, whatever raises it again.
+    line: Option<usize>,
+}
+
+impl Caught {
+    /// What `print(e)` shows.
+    fn message(&self) -> &str {
+        self.text.split_once(": ").map_or("", |(_, m)| m)
+    }
+}
+
+/// The class of an error from its text, if `except` can catch it: not what
+/// the subset refuses, nor the debugger's own limits (docs/EXCEPTIONS.md,
+/// "The layers").
+fn catchable_class(text: &str) -> Option<usize> {
+    let name = match text.split(':').next().unwrap_or("") {
+        "UnboundLocalError" => "NameError", // its child in CPython
+        name => name,
+    };
+    let fatal = crate::messages::ALL
+        .iter()
+        .any(|m| !m.catchable && crate::kid_messages::match_template(m.text, text).is_some());
+    if fatal {
+        return None;
+    }
+    crate::messages::class_number(name)
+}
+
+/// The `except` clauses and `else` of a `try`.
+struct Clauses {
+    handlers: Vec<(Vec<String>, Rc<Vec<Stmt>>)>,
+    else_body: Rc<Vec<Stmt>>,
+}
+
+/// Where a `finally` goes when it is done.
+enum After {
+    Nothing,
+    Raise(Caught),
+    Break,
+    Continue,
+    Return(Value),
+}
+
+/// What a walk along a list or tuple, comparing each item with one value,
+/// is for.
+enum EqGoal {
+    /// `v in xs` (`negate`: `v not in xs`).
+    In { negate: bool },
+    /// `xs.index(v)`.
+    Index,
+    /// `xs.count(v)`.
+    Count,
+    /// `xs.remove(v)`, from this list.
+    Remove(Rc<std::cell::RefCell<Vec<Value>>>),
+    /// Where the first equal item is, or -1.
+    Find,
+}
+
+/// Where a `Task::Canon` is with the key it is on.
+enum CanonStage {
+    /// Start the next key.
+    Next,
+    /// Call `__hash__` on each instance in the key (`waiting`: pop the last
+    /// answer), then look for an equal key already held.
+    Hash { waiting: bool },
+    /// Pop where the equal key is.
+    Found,
+}
+
+/// Where a finished `Task::Canon` puts its keys.
+enum CanonThen {
+    /// One key: the operand `depth` below the top.
+    Key { depth: usize },
+    /// The keys of the `n` key-value pairs on top of the operand stack.
+    DictPairs(usize),
+    /// The operand on top becomes a list of the keys.
+    Items,
+    /// The operand `depth` below the top, a whole set, dict, list or tuple
+    /// of keys, becomes one holding these keys: a dict keeps its values,
+    /// the others become a set. `hashed`: the keys came out of a set or
+    /// dict, which doesn't ask for their hashes again.
+    Whole { depth: usize, hashed: bool },
+    /// A comprehension's collected elements (`dict`: every other one).
+    Acc {
+        acc: Rc<std::cell::RefCell<Vec<Value>>>,
+        dict: bool,
+    },
+}
+
+/// The instances a key is made of: itself, or those inside a tuple.
+fn key_objects(v: &Value, out: &mut Vec<Value>) {
+    match v {
+        Value::Object(_) => out.push(v.clone()),
+        Value::Tuple(items) => items.iter().for_each(|x| key_objects(x, out)),
+        _ => {}
+    }
+}
+
+/// Whether `recv.method(x)` is a set method that walks `x`, handed an
+/// instance: its `__iter__` has to run first.
+fn walks_an_instance(recv: &Value, method: &str, args: &[Value]) -> bool {
+    matches!(recv, Value::Set(_))
+        && matches!(args, [Value::Object(_)])
+        && matches!(
+            method,
+            "union"
+                | "intersection"
+                | "difference"
+                | "symmetric_difference"
+                | "issubset"
+                | "issuperset"
+                | "isdisjoint"
+                | "update"
+                | "intersection_update"
+                | "difference_update"
+                | "symmetric_difference_update"
+        )
+}
+
+/// A dict's keys or a set's items.
+fn held_keys(v: &Value) -> Option<Vec<Value>> {
+    match v {
+        Value::Dict(d) => Some(d.borrow().iter().map(|(k, _)| k.clone()).collect()),
+        Value::Set(items) => Some(items.borrow().clone()),
+        _ => None,
+    }
+}
+
+/// The comparisons `a == b` comes down to, in the order CPython makes them:
+/// lists and tuples pair their items up, dicts the values under each key,
+/// anything else is one comparison.
+/// `None` is a pair of different lengths, which is unequal on the spot.
+fn eq_steps(a: &Value, b: &Value, out: &mut Vec<Option<(Value, Value)>>) {
+    let mut pair_up = |x: &[Value], y: &[Value]| {
+        if x.len() != y.len() {
+            out.push(None);
+        } else {
+            for (p, q) in x.iter().zip(y) {
+                eq_steps(p, q, out);
+            }
+        }
+    };
+    match (a, b) {
+        (Value::List(x), Value::List(y)) => pair_up(&x.borrow(), &y.borrow()),
+        (Value::Tuple(x), Value::Tuple(y)) => pair_up(x, y),
+        // (Keys that are instances were matched up before this: `whole_keys`.)
+        (Value::Dict(x), Value::Dict(y)) => {
+            let (x, y) = (x.borrow(), y.borrow());
+            if x.len() != y.len() {
+                out.push(None);
+                return;
+            }
+            for (k, v) in x.iter() {
+                match y.iter().find(|(yk, _)| py_eq(yk, k)) {
+                    Some((_, w)) => eq_steps(v, w, out),
+                    None => out.push(None),
+                }
+            }
+        }
+        _ => out.push(Some((a.clone(), b.clone()))),
+    }
+}
+
 /// One unit of pending work on a frame's continuation stack. Popped from the
 /// back (top). Expression tasks push their result onto the operand stack.
 enum Task {
+    /// `a == b` where a list or tuple holds an instance with its own
+    /// `__eq__`: when `waiting`, pop one comparison's answer (False ends
+    /// it); then make comparison `idx`. Pushes a bool.
+    EqAll {
+        steps: Rc<Vec<Option<(Value, Value)>>>,
+        idx: usize,
+        waiting: bool,
+    },
+    /// Compare each of `items` with `needle`, `item == needle`, until
+    /// `goal` is settled: when `waiting`, pop the answer for item `idx - 1`.
+    EqSearch {
+        items: Rc<Vec<Value>>,
+        needle: Value,
+        idx: usize,
+        goal: EqGoal,
+        found: i64,
+        waiting: bool,
+    },
+    /// Ask the instances among `new` keys what a dict or set asks, as
+    /// frames: each one's `__hash__` (a class with `__eq__` and no
+    /// `__hash__` has one that raises, see hashing.rs), then `==` against
+    /// the keys already `held`. A key equal to a held one is swapped for
+    /// it, so the task underneath, which matches instances by identity,
+    /// finds it. Then `then` puts the keys back for that task.
+    Canon {
+        new: Rc<Vec<Value>>,
+        held: Vec<Value>,
+        out: Vec<Value>,
+        to_hash: Vec<Value>,
+        stage: CanonStage,
+        then: CanonThen,
+    },
+    /// Pop the reverse flag (if the call gave one) then the sequence of
+    /// `sorted(seq, key=...)`.
+    SortedByKey {
+        key: String,
+        has_reverse: bool,
+    },
+    /// Call `key` on each item in turn (when `waiting`, pop the last
+    /// answer), then push the items ordered by those answers.
+    SortKeys {
+        key: String,
+        items: Rc<Vec<Value>>,
+        keys: Vec<Value>,
+        reverse: bool,
+        waiting: bool,
+    },
     /// A comprehension from clause `ci` on, for the names bound so far;
     /// past the last clause, evaluate the element into `acc`.
     CompClause {
@@ -2313,6 +2763,14 @@ enum Task {
         spec: Rc<CompSpec>,
         ci: usize,
         acc: Rc<std::cell::RefCell<Vec<Value>>>,
+    },
+    /// Pop what an instance's __iter__ returned for `for` clause `ci`; it
+    /// must be an iterator. Then walk it.
+    CompForIterResult {
+        spec: Rc<CompSpec>,
+        ci: usize,
+        acc: Rc<std::cell::RefCell<Vec<Value>>>,
+        owner_type: String,
     },
     /// A live `for` clause: bind item `idx`, then the clauses after it.
     CompForNext {
@@ -2379,6 +2837,10 @@ enum Task {
     RandomCall(String, usize),
     /// Pop `n` values and print them (space-joined + newline).
     Print(usize),
+    /// Print the values left, the next one last; true for the first.
+    PrintRest(Vec<Value>, bool),
+    /// Pop a value ready for display and write it.
+    WriteTop,
     /// Discard the top operand (an expression statement's result).
     Pop,
     /// Pop `argc` args and call `name` (user function -> new frame; else builtin).
@@ -2403,6 +2865,15 @@ enum Task {
     Break,
     Continue,
     Return,
+    /// Below a `try` body: an error in it looks for its clause here, and the
+    /// operands above this many are dropped. Reached when the body ends.
+    Try(Rc<Clauses>, usize),
+    /// Below a clause's body: the error it is handling.
+    Handling(Caught),
+    /// Below a `try` body with a `finally`, which every way out runs.
+    Finally(Rc<Vec<Stmt>>, usize),
+    /// Below that `finally`: carry on to where the body was going.
+    AfterFinally(After),
     /// Pop `n` values and build a list.
     BuildList(usize),
     /// Pop `n` values and build a tuple.
@@ -2483,6 +2954,22 @@ enum Task {
     /// Pop a value; store it as class `0`'s class variable `1`
     /// (`Counter.count = v` — resolved to the owning class at lowering).
     StoreClassVar(String, String),
+}
+
+impl Clauses {
+    /// The body of the first clause that catches `e`.
+    fn clause_for(&self, e: &Caught) -> Option<Rc<Vec<Stmt>>> {
+        self.handlers
+            .iter()
+            .find(|(classes, _)| {
+                classes.iter().any(|c| {
+                    crate::messages::class_number(c).is_some_and(|n| {
+                        (n..=n + crate::messages::CLASSES[n].below).contains(&e.class)
+                    })
+                })
+            })
+            .map(|(_, body)| body.clone())
+    }
 }
 
 impl Task {
@@ -2584,6 +3071,12 @@ pub struct Vm {
     /// $rnd helpers. Seeded 42 like the test hosts' env.seed, so the Vm and
     /// the compiled module produce the SAME sequence under test.
     rnd: u64,
+    /// The error being raised again: its first line and class, which its text
+    /// can't say.
+    again: Option<Caught>,
+    /// Set by a finished `Task::Canon` for the one task after it: its keys
+    /// have been asked, so it goes ahead instead of asking again.
+    keys_ready: bool,
 }
 
 impl Vm {
@@ -2592,7 +3085,7 @@ impl Vm {
         let program = crate::parser::parse(&tokens)?;
         // Closure-convert like the compiler, so a nested function that captures
         // steps the same way it Runs (and a bad capture errors identically).
-        let mut program = crate::hoist::hoist_nested_functions(program)?;
+        let mut program = crate::hoist::hoist_nested_functions(program, source)?;
         crate::fnval::resolve(&mut program)?; // same first-class-function desugar Run gets
         crate::check::gate(&program)?; // Step refuses what Run refuses
         let attr_sets = crate::attrs::slot_layouts(&program)
@@ -2623,9 +3116,75 @@ impl Vm {
             file_sources: HashMap::new(),
             open_files: Vec::new(),
             rnd: rnd_seed(42),
+            again: None,
+            keys_ready: false,
         };
         vm.settle();
+        vm.skip_library();
         Ok(vm)
+    }
+
+    /// Is the Vm about to run library code: a statement of a spliced module
+    /// (`units.py`, `contracts.py`, ...) at the top level, or anything inside
+    /// one of their functions or methods? Its line numbers are the library
+    /// file's, not the student's, so the Vm never pauses there.
+    fn in_library(&self) -> bool {
+        let Some(f) = self.frames.last() else {
+            return false;
+        };
+        if crate::modules::is_library_name(&f.func)
+            || f.class_ctx
+                .as_deref()
+                .is_some_and(crate::modules::is_library_name)
+        {
+            return true;
+        }
+        matches!(f.work.last(), Some(Task::Next(stmts, idx))
+            if stmts.get(*idx).is_some_and(crate::modules::is_library_stmt))
+    }
+
+    /// Run library code through to the next student statement, as one step.
+    fn skip_library(&mut self) {
+        while self.is_paused() && (self.in_library() || self.in_with_machinery()) {
+            self.exec_current_statement();
+            self.settle();
+        }
+    }
+
+    /// Is the next statement one the parser made of a `with`, which the
+    /// student never wrote? Not the calls of `__enter__` and `__exit__`.
+    fn in_with_machinery(&self) -> bool {
+        let Some(Task::Next(stmts, idx)) = self.frames.last().and_then(|f| f.work.last()) else {
+            return false;
+        };
+        stmts.get(*idx).is_some_and(|s| {
+            s.span == (0, 0)
+                && match &s.kind {
+                    StmtKind::Try { .. } | StmtKind::TryFinally { .. } | StmtKind::Reraise => true,
+                    StmtKind::Assign(name, e) => {
+                        name.starts_with('.')
+                            && matches!(e.kind, ExprKind::NoneLit | ExprKind::Bool(_))
+                    }
+                    _ => false,
+                }
+        })
+    }
+
+    /// The line to blame for an error: the innermost frame that is the
+    /// student's own, so an error raised inside library code (a contract's
+    /// AssertionError, a unit's TypeError) points at the student's call.
+    fn student_line(&self) -> Option<usize> {
+        self.frames
+            .iter()
+            .rev()
+            .find(|f| {
+                !crate::modules::is_library_name(&f.func)
+                    && !f
+                        .class_ctx
+                        .as_deref()
+                        .is_some_and(crate::modules::is_library_name)
+            })
+            .map(|f| f.line)
     }
 
     /// Provide input lines for `input()` during debugging (one per line), so a
@@ -2711,6 +3270,7 @@ impl Vm {
         self.last_return = None;
         self.exec_current_statement();
         self.settle();
+        self.skip_library();
         self.check_watchpoints();
     }
 
@@ -2819,9 +3379,7 @@ impl Vm {
                 return;
             }
             if let Err(msg) = self.pump_one() {
-                let line = self.frames.last().map(|f| f.line);
-                self.status = Status::Error { line, message: msg };
-                return;
+                self.raise(msg);
             }
         }
     }
@@ -2837,10 +3395,86 @@ impl Vm {
         frame.line = stmt.line;
         frame.work.push(Task::Next(stmts, idx + 1));
         if let Err(msg) = self.expand_stmt(&stmt) {
-            self.status = Status::Error {
-                line: Some(stmt.line),
-                message: msg,
-            };
+            self.raise(msg);
+        }
+    }
+
+    /// An error: on to the clause or `finally` it reaches first, or, if there
+    /// is none, stop with everything as it is, for the student to look at.
+    fn raise(&mut self, text: String) {
+        let caught = self.again.take().or_else(|| {
+            Some(Caught {
+                class: catchable_class(&text)?,
+                line: self.student_line(),
+                text: text.clone(),
+            })
+        });
+        let (line, guarded) = match &caught {
+            Some(c) => (c.line, self.first_guard(c)),
+            None => (self.student_line(), false),
+        };
+        match caught {
+            Some(c) if guarded => self.unwind(c),
+            _ => {
+                self.status = Status::Error {
+                    line,
+                    message: text,
+                }
+            }
+        }
+    }
+
+    /// Is there a clause for this error, or any `finally`, around this point?
+    fn first_guard(&self, e: &Caught) -> bool {
+        self.frames.iter().flat_map(|f| &f.work).any(|t| match t {
+            Task::Try(c, _) => c.clause_for(e).is_some(),
+            Task::Finally(..) => true,
+            _ => false,
+        })
+    }
+
+    /// Drop the work above the first clause or `finally` for `e`, and run it.
+    fn unwind(&mut self, e: Caught) {
+        while let Some(frame) = self.frames.last_mut() {
+            while let Some(task) = frame.work.pop() {
+                match task {
+                    Task::Try(clauses, operands) => {
+                        if let Some(body) = clauses.clause_for(&e) {
+                            frame.operands.truncate(operands);
+                            frame.work.push(Task::Handling(e));
+                            frame.work.push(Task::Next(body, 0));
+                            return;
+                        }
+                    }
+                    Task::Finally(body, operands) => {
+                        frame.operands.truncate(operands);
+                        frame.work.push(Task::AfterFinally(After::Raise(e)));
+                        frame.work.push(Task::Next(body, 0));
+                        return;
+                    }
+                    // A comprehension's names were only borrowed.
+                    Task::CompFinish { saved, .. } => comp_restore(&mut frame.scope, saved),
+                    _ => {}
+                }
+            }
+            self.frames.pop();
+        }
+    }
+
+    /// Leave for where `way` goes, if a `finally` is in between: run that
+    /// first. `is_end` says where the way out stops looking.
+    fn leaves_through_finally(&mut self, is_end: fn(&Task) -> bool) -> Option<Rc<Vec<Stmt>>> {
+        let work = &mut self.top().work;
+        let at = work
+            .iter()
+            .rposition(|t| is_end(t) || matches!(t, Task::Finally(..)))?;
+        if !matches!(work[at], Task::Finally(..)) {
+            return None;
+        }
+        work.truncate(at + 1);
+        match work.pop() {
+            Some(Task::Finally(body, _)) => Some(body),
+            _ => None,
         }
     }
 
@@ -2857,9 +3491,6 @@ impl Vm {
                 {
                     self.push_task(Task::Print(args.len()));
                     for a in args.iter().rev() {
-                        // Instances display via __str__/__repr__ (a frame
-                        // call), so convert each argument after evaluating it.
-                        self.push_task(Task::ToDisplay);
                         self.push_task(Task::Eval(Rc::new(a.clone())));
                     }
                 } else {
@@ -2917,6 +3548,33 @@ impl Vm {
                     },
                 };
                 self.push_task(Task::Eval(Rc::new(e)));
+            }
+            StmtKind::Reraise => {
+                let e = self.handled().ok_or("`raise` outside `except`")?;
+                let text = e.text.clone();
+                self.again = Some(e);
+                return Err(text);
+            }
+            StmtKind::Try {
+                body,
+                handlers,
+                else_body,
+            } => {
+                let clauses = Clauses {
+                    handlers: handlers
+                        .iter()
+                        .map(|h| (h.classes.clone(), Rc::new(h.body.clone())))
+                        .collect(),
+                    else_body: Rc::new(else_body.clone()),
+                };
+                let operands = self.top().operands.len();
+                self.push_task(Task::Try(Rc::new(clauses), operands));
+                self.push_task(Task::Next(Rc::new(body.clone()), 0));
+            }
+            StmtKind::TryFinally { body, finally } => {
+                let operands = self.top().operands.len();
+                self.push_task(Task::Finally(Rc::new(finally.clone()), operands));
+                self.push_task(Task::Next(Rc::new(body.clone()), 0));
             }
             StmtKind::Raise { class, message } => {
                 self.push_task(Task::Raise(class.clone()));
@@ -2989,6 +3647,7 @@ impl Vm {
                             | "__sub__"
                             | "__mul__"
                             | "__eq__"
+                            | "__hash__"
                             | "__ne__"
                             | "__iter__"
                             | "__next__"
@@ -3099,6 +3758,7 @@ impl Vm {
             return Ok(());
         }
         let task = self.top().work.pop().unwrap();
+        let keys_ready = std::mem::take(&mut self.keys_ready);
         match task {
             Task::Next(stmts, idx) => {
                 // Only reached for an exhausted block (idx >= len); a live one is
@@ -3120,8 +3780,62 @@ impl Vm {
                         !both_none
                     };
                     self.push_op(Value::Bool(is));
-                } else if matches!(l, Value::Object(_)) || matches!(r, Value::Object(_)) {
+                } else if !keys_ready
+                    && matches!(op, BinOp::In | BinOp::NotIn)
+                    && let Some(held) = held_keys(&r)
+                    && self.keys_ask(std::slice::from_ref(&l), &held)
+                {
+                    let key = l.clone();
+                    self.ask_keys(
+                        Task::Bin(op),
+                        vec![l, r],
+                        vec![key],
+                        held,
+                        CanonThen::Key { depth: 1 },
+                    );
+                } else if !keys_ready
+                    && matches!(
+                        op.base(),
+                        BinOp::BitOr
+                            | BinOp::BitAnd
+                            | BinOp::BitXor
+                            | BinOp::Sub
+                            | BinOp::Eq
+                            | BinOp::Ne
+                    )
+                    && matches!(
+                        (&l, &r),
+                        (Value::Set(_), Value::Set(_)) | (Value::Dict(_), Value::Dict(_))
+                    )
+                    && let Some((new, held, then)) = self.whole_keys(&l, &r, 0)
+                {
+                    self.ask_keys(Task::Bin(op), vec![l, r], new, held, then);
+                } else if matches!(op, BinOp::In | BinOp::NotIn)
+                    && matches!(r, Value::List(_) | Value::Tuple(_))
+                    && (self.has_own_eq(&l) || self.has_own_eq(&r))
+                {
+                    self.push_task(Task::EqSearch {
+                        items: Rc::new(to_elements(&r)?),
+                        needle: l,
+                        idx: 0,
+                        goal: EqGoal::In {
+                            negate: op == BinOp::NotIn,
+                        },
+                        found: 0,
+                        waiting: false,
+                    });
+                } else if matches!(r, Value::Object(_))
+                    || (matches!(l, Value::Object(_)) && !matches!(op, BinOp::In | BinOp::NotIn))
+                {
+                    // (An instance on the left of `in` is only looked for.)
                     self.bin_dunder(op, l, r)?;
+                } else if matches!(op, BinOp::Eq | BinOp::Ne)
+                    && (self.has_own_eq(&l) || self.has_own_eq(&r))
+                {
+                    if op == BinOp::Ne {
+                        self.push_task(Task::Unary(UnOp::Not));
+                    }
+                    self.schedule_eq(l, r)?;
                 } else {
                     self.push_op(apply_bin(op, &l, &r)?);
                 }
@@ -3190,6 +3904,260 @@ impl Vm {
                 let seq = self.pop_op()?;
                 self.push_op(sorted_values(&seq, reverse)?);
             }
+            Task::SortedByKey { key, has_reverse } => {
+                let reverse = has_reverse && self.pop_op()?.truthy();
+                let seq = self.pop_op()?;
+                self.push_task(Task::SortKeys {
+                    key,
+                    items: Rc::new(to_elements(&seq)?),
+                    keys: Vec::new(),
+                    reverse,
+                    waiting: false,
+                });
+            }
+            Task::SortKeys {
+                key,
+                items,
+                mut keys,
+                reverse,
+                waiting,
+            } => {
+                if waiting {
+                    keys.push(self.pop_op()?);
+                }
+                match items.get(keys.len()).cloned() {
+                    // key(item) is an ordinary call: a `def` gets a frame.
+                    Some(item) => {
+                        self.push_task(Task::SortKeys {
+                            key: key.clone(),
+                            items,
+                            keys,
+                            reverse,
+                            waiting: true,
+                        });
+                        self.push_op(item);
+                        self.push_task(Task::Call(key, 1));
+                    }
+                    None => self.push_op(sort_by_keys(items.to_vec(), keys, reverse)?),
+                }
+            }
+            Task::Canon {
+                new,
+                mut held,
+                mut out,
+                mut to_hash,
+                mut stage,
+                then,
+            } => {
+                while let Some(key) = new.get(out.len()).cloned() {
+                    match stage {
+                        CanonStage::Next => {
+                            if !matches!(then, CanonThen::Whole { hashed: true, .. }) {
+                                key_objects(&key, &mut to_hash);
+                            }
+                            to_hash.retain(|x| {
+                                matches!(x, Value::Object(o)
+                                    if self.resolve_method(&o.class, crate::hashing::HASH).is_some())
+                            });
+                            to_hash.reverse();
+                            stage = CanonStage::Hash { waiting: false };
+                        }
+                        CanonStage::Hash { waiting } => {
+                            if waiting {
+                                self.pop_op()?;
+                            }
+                            if let Some(obj) = to_hash.pop() {
+                                let Value::Object(o) = &obj else {
+                                    unreachable!("only instances are asked")
+                                };
+                                let (owner, _) = self
+                                    .resolve_method(&o.class, crate::hashing::HASH)
+                                    .ok_or("internal: __hash__ went away")?;
+                                self.push_task(Task::Canon {
+                                    new,
+                                    held,
+                                    out,
+                                    to_hash,
+                                    stage: CanonStage::Hash { waiting: true },
+                                    then,
+                                });
+                                return self.call_method_frame(
+                                    &owner,
+                                    crate::hashing::HASH,
+                                    obj.clone(),
+                                    Vec::new(),
+                                );
+                            }
+                            if self.has_own_eq(&key) || held.iter().any(|h| self.has_own_eq(h)) {
+                                let items = Rc::new(held.clone());
+                                self.push_task(Task::Canon {
+                                    new,
+                                    held,
+                                    out,
+                                    to_hash,
+                                    stage: CanonStage::Found,
+                                    then,
+                                });
+                                self.push_task(Task::EqSearch {
+                                    items,
+                                    needle: key,
+                                    idx: 0,
+                                    goal: EqGoal::Find,
+                                    found: 0,
+                                    waiting: false,
+                                });
+                                return Ok(());
+                            }
+                            match held.iter().find(|h| py_eq(h, &key)) {
+                                Some(h) => out.push(h.clone()),
+                                None => {
+                                    held.push(key.clone());
+                                    out.push(key);
+                                }
+                            }
+                            stage = CanonStage::Next;
+                        }
+                        CanonStage::Found => {
+                            match self.pop_op()? {
+                                Value::Int(i) if i >= 0 => out.push(held[i as usize].clone()),
+                                _ => {
+                                    held.push(key.clone());
+                                    out.push(key);
+                                }
+                            }
+                            stage = CanonStage::Next;
+                        }
+                    }
+                }
+                self.keys_ready = true;
+                match then {
+                    CanonThen::Key { depth } => {
+                        let ops = &mut self.top().operands;
+                        let at = ops.len() - 1 - depth;
+                        ops[at] = out.swap_remove(0);
+                    }
+                    CanonThen::DictPairs(n) => {
+                        let ops = &mut self.top().operands;
+                        let base = ops.len() - 2 * n;
+                        for (i, k) in out.into_iter().enumerate() {
+                            ops[base + 2 * i] = k;
+                        }
+                    }
+                    CanonThen::Items => {
+                        self.pop_op()?;
+                        self.push_op(Value::list(out));
+                    }
+                    CanonThen::Whole { depth, .. } => {
+                        let ops = &mut self.top().operands;
+                        let at = ops.len() - 1 - depth;
+                        let whole = match &ops[at] {
+                            Value::Dict(d) => {
+                                let values = d
+                                    .borrow()
+                                    .iter()
+                                    .map(|(_, v)| v.clone())
+                                    .collect::<Vec<_>>();
+                                Value::dict(out.into_iter().zip(values).collect())
+                            }
+                            whole => {
+                                let frozen = whole.is_frozen();
+                                let mut keys: Vec<Value> = Vec::new();
+                                for k in out {
+                                    if !keys.iter().any(|y| py_eq(y, &k)) {
+                                        keys.push(k);
+                                    }
+                                }
+                                Value::set_like(keys, frozen)
+                            }
+                        };
+                        ops[at] = whole;
+                    }
+                    CanonThen::Acc { acc, dict } => {
+                        let step = if dict { 2 } else { 1 };
+                        let mut acc = acc.borrow_mut();
+                        for (i, k) in out.into_iter().enumerate() {
+                            acc[i * step] = k;
+                        }
+                    }
+                }
+            }
+            Task::EqAll {
+                steps,
+                idx,
+                waiting,
+            } => {
+                if waiting && !self.pop_op()?.truthy() {
+                    self.push_op(Value::Bool(false));
+                    return Ok(());
+                }
+                match steps.get(idx).cloned() {
+                    None => self.push_op(Value::Bool(true)),
+                    Some(None) => self.push_op(Value::Bool(false)),
+                    Some(Some((a, b))) => {
+                        self.push_task(Task::EqAll {
+                            steps,
+                            idx: idx + 1,
+                            waiting: true,
+                        });
+                        self.item_eq(a, b)?;
+                    }
+                }
+            }
+            Task::EqSearch {
+                items,
+                needle,
+                idx,
+                goal,
+                mut found,
+                waiting,
+            } => {
+                if waiting && self.pop_op()?.truthy() {
+                    match &goal {
+                        EqGoal::In { negate } => {
+                            self.push_op(Value::Bool(!negate));
+                            return Ok(());
+                        }
+                        EqGoal::Index | EqGoal::Find => {
+                            self.push_op(Value::Int(idx as i64 - 1));
+                            return Ok(());
+                        }
+                        EqGoal::Remove(list) => {
+                            // An __eq__ may have changed the list meanwhile.
+                            let mut list = list.borrow_mut();
+                            if idx - 1 < list.len() {
+                                list.remove(idx - 1);
+                            }
+                            drop(list);
+                            self.push_op(Value::None);
+                            return Ok(());
+                        }
+                        EqGoal::Count => found += 1,
+                    }
+                }
+                let Some(item) = items.get(idx).cloned() else {
+                    match goal {
+                        EqGoal::In { negate } => self.push_op(Value::Bool(negate)),
+                        EqGoal::Count => self.push_op(Value::Int(found)),
+                        EqGoal::Find => self.push_op(Value::Int(-1)),
+                        EqGoal::Index => {
+                            return Err(crate::messages::VALUE_NOT_IN_SEQUENCE.text.to_string());
+                        }
+                        EqGoal::Remove(_) => {
+                            return Err(crate::messages::VALUE_LIST_REMOVE.text.to_string());
+                        }
+                    }
+                    return Ok(());
+                };
+                self.push_task(Task::EqSearch {
+                    items,
+                    needle: needle.clone(),
+                    idx: idx + 1,
+                    goal,
+                    found,
+                    waiting: true,
+                });
+                self.schedule_eq(item, needle)?;
+            }
             Task::HostCall(module, func, n) => {
                 let mut args = Vec::with_capacity(n);
                 for _ in 0..n {
@@ -3222,15 +4190,57 @@ impl Vm {
                 for _ in 0..n {
                     vals.push(self.pop_op()?);
                 }
-                vals.reverse();
-                let parts: Vec<String> = vals.iter().map(Value::py_str).collect();
-                self.output.push_str(&parts.join(" "));
-                self.output.push('\n');
+                // Popped last first, so the next to print is at the end.
+                self.push_task(Task::PrintRest(vals, true));
+            }
+            Task::PrintRest(mut vals, first) => {
+                let Some(v) = vals.pop() else {
+                    self.output.push('\n');
+                    return Ok(());
+                };
+                if !first {
+                    self.output.push(' ');
+                }
+                // Each is written as soon as its text is ready: a later one's
+                // `__repr__` can print, or raise.
+                self.push_task(Task::PrintRest(vals, false));
+                self.push_task(Task::WriteTop);
+                self.push_task(Task::ToDisplay);
+                self.push_op(v);
+            }
+            Task::WriteTop => {
+                let text = self.pop_op()?.py_str();
+                self.output.push_str(&text);
             }
             Task::Pop => {
                 self.pop_op()?;
             }
-            Task::Call(name, argc) => self.do_call(&name, argc)?,
+            Task::Call(name, argc) => {
+                if !keys_ready
+                    && (name == "set" || name == "frozenset")
+                    && argc == 1
+                    && !self.funcs.contains_key(&name)
+                    && let Some(arg) = self.top().operands.last().cloned()
+                    && !matches!(arg, Value::Object(_))
+                    && let Ok(items) = to_elements(&arg)
+                {
+                    // (An iterator is used up by that, so the list of what
+                    // it gave takes its place either way.)
+                    self.pop_op()?;
+                    self.push_op(Value::list(items.clone()));
+                    if self.keys_ask(&items, &[]) {
+                        self.ask_keys(
+                            Task::Call(name, argc),
+                            Vec::new(),
+                            items,
+                            Vec::new(),
+                            CanonThen::Items,
+                        );
+                        return Ok(());
+                    }
+                }
+                self.do_call(&name, argc)?
+            }
             Task::Raise(class) => {
                 let m = self.pop_op()?;
                 return Err(raised(&class, &m));
@@ -3285,11 +4295,14 @@ impl Vm {
                 }
             }
             Task::ForSetup(var, body) => {
-                let step = as_int(&self.pop_op()?).ok_or("range() step must be an integer")?;
-                let stop = as_int(&self.pop_op()?).ok_or("range() stop must be an integer")?;
-                let next = as_int(&self.pop_op()?).ok_or("range() start must be an integer")?;
+                let step =
+                    as_int(&self.pop_op()?).ok_or("TypeError: range() step must be an integer")?;
+                let stop =
+                    as_int(&self.pop_op()?).ok_or("TypeError: range() stop must be an integer")?;
+                let next =
+                    as_int(&self.pop_op()?).ok_or("TypeError: range() start must be an integer")?;
                 if step == 0 {
-                    return Err("range() step must not be zero".to_string());
+                    return Err("ValueError: range() step must not be zero".to_string());
                 }
                 self.push_task(Task::ForHead {
                     var,
@@ -3319,7 +4332,34 @@ impl Vm {
                     self.push_task(Task::Next(body, 0));
                 }
             }
+            Task::Try(clauses, _) => {
+                self.push_task(Task::Next(clauses.else_body.clone(), 0));
+            }
+            Task::Handling(_) => {}
+            Task::Finally(body, _) => {
+                self.push_task(Task::AfterFinally(After::Nothing));
+                self.push_task(Task::Next(body, 0));
+            }
+            Task::AfterFinally(after) => match after {
+                After::Nothing => {}
+                After::Raise(e) => {
+                    let text = e.text.clone();
+                    self.again = Some(e);
+                    return Err(text);
+                }
+                After::Break => self.push_task(Task::Break),
+                After::Continue => self.push_task(Task::Continue),
+                After::Return(v) => {
+                    self.push_op(v);
+                    self.push_task(Task::Return);
+                }
+            },
             Task::Break => {
+                if let Some(body) = self.leaves_through_finally(Task::is_loop) {
+                    self.push_task(Task::AfterFinally(After::Break));
+                    self.push_task(Task::Next(body, 0));
+                    return Ok(());
+                }
                 while let Some(t) = self.top().work.pop() {
                     if t.is_loop() {
                         break;
@@ -3327,6 +4367,11 @@ impl Vm {
                 }
             }
             Task::Continue => {
+                if let Some(body) = self.leaves_through_finally(Task::is_loop) {
+                    self.push_task(Task::AfterFinally(After::Continue));
+                    self.push_task(Task::Next(body, 0));
+                    return Ok(());
+                }
                 while let Some(t) = self.top().work.last() {
                     if t.is_loop() {
                         break;
@@ -3336,6 +4381,11 @@ impl Vm {
             }
             Task::Return => {
                 let v = self.pop_op().unwrap_or(Value::None);
+                if let Some(body) = self.leaves_through_finally(|_| false) {
+                    self.push_task(Task::AfterFinally(After::Return(v)));
+                    self.push_task(Task::Next(body, 0));
+                    return Ok(());
+                }
                 self.return_value(v);
             }
             Task::BuildList(n) => {
@@ -3380,7 +4430,38 @@ impl Vm {
             },
             Task::CompFor { spec, ci, acc } => {
                 let v = self.pop_op()?;
+                // An instance's own __iter__ runs as a frame, as in a `for`
+                // statement.
+                if let Value::Object(o) = &v {
+                    let Some((owner, _)) = self.resolve_method(&o.class, "__iter__") else {
+                        return Err(self.not_iterable(&v));
+                    };
+                    self.push_task(Task::CompForIterResult {
+                        spec,
+                        ci,
+                        acc,
+                        owner_type: type_label(&v),
+                    });
+                    return self.call_method_frame(&owner, "__iter__", v.clone(), Vec::new());
+                }
                 let items = Rc::new(comp_items(&v)?);
+                self.push_task(Task::CompForNext {
+                    spec,
+                    ci,
+                    acc,
+                    items,
+                    idx: 0,
+                });
+            }
+            Task::CompForIterResult {
+                spec,
+                ci,
+                acc,
+                owner_type,
+            } => {
+                let r = self.pop_op()?;
+                self.check_iterator(&r, &owner_type)?;
+                let items = Rc::new(comp_items(&r)?);
                 self.push_task(Task::CompForNext {
                     spec,
                     ci,
@@ -3435,6 +4516,28 @@ impl Vm {
                 acc.borrow_mut().extend(vals);
             }
             Task::CompFinish { spec, acc, saved } => {
+                let step = match spec.kind {
+                    CompKind::List => 0,
+                    CompKind::Set => 1,
+                    CompKind::Dict => 2,
+                };
+                if !keys_ready && step > 0 {
+                    let keys: Vec<Value> = acc.borrow().iter().step_by(step).cloned().collect();
+                    if self.keys_ask(&keys, &[]) {
+                        let then = CanonThen::Acc {
+                            acc: acc.clone(),
+                            dict: step == 2,
+                        };
+                        self.ask_keys(
+                            Task::CompFinish { spec, acc, saved },
+                            Vec::new(),
+                            keys,
+                            Vec::new(),
+                            then,
+                        );
+                        return Ok(());
+                    }
+                }
                 let scope = &mut self.frames.last_mut().expect("a running frame").scope;
                 comp_restore(scope, saved);
                 let built = spec.build(std::mem::take(&mut *acc.borrow_mut()))?;
@@ -3446,21 +4549,47 @@ impl Vm {
                     flat.push(self.pop_op()?);
                 }
                 flat.reverse(); // now [k0, v0, k1, v1, ...]
+                let keys: Vec<Value> = flat.iter().step_by(2).cloned().collect();
+                if !keys_ready && self.keys_ask(&keys, &[]) {
+                    self.ask_keys(
+                        Task::BuildDict(n),
+                        flat,
+                        keys,
+                        Vec::new(),
+                        CanonThen::DictPairs(n),
+                    );
+                    return Ok(());
+                }
                 let mut pairs = Vec::with_capacity(n);
                 let mut i = 0;
                 while i + 1 < flat.len() {
                     pairs.push((flat[i].clone(), flat[i + 1].clone()));
                     i += 2;
                 }
-                self.push_op(Value::dict(pairs));
+                self.push_op(build_dict(pairs)?);
             }
             Task::IndexGet => {
                 let idx = self.pop_op()?;
                 let obj = self.pop_op()?;
+                if !keys_ready
+                    && let Value::Dict(_) = &obj
+                    && let Some(held) = held_keys(&obj)
+                    && self.keys_ask(std::slice::from_ref(&idx), &held)
+                {
+                    let key = idx.clone();
+                    self.ask_keys(
+                        Task::IndexGet,
+                        vec![obj, idx],
+                        vec![key],
+                        held,
+                        CanonThen::Key { depth: 0 },
+                    );
+                    return Ok(());
+                }
                 if let Value::Object(o) = &obj {
                     let (owner, _) = self
                         .resolve_method(&o.class, "__getitem__")
-                        .ok_or("this object can't be indexed (no __getitem__)")?;
+                        .ok_or("TypeError: this object can't be indexed (no __getitem__)")?;
                     self.call_method_frame(&owner, "__getitem__", obj.clone(), vec![idx])?;
                 } else {
                     self.push_op(index_get(&obj, &idx)?);
@@ -3488,7 +4617,7 @@ impl Vm {
                 if let Value::Object(o) = &target {
                     let (owner, _) = self
                         .resolve_method(&o.class, "__getitem__")
-                        .ok_or("this object can't be indexed (no __getitem__)")?;
+                        .ok_or("TypeError: this object can't be indexed (no __getitem__)")?;
                     let fields = HashMap::from([
                         ("start".to_string(), start),
                         ("stop".to_string(), stop),
@@ -3504,11 +4633,9 @@ impl Vm {
                 let int = |v: Value, what: &str| -> Result<Option<i64>, String> {
                     match v {
                         Value::None => Ok(None),
-                        v => {
-                            Ok(Some(as_int(&v).ok_or_else(|| {
-                                format!("slice {what} must be an integer")
-                            })?))
-                        }
+                        v => Ok(Some(as_int(&v).ok_or_else(|| {
+                            format!("TypeError: slice {what} must be an integer")
+                        })?)),
                     }
                 };
                 let (start, stop, step) =
@@ -3532,13 +4659,35 @@ impl Vm {
                             .resolve_method(&o.class, &method)
                             .map(|(w, _)| w)
                             .ok_or_else(|| {
-                                format!("this object has no method '{method}' (or wrong arguments)")
+                                format!("AttributeError: this object has no method '{method}' (or wrong arguments)")
                             })?,
                         _ => unreachable!(),
                     };
                     self.call_method_frame(&owner, &method, recv, args)?;
                 } else {
-                    let result = list_method(self.top(), &name, &method, args)?;
+                    // A function can call a method on a module variable. A
+                    // list, dict or set is shared, so a copy changes it too.
+                    let mut recv = self.lookup(&name).ok_or_else(|| self.unbound(&name))?;
+                    if walks_an_instance(&recv, &method, &args) {
+                        self.walk_then(Task::MethodOnName(name, method, argc), args);
+                        return Ok(());
+                    }
+                    if !keys_ready
+                        && let Some((new, held, then)) = self.keyed_method(&recv, &method, &args)
+                    {
+                        self.ask_keys(
+                            Task::MethodOnName(name, method, argc),
+                            args,
+                            new,
+                            held,
+                            then,
+                        );
+                        return Ok(());
+                    }
+                    if self.eq_method(&recv, &method, &args) {
+                        return Ok(());
+                    }
+                    let result = container_method(&mut recv, &method, args)?;
                     self.push_op(result);
                 }
             }
@@ -3649,6 +4798,21 @@ impl Vm {
                 let value = self.pop_op()?;
                 let index = self.pop_op()?;
                 let target = self.pop_op()?;
+                if !keys_ready
+                    && let Value::Dict(_) = &target
+                    && let Some(held) = held_keys(&target)
+                    && self.keys_ask(std::slice::from_ref(&index), &held)
+                {
+                    let key = index.clone();
+                    self.ask_keys(
+                        Task::StoreIndex,
+                        vec![target, index, value],
+                        vec![key],
+                        held,
+                        CanonThen::Key { depth: 1 },
+                    );
+                    return Ok(());
+                }
                 // An instance: its __setitem__ runs as a real frame (step
                 // into it); its None result is discarded.
                 if let Value::Object(o) = &target
@@ -3745,12 +4909,37 @@ impl Vm {
                     // Not an instance: a literal/temporary receiver (e.g.
                     // `"abc".upper()`, `[3, 1].sort()`) — mutation is
                     // harmless since the value is discarded after.
+                    if walks_an_instance(&recv, &method, &args) {
+                        let mut operands = vec![recv];
+                        operands.extend(args);
+                        self.walk_then(Task::CallMethodValue(method, argc), operands);
+                        return Ok(());
+                    }
+                    if !keys_ready
+                        && let Some((new, held, then)) = self.keyed_method(&recv, &method, &args)
+                    {
+                        let mut operands = vec![recv];
+                        operands.extend(args);
+                        self.ask_keys(
+                            Task::CallMethodValue(method, argc),
+                            operands,
+                            new,
+                            held,
+                            then,
+                        );
+                        return Ok(());
+                    }
+                    if self.eq_method(&recv, &method, &args) {
+                        return Ok(());
+                    }
                     let out = container_method(&mut recv, &method, args)?;
                     self.push_op(out);
                     return Ok(());
                 };
                 let (owner, _) = self.resolve_method(&o.class, &method).ok_or_else(|| {
-                    format!("this object has no method '{method}' (or wrong arguments)")
+                    format!(
+                        "AttributeError: this object has no method '{method}' (or wrong arguments)"
+                    )
                 })?;
                 self.call_method_frame(&owner, &method, recv.clone(), args)?;
             }
@@ -3784,6 +4973,35 @@ impl Vm {
                         })?;
                     self.call_method_frame(&owner, &method, recv.clone(), args)?;
                 } else {
+                    let held = o.attrs.borrow().get(&attr).cloned();
+                    if let Some(recv) = &held
+                        && walks_an_instance(recv, &method, &args)
+                    {
+                        let mut operands = vec![basev.clone()];
+                        operands.extend(args);
+                        self.walk_then(Task::CallMethodOnAttr(attr, method, argc), operands);
+                        return Ok(());
+                    }
+                    if !keys_ready
+                        && let Some(recv) = &held
+                        && let Some((new, keys, then)) = self.keyed_method(recv, &method, &args)
+                    {
+                        let mut operands = vec![basev.clone()];
+                        operands.extend(args);
+                        self.ask_keys(
+                            Task::CallMethodOnAttr(attr, method, argc),
+                            operands,
+                            new,
+                            keys,
+                            then,
+                        );
+                        return Ok(());
+                    }
+                    if let Some(held) = held
+                        && self.eq_method(&held, &method, &args)
+                    {
+                        return Ok(());
+                    }
                     let mut cell = o.attrs.borrow_mut();
                     let slot = cell.get_mut(&attr).ok_or_else(|| {
                         fill_msg(
@@ -3863,13 +5081,25 @@ impl Vm {
                 self.push_task(Task::Eval(Rc::new((**b).clone())));
                 self.push_task(Task::Eval(Rc::new((**a).clone())));
             }
+            ExprKind::Call(name, _) if name == crate::parser::ERROR_TEXT => {
+                let e = self.handled().ok_or("no error is being handled")?;
+                self.push_op(Value::Str(e.message().to_string()));
+            }
             ExprKind::Call(name, args) => {
-                // `sorted(seq, reverse=<expr>)`: evaluate seq (bottom) then the
-                // reverse flag (top); SortedKw pops both.
-                if let Some((seq_e, rev_e)) = sorted_reverse_args(name, args) {
-                    self.push_task(Task::SortedKw);
-                    self.push_task(Task::Eval(Rc::new(rev_e.clone())));
-                    self.push_task(Task::Eval(Rc::new(seq_e.clone())));
+                // `sorted(seq, reverse=<expr>, key=<name>)`: evaluate seq
+                // (bottom) then the reverse flag (top), if there is one.
+                if let Some(call) = sorted_keywords(name, args) {
+                    self.push_task(match call.key {
+                        Some(key) => Task::SortedByKey {
+                            key: key.to_string(),
+                            has_reverse: call.reverse.is_some(),
+                        },
+                        None => Task::SortedKw,
+                    });
+                    if let Some(rev_e) = call.reverse {
+                        self.push_task(Task::Eval(Rc::new(rev_e.clone())));
+                    }
+                    self.push_task(Task::Eval(Rc::new(call.seq.clone())));
                     return Ok(());
                 }
                 // isinstance's kinds are names resolved now, never evaluated;
@@ -3886,6 +5116,10 @@ impl Vm {
                 let args = match self.funcs.get(name.as_str()) {
                     Some(f) if args.iter().any(|a| matches!(a.kind, ExprKind::Kwarg(..))) => {
                         keywords_to_positions(name, f, args)?
+                    }
+                    // `sum(items, start=x)` is `sum(items, x)`.
+                    None if name == "sum" && args.len() == 2 => {
+                        vec![args[0].clone(), crate::ast::sum_start(&args[1]).clone()]
                     }
                     _ => args.clone(),
                 };
@@ -3988,7 +5222,9 @@ impl Vm {
                         }
                         cur = c.base.clone();
                     }
-                    return Err(format!("class '{cn}' has no attribute '{attr}'"));
+                    return Err(format!(
+                        "AttributeError: class '{cn}' has no attribute '{attr}'"
+                    ));
                 }
                 self.push_task(Task::AttrGet(attr.clone()));
                 self.push_task(Task::Eval(Rc::new((**obj).clone())));
@@ -4048,8 +5284,8 @@ impl Vm {
                         && let [arg] = args.as_slice()
                         && let ExprKind::Name(xs) = &arg.kind
                     {
-                        let items = match self.frames.last_mut().and_then(|f| f.scope.get_mut(xs)) {
-                            Some(Value::List(items)) => items.clone(),
+                        let items = match self.lookup(xs) {
+                            Some(Value::List(items)) => items,
                             _ => return Err("random.shuffle() needs a list variable".into()),
                         };
                         let mut items = items.borrow_mut();
@@ -4128,6 +5364,14 @@ impl Vm {
         Ok(())
     }
 
+    /// The error the innermost clause around this point is handling.
+    fn handled(&self) -> Option<Caught> {
+        self.frames.last()?.work.iter().rev().find_map(|t| match t {
+            Task::Handling(e) => Some(e.clone()),
+            _ => None,
+        })
+    }
+
     /// Resolve a name: current frame, then module globals (read fallback) —
     /// except a function's own variable, which never falls back.
     fn lookup(&self, name: &str) -> Option<Value> {
@@ -4157,9 +5401,9 @@ impl Vm {
     fn unbound(&self, name: &str) -> String {
         match self.frames.last() {
             Some(top) if self.frames.len() > 1 && top.locals.contains(name) => format!(
-                "cannot access local variable '{name}' where it is not associated with a value"
+                "UnboundLocalError: cannot access local variable '{name}' where it is not associated with a value"
             ),
-            _ => format!("name '{name}' is not defined"),
+            _ => format!("NameError: name '{name}' is not defined"),
         }
     }
 
@@ -4263,7 +5507,8 @@ impl Vm {
         // A builtin that walks an iterable, handed an instance: its __iter__
         // runs as a frame, then the call is made again with the items.
         let walks: &[usize] = match name {
-            "list" | "tuple" | "set" | "sum" | "sorted" | "any" | "all" | "enumerate" => &[0],
+            "list" | "tuple" | "set" | "frozenset" | "sum" | "sorted" | "any" | "all"
+            | "enumerate" => &[0],
             "min" | "max" if args.len() == 1 => &[0],
             "zip" => &[0, 1],
             _ => &[],
@@ -4366,11 +5611,13 @@ impl Vm {
             Ok(())
         } else if name == "input" {
             // Host INPUT capability in the debugger: print the optional prompt,
-            // then serve a pre-supplied line (set_stdin), or "" when exhausted.
+            // then serve a pre-supplied line (set_stdin); none left is EOFError.
             if let [Value::Str(p)] = args.as_slice() {
                 self.output.push_str(p);
             }
-            let line = self.stdin.pop_front().unwrap_or_default();
+            let Some(line) = self.stdin.pop_front() else {
+                return Err(crate::messages::INPUT_END.text.into());
+            };
             self.push_op(Value::Str(line));
             Ok(())
         } else if name == "open" {
@@ -4385,19 +5632,19 @@ impl Vm {
             // for the embedder, independent of this in-run commit.
             let filename = match args.first() {
                 Some(Value::Str(s)) => s.clone(),
-                _ => return Err("open() needs a text filename".to_string()),
+                _ => return Err("TypeError: open() needs a text filename".to_string()),
             };
             let mode_str = match args.get(1) {
                 Some(Value::Str(m)) => m.as_str(),
                 None => "r",
-                Some(_) => return Err("open()'s mode must be text".to_string()),
+                Some(_) => return Err("TypeError: open()'s mode must be text".to_string()),
             };
             let (mode, content) = match mode_str {
                 "r" => {
                     let Some(content) = self.file_sources.get(&filename) else {
-                        return Err(format!(
-                            "can't open '{filename}' — it isn't one of this program's \
-                             available files"
+                        return Err(fill_msg(
+                            &crate::messages::FILE_NOT_FOUND,
+                            &[("name", &filename)],
                         ));
                     };
                     (FileMode::Read, content.clone())
@@ -4468,7 +5715,10 @@ impl Vm {
                 f.writes.push_str(text);
                 Ok(Value::Int(text.chars().count() as i64))
             }
-            ("write", [_]) => Err("write() needs text".to_string()),
+            ("write", [v]) => Err(fill_msg(
+                &crate::messages::TYPE_FILE_TEXT,
+                &[("what", "what write() is given"), ("type", &type_label(v))],
+            )),
             ("close", []) => {
                 f.closed = true;
                 if f.mode == FileMode::Write {
@@ -4657,6 +5907,194 @@ impl Vm {
         true
     }
 
+    /// Whether `v` is, or holds, an instance whose class has its own
+    /// `__eq__`: comparing it means calling that method.
+    fn has_own_eq(&self, v: &Value) -> bool {
+        let mut objs = Vec::new();
+        nested_objects(v, &mut objs);
+        objs.iter().any(
+            |x| matches!(x, Value::Object(o) if self.resolve_method(&o.class, "__eq__").is_some()),
+        )
+    }
+
+    /// Whether using `keys` in a dict or set that holds `held` means asking
+    /// an instance something: a key's `__hash__` or `__eq__`, or a held
+    /// key's `__eq__`.
+    fn keys_ask(&self, keys: &[Value], held: &[Value]) -> bool {
+        let hashes = |k: &Value| {
+            let mut objs = Vec::new();
+            key_objects(k, &mut objs);
+            objs.iter().any(|x| {
+                matches!(x, Value::Object(o)
+                    if self.resolve_method(&o.class, crate::hashing::HASH).is_some())
+            })
+        };
+        keys.iter().any(|k| hashes(k) || self.has_own_eq(k))
+            || (!keys.is_empty() && held.iter().any(|h| self.has_own_eq(h)))
+    }
+
+    /// Put `operands` back and run `again` after the operand on top, an
+    /// instance, has been walked through its `__iter__` into a list (as
+    /// `list(x)` does, each call a frame).
+    fn walk_then(&mut self, again: Task, operands: Vec<Value>) {
+        for v in operands {
+            self.push_op(v);
+        }
+        self.push_task(again);
+        self.push_task(Task::Call("list".to_string(), 1));
+    }
+
+    /// Put `operands` back and run `again` after the `new` keys are asked.
+    fn ask_keys(
+        &mut self,
+        again: Task,
+        operands: Vec<Value>,
+        new: Vec<Value>,
+        held: Vec<Value>,
+        then: CanonThen,
+    ) {
+        for v in operands {
+            self.push_op(v);
+        }
+        self.push_task(again);
+        self.push_task(Task::Canon {
+            new: Rc::new(new),
+            held,
+            out: Vec::new(),
+            to_hash: Vec::new(),
+            stage: CanonStage::Next,
+            then,
+        });
+    }
+
+    /// For `recv.method(key, ...)` that looks a key up, or
+    /// `recv.method(other)` that takes a whole set or dict, when that means
+    /// asking an instance (see `keys_ask`): the keys to ask, the keys
+    /// `recv` holds, and where the asked keys go.
+    fn keyed_method(
+        &self,
+        recv: &Value,
+        method: &str,
+        args: &[Value],
+    ) -> Option<(Vec<Value>, Vec<Value>, CanonThen)> {
+        let key = args.first()?;
+        let (keyed, whole) = match recv {
+            Value::Dict(_) => (
+                matches!(method, "get" | "pop" | "setdefault"),
+                method == "update",
+            ),
+            Value::Set(_) => (
+                matches!(method, "add" | "remove" | "discard"),
+                matches!(
+                    method,
+                    "union"
+                        | "intersection"
+                        | "difference"
+                        | "symmetric_difference"
+                        | "issubset"
+                        | "issuperset"
+                        | "isdisjoint"
+                        | "update"
+                        | "intersection_update"
+                        | "difference_update"
+                        | "symmetric_difference_update"
+                ),
+            ),
+            _ => (false, false),
+        };
+        if whole && args.len() == 1 {
+            return self.whole_keys(recv, key, 0);
+        }
+        let held = held_keys(recv).filter(|_| keyed)?;
+        let depth = args.len() - 1;
+        self.keys_ask(std::slice::from_ref(key), &held)
+            .then(|| (vec![key.clone()], held, CanonThen::Key { depth }))
+    }
+
+    /// For a set or dict `recv` combined or compared with a whole `other`
+    /// (the operand `depth` below the top), when that means asking an
+    /// instance: `other`'s keys, `recv`'s, and where the asked keys go. A
+    /// set also takes a list or tuple of items, which are hashed first.
+    fn whole_keys(
+        &self,
+        recv: &Value,
+        other: &Value,
+        depth: usize,
+    ) -> Option<(Vec<Value>, Vec<Value>, CanonThen)> {
+        let held = held_keys(recv)?;
+        let (new, hashed) = match (recv, other) {
+            (Value::Set(_), Value::Set(_)) | (Value::Dict(_), Value::Dict(_)) => {
+                (held_keys(other)?, true)
+            }
+            (Value::Set(_), Value::List(_) | Value::Tuple(_)) => (to_elements(other).ok()?, false),
+            _ => return None,
+        };
+        self.keys_ask(&new, &held)
+            .then_some((new, held, CanonThen::Whole { depth, hashed }))
+    }
+
+    /// `a == b` for two values met inside a container: the same instance is
+    /// equal without asking, as in CPython; another instance answers through
+    /// its `__eq__`.
+    fn item_eq(&mut self, a: Value, b: Value) -> Result<(), String> {
+        if let (Value::Object(x), Value::Object(y)) = (&a, &b)
+            && Rc::ptr_eq(x, y)
+        {
+            self.push_op(Value::Bool(true));
+            return Ok(());
+        }
+        if matches!(a, Value::Object(_)) || matches!(b, Value::Object(_)) {
+            return self.bin_dunder(BinOp::Eq, a, b);
+        }
+        self.push_op(Value::Bool(py_eq(&a, &b)));
+        Ok(())
+    }
+
+    /// Push `a == b`, calling each `__eq__` it takes as a frame.
+    fn schedule_eq(&mut self, a: Value, b: Value) -> Result<(), String> {
+        if !self.has_own_eq(&a) && !self.has_own_eq(&b) {
+            self.push_op(Value::Bool(py_eq(&a, &b)));
+            return Ok(());
+        }
+        let mut steps = Vec::new();
+        eq_steps(&a, &b, &mut steps);
+        self.push_task(Task::EqAll {
+            steps: Rc::new(steps),
+            idx: 0,
+            waiting: false,
+        });
+        Ok(())
+    }
+
+    /// `xs.index(v)`, `xs.count(v)` or `xs.remove(v)` where an instance's
+    /// own `__eq__` decides: start the walk and say so (true). Otherwise
+    /// false, and the caller answers it directly.
+    fn eq_method(&mut self, recv: &Value, method: &str, args: &[Value]) -> bool {
+        let [needle] = args else {
+            return false;
+        };
+        let (items, goal) = match (recv, method) {
+            (Value::List(l), "remove") => (l.borrow().clone(), EqGoal::Remove(l.clone())),
+            (Value::List(l), "index") => (l.borrow().clone(), EqGoal::Index),
+            (Value::List(l), "count") => (l.borrow().clone(), EqGoal::Count),
+            (Value::Tuple(t), "index") => (t.clone(), EqGoal::Index),
+            (Value::Tuple(t), "count") => (t.clone(), EqGoal::Count),
+            _ => return false,
+        };
+        if !self.has_own_eq(recv) && !self.has_own_eq(needle) {
+            return false;
+        }
+        self.push_task(Task::EqSearch {
+            items: Rc::new(items),
+            needle: needle.clone(),
+            idx: 0,
+            goal,
+            found: 0,
+            waiting: false,
+        });
+        true
+    }
+
     /// A binary operator with an instance operand: dispatch the dunder.
     /// `==`/`!=` try direct, then reflected, then identity (`!=` negates via
     /// a pre-pushed `not` task, so the method's own result flows through it).
@@ -4777,7 +6215,7 @@ impl Vm {
             ExprKind::NoneLit => Ok(Value::None),
             ExprKind::Name(n) => self
                 .lookup(n)
-                .ok_or_else(|| format!("name '{n}' is not defined")),
+                .ok_or_else(|| format!("NameError: name '{n}' is not defined")),
             ExprKind::Unary(op, inner) => apply_unary(*op, self.watch_eval(inner)?),
             ExprKind::Bin(BinOp::And, a, b) => {
                 let l = self.watch_eval(a)?;
@@ -4823,7 +6261,7 @@ impl Vm {
                 for (k, v) in pairs {
                     out.push((self.watch_eval(k)?, self.watch_eval(v)?));
                 }
-                Ok(Value::dict(out))
+                build_dict(out)
             }
             ExprKind::Attr(obj, name) => self.get_attr(&self.watch_eval(obj)?, name),
             _ => Err("that watch isn't supported in call-stack mode yet".to_string()),
@@ -4937,15 +6375,67 @@ pub struct ObjectFields {
     pub fields: Vec<(String, FieldValue)>,
 }
 
-/// Set members must be immutable (hashable). A list/dict/set can change, so it
-/// can't be a member — a tuple can. Mirrors the compiled backends.
-fn check_set_elem(v: &Value) -> Result<(), String> {
+/// Does CPython's type for `v` have `method`? Says whether a method this
+/// debugger doesn't run is one it lacks or one the value never had. (The
+/// names are `dir()`'s in 3.14; a bool has int's.)
+fn cpython_has_method(v: &Value, method: &str) -> bool {
+    let names = match v {
+        Value::Str(_) => {
+            "capitalize casefold center count encode endswith expandtabs find format format_map index isalnum isalpha isascii isdecimal isdigit isidentifier islower isnumeric isprintable isspace istitle isupper join ljust lower lstrip maketrans partition removeprefix removesuffix replace rfind rindex rjust rpartition rsplit rstrip split splitlines startswith strip swapcase title translate upper zfill"
+        }
+        Value::List(_) => "append clear copy count extend index insert pop remove reverse sort",
+        Value::Dict(_) => "clear copy fromkeys get items keys pop popitem setdefault update values",
+        Value::Set(s) if s.frozen => {
+            "copy difference intersection isdisjoint issubset issuperset symmetric_difference union"
+        }
+        Value::Set(_) => {
+            "add clear copy difference difference_update discard intersection intersection_update isdisjoint issubset issuperset pop remove symmetric_difference symmetric_difference_update union update"
+        }
+        Value::Tuple(_) => "count index",
+        Value::Int(_) => {
+            "as_integer_ratio bit_count bit_length conjugate from_bytes is_integer to_bytes"
+        }
+        Value::Float(_) => "as_integer_ratio conjugate from_number fromhex hex is_integer",
+        Value::Bool(_) => return cpython_has_method(&Value::Int(0), method),
+        Value::None => "",
+        _ => return true,
+    };
+    names.split(' ').any(|n| n == method)
+}
+
+/// A dict key or set member can't be something that changes: a list, dict or
+/// set, or a tuple holding one. Mirrors the compiled backends' `$must_hash`.
+fn must_hash(v: &Value) -> Result<(), String> {
     match v {
+        Value::Set(s) if s.frozen => Ok(()),
         Value::List(_) | Value::Dict(_) | Value::Set(_) => Err(fill_msg(
             &crate::messages::TYPE_UNHASHABLE,
             &[("type", &type_label(v))],
         )),
+        Value::Tuple(items) => items.iter().try_for_each(must_hash),
         _ => Ok(()),
+    }
+}
+
+/// A dict from pairs in order: a key given twice keeps its first place and
+/// takes the last value, as in CPython.
+fn build_dict(pairs: Vec<(Value, Value)>) -> Result<Value, String> {
+    let mut out: Vec<(Value, Value)> = Vec::with_capacity(pairs.len());
+    for (k, v) in pairs {
+        must_hash(&k)?;
+        match out.iter_mut().find(|(x, _)| py_eq(x, &k)) {
+            Some(slot) => slot.1 = v,
+            None => out.push((k, v)),
+        }
+    }
+    Ok(Value::dict(out))
+}
+
+/// The same for looking something up in a set, where CPython allows a set.
+fn must_hash_in_set(v: &Value) -> Result<(), String> {
+    match v {
+        Value::Set(_) => Ok(()),
+        _ => must_hash(v),
     }
 }
 
@@ -4956,7 +6446,8 @@ fn check_set_elem(v: &Value) -> Result<(), String> {
 fn to_elements(v: &Value) -> Result<Vec<Value>, String> {
     match v {
         Value::Iter(it) => Ok(it.borrow_mut().rest()),
-        Value::List(x) | Value::Set(x) => Ok(x.borrow().clone()),
+        Value::List(x) => Ok(x.borrow().clone()),
+        Value::Set(x) => Ok(x.borrow().clone()),
         Value::Tuple(x) => Ok(x.clone()),
         Value::Str(s) => Ok(s.chars().map(|c| Value::Str(c.to_string())).collect()),
         Value::Dict(d) => Ok(d.borrow().iter().map(|(k, _)| k.clone()).collect()),
@@ -4978,7 +6469,7 @@ fn slice_value(
 ) -> Result<Value, String> {
     let step = step.unwrap_or(1);
     if step == 0 {
-        return Err("slice step cannot be zero".to_string());
+        return Err("ValueError: slice step cannot be zero".to_string());
     }
     // Clamp one bound the way CPython's PySlice_AdjustIndices does.
     let adjust = |idx: i64, n: i64| -> i64 {
@@ -5142,19 +6633,22 @@ fn host_handler_args(
 ///
 /// Transcendentals ported from CORE-MATH (src/crmath.rs) are correctly
 /// rounded, the same bits the compiled backends compute from the same
-/// source, wherever the Stepper runs. The rest still use std's f64 methods:
-/// in the browser, wasm32 std routes those to the libm crate, as the
-/// compiled module does; on a native host, to the platform libm.
+/// source, wherever the Stepper runs. The rest (sqrt, fabs, floor, ceil,
+/// trunc) are std's f64 methods: exact operations with one right answer, so
+/// the same everywhere too.
 fn math_call(func: &str, args: &[Value]) -> Result<Value, String> {
     // math.pow is the one two-argument function; always float (CPython).
     if matches!(func, "pow" | "atan2" | "hypot") {
         let [a, b] = args else {
             return Err(format!("math.{func}() takes two arguments"));
         };
-        let x = as_num(a).ok_or_else(|| format!("math.{func}() needs numbers"))?;
-        let y = as_num(b).ok_or_else(|| format!("math.{func}() needs numbers"))?;
+        let x = as_num(a).ok_or_else(|| format!("TypeError: math.{func}() needs numbers"))?;
+        let y = as_num(b).ok_or_else(|| format!("TypeError: math.{func}() needs numbers"))?;
         return Ok(Value::Float(match func {
-            "pow" => crate::crmath::cr_pow(x, y),
+            "pow" => {
+                let domain = &crate::messages::MATH_DOMAIN;
+                checked_pow(x, y, domain, domain)?
+            }
             "atan2" => crate::crmath::cr_atan2(x, y),
             _ => crate::crmath::cr_hypot(x, y),
         }));
@@ -5162,8 +6656,8 @@ fn math_call(func: &str, args: &[Value]) -> Result<Value, String> {
     let [arg] = args else {
         return Err(format!("math.{func}() takes one argument"));
     };
-    let x = as_num(arg).ok_or_else(|| format!("math.{func}() needs a number"))?;
-    Ok(match func {
+    let x = as_num(arg).ok_or_else(|| format!("TypeError: math.{func}() needs a number"))?;
+    let r = match func {
         "sqrt" => Value::Float(x.sqrt()),
         "exp" => Value::Float(crate::crmath::cr_exp(x)),
         "log" => Value::Float(crate::crmath::cr_log(x)),
@@ -5179,14 +6673,34 @@ fn math_call(func: &str, args: &[Value]) -> Result<Value, String> {
         "tanh" => Value::Float(crate::crmath::cr_tanh(x)),
         "radians" => Value::Float(x * crate::codegen::RAD_PER_DEG),
         "degrees" => Value::Float(x * crate::codegen::DEG_PER_RAD),
-        "floor" => Value::Int(x.floor() as i64),
-        "ceil" => Value::Int(x.ceil() as i64),
-        "trunc" => Value::Int(x.trunc() as i64),
+        "floor" => float_to_int(x.floor())?,
+        "ceil" => float_to_int(x.ceil())?,
+        "trunc" => float_to_int(x.trunc())?,
         "isfinite" => Value::Bool(x.is_finite()),
         "isinf" => Value::Bool(x.is_infinite()),
         "isnan" => Value::Bool(x.is_nan()),
         _ => return Err(format!("math has no function '{func}'")),
-    })
+    };
+    // CPython's rule for a function with no answer, or one too large: nan from
+    // a number, or infinity from a finite one (at log's pole, 0, also "no
+    // answer"). degrees() of a huge number is infinity there too.
+    if let Value::Float(v) = r
+        && !matches!(func, "degrees" | "radians")
+    {
+        if v.is_nan() && !x.is_nan() {
+            return Err(crate::messages::MATH_DOMAIN.text.into());
+        }
+        if v.is_infinite() && x.is_finite() {
+            let pole = func.starts_with("log");
+            let m = if pole {
+                &crate::messages::MATH_DOMAIN
+            } else {
+                &crate::messages::MATH_RANGE
+            };
+            return Err(m.text.into());
+        }
+    }
+    Ok(r)
 }
 
 /// `import name1, name2, …` — `math` and `random` exist in the subset
@@ -5205,19 +6719,45 @@ fn check_import(names: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-/// If this call is `sorted(seq, reverse=<expr>)`, return `(seq, reverse-expr)`
-/// so both evaluators can handle the one keyword builtin. Any other keyword
-/// falls through to the normal (unsupported-kwarg) path.
-fn sorted_reverse_args<'a>(name: &str, args: &'a [Expr]) -> Option<(&'a Expr, &'a Expr)> {
-    if name == "sorted"
-        && args.len() == 2
-        && let ExprKind::Kwarg(k, val) = &args[1].kind
-        && k == "reverse"
-    {
-        return Some((&args[0], val));
-    }
-    None
+/// `sorted(seq, reverse=<expr>, key=<name>)`: one keyword or both, in
+/// either order.
+struct SortedCall<'a> {
+    seq: &'a Expr,
+    reverse: Option<&'a Expr>,
+    /// A function's name, as the compiler requires: a `def`, or a builtin.
+    key: Option<&'a str>,
 }
+
+/// This call's parts if it is `sorted` with keywords, so both evaluators can
+/// handle the one keyword builtin. Anything else (another keyword, a `key=`
+/// that isn't a name) falls through to the normal unsupported-keyword path.
+fn sorted_keywords<'a>(name: &str, args: &'a [Expr]) -> Option<SortedCall<'a>> {
+    if name != "sorted" || !(2..=3).contains(&args.len()) {
+        return None;
+    }
+    let mut call = SortedCall {
+        seq: &args[0],
+        reverse: None,
+        key: None,
+    };
+    for a in &args[1..] {
+        match &a.kind {
+            ExprKind::Kwarg(k, v) if k == "reverse" && call.reverse.is_none() => {
+                call.reverse = Some(&**v);
+            }
+            ExprKind::Kwarg(k, v) if k == "key" && call.key.is_none() => match &v.kind {
+                ExprKind::Name(f) => call.key = Some(f.as_str()),
+                _ => return None,
+            },
+            _ => return None,
+        }
+    }
+    Some(call)
+}
+
+/// The name the step-over mode binds each item to while it calls a `key=`
+/// function. No program can spell it.
+const SORT_ITEM: &str = "sorted item";
 
 /// Builtins beyond both debug evaluators' inline core set — numeric reductions,
 /// sorting, and the range/enumerate/zip materializers. Returns `Ok(None)` if
@@ -5314,8 +6854,9 @@ fn builtin_extra(name: &str, args: &[Value]) -> Result<Option<Value>, String> {
     ) {
         return math_call(name, args).map(Some);
     }
-    let int_arg =
-        |v: &Value, what: &str| as_int(v).ok_or_else(|| format!("{what} must be an integer"));
+    let int_arg = |v: &Value, what: &str| {
+        as_int(v).ok_or_else(|| format!("TypeError: {what} must be an integer"))
+    };
     let v = match (name, args) {
         ("range", a) if (1..=3).contains(&a.len()) => {
             let (start, stop, step) = match a {
@@ -5329,7 +6870,7 @@ fn builtin_extra(name: &str, args: &[Value]) -> Result<Option<Value>, String> {
                 _ => unreachable!(),
             };
             if step == 0 {
-                return Err("range() step must not be zero".to_string());
+                return Err("ValueError: range() step must not be zero".to_string());
             }
             let mut out = Vec::new();
             let mut i = start;
@@ -5339,13 +6880,8 @@ fn builtin_extra(name: &str, args: &[Value]) -> Result<Option<Value>, String> {
             }
             Value::list(out)
         }
-        ("sum", [v]) => {
-            let mut acc = Value::Int(0);
-            for el in to_elements(v)? {
-                acc = add(&acc, &el)?;
-            }
-            acc
-        }
+        ("sum", [v]) => sum_values(v, &Value::Int(0))?,
+        ("sum", [v, start]) => sum_values(v, start)?,
         // any()/all(): the truth of the items. An iterator handed in is used
         // up entirely (to_elements), as on the other surfaces; CPython stops
         // at the item that decides (docs/PYTHON_COMPAT.md, "Iteration").
@@ -5396,26 +6932,37 @@ fn min_max_values(args: &[Value], want_min: bool) -> Result<Value, String> {
     }
     best.ok_or_else(|| {
         format!(
-            "{}() arg is an empty sequence",
+            "ValueError: {}() arg is an empty sequence",
             if want_min { "min" } else { "max" }
         )
     })
 }
 
 fn sorted_values(seq: &Value, reverse: bool) -> Result<Value, String> {
-    let mut items = to_elements(seq)?;
+    let items = to_elements(seq)?;
+    let keys = items.clone();
+    sort_by_keys(items, keys, reverse)
+}
+
+/// `items` as a new list, ordered by `keys` (one per item).
+fn sort_by_keys(
+    mut items: Vec<Value>,
+    mut keys: Vec<Value>,
+    reverse: bool,
+) -> Result<Value, String> {
     // Stable insertion sort — same shape as the compiled backends.
-    for i in 1..items.len() {
+    for i in 1..keys.len() {
         let mut j = i;
         while j > 0 {
             let shift = if reverse {
-                py_lt(&items[j - 1], &items[j])?
+                py_lt(&keys[j - 1], &keys[j])?
             } else {
-                py_lt(&items[j], &items[j - 1])?
+                py_lt(&keys[j], &keys[j - 1])?
             };
             if !shift {
                 break;
             }
+            keys.swap(j, j - 1);
             items.swap(j, j - 1);
             j -= 1;
         }
@@ -5473,9 +7020,10 @@ fn format_value(v: &Value, spec: &str) -> Result<Value, String> {
 }
 
 fn round_value(v: &Value, ndigits: Option<i64>) -> Result<Value, String> {
-    let x = as_num(v).ok_or_else(|| format!("round() needs a number, not {}", type_name(v)))?;
+    let x = as_num(v)
+        .ok_or_else(|| format!("TypeError: round() needs a number, not {}", type_name(v)))?;
     match ndigits {
-        None => Ok(Value::Int(x.round_ties_even() as i64)),
+        None => float_to_int(x.round_ties_even()),
         // The float's exact value, rounded (decimal.rs): the same code as the
         // browser's host and the board, so 2.675 rounds to 2.67 here too.
         Some(nd) => crate::decimal::round(x, nd)
@@ -5498,12 +7046,20 @@ fn make_set(v: &Value) -> Result<Value, String> {
     let items = to_elements(v)?;
     let mut out: Vec<Value> = Vec::new();
     for it in items {
-        check_set_elem(&it)?;
+        must_hash(&it)?;
         if !out.iter().any(|y| py_eq(y, &it)) {
             out.push(it);
         }
     }
     Ok(Value::set(out))
+}
+
+/// A frozenset with a set's items.
+fn frozen(set: &Value) -> Value {
+    match set {
+        Value::Set(items) => Value::frozenset(items.borrow().clone()),
+        other => other.clone(),
+    }
 }
 
 /// A set-theory operation on two sets: `|` union, `&` intersection, `^`
@@ -5535,7 +7091,8 @@ fn set_binop(op: BinOp, l: &Value, r: &Value) -> Result<Value, String> {
             .collect(),
         _ => unreachable!("non-set-op passed to set_binop"),
     };
-    Ok(Value::set(res))
+    // The result is the kind on the left: a frozenset gives a frozenset.
+    Ok(Value::set_like(res, l.is_frozen()))
 }
 
 /// `&`/`|`/`^`: a set operation when both sides are sets, else integer bitwise
@@ -5578,15 +7135,14 @@ fn int_shift(op: BinOp, l: &Value, r: &Value) -> Result<Value, String> {
     match (as_int(l), as_int(r)) {
         (Some(x), Some(y)) => {
             if y < 0 {
-                return Err("negative shift count".to_string());
+                return Err(crate::messages::SHIFT_NEGATIVE.text.into());
             }
-            let sh = y as u32;
-            let z = match op {
-                BinOp::Shl => x.wrapping_shl(sh),
-                BinOp::Shr => x.wrapping_shr(sh),
-                _ => unreachable!(),
-            };
-            Ok(Value::Int(z))
+            match op {
+                BinOp::Shr => Ok(Value::Int(x >> y.min(31))),
+                _ if x == 0 => Ok(Value::Int(0)),
+                _ if y > 31 => Err(crate::messages::INT_OVERFLOW.text.into()),
+                _ => int_result((x << y) as f64, true),
+            }
         }
         _ => Err(expected_number_bin(op, l, r)),
     }
@@ -5599,7 +7155,7 @@ fn set_subset(a: &Value, b: &Value) -> Result<bool, String> {
             let (x, y) = (x.borrow(), y.borrow());
             Ok(x.iter().all(|e| y.iter().any(|f| py_eq(f, e))))
         }
-        _ => Err("issubset/issuperset need a set argument".to_string()),
+        _ => Err("TypeError: issubset/issuperset need a set argument".to_string()),
     }
 }
 
@@ -5802,7 +7358,7 @@ fn str_method_val(s: &str, method: &str, args: &[Value]) -> Option<Result<Value,
         )),
         ("split", [sepv]) => match arg_str(sepv, method) {
             Err(e) => Err(e),
-            Ok("") => Ok(Value::list(vec![Value::Str(s.to_string())])),
+            Ok("") => Err(crate::messages::VALUE_EMPTY_SEPARATOR.text.to_string()),
             Ok(sep) => Ok(Value::list(
                 s.split(sep).map(|w| Value::Str(w.to_string())).collect(),
             )),
@@ -5811,10 +7367,15 @@ fn str_method_val(s: &str, method: &str, args: &[Value]) -> Option<Result<Value,
             Err(e) => Err(e),
             Ok(elems) => {
                 let mut parts = Vec::with_capacity(elems.len());
-                for e in &elems {
+                for (i, e) in elems.iter().enumerate() {
                     match e {
                         Value::Str(w) => parts.push(w.as_str()),
-                        _ => return Some(Err("join() needs an iterable of strings".to_string())),
+                        _ => {
+                            return Some(Err(fill_msg(
+                                &crate::messages::TYPE_JOIN_ITEM,
+                                &[("index", &i.to_string()), ("type", &type_label(e))],
+                            )));
+                        }
                     }
                 }
                 Ok(Value::Str(parts.join(s)))
@@ -5896,13 +7457,18 @@ fn str_method_val(s: &str, method: &str, args: &[Value]) -> Option<Result<Value,
 /// Mutating set methods on the set's elements (the receiver is a set variable).
 /// Returns `None` if `method` isn't a mutating set method.
 fn set_method_mut(
-    items: &Rc<std::cell::RefCell<Vec<Value>>>,
+    items: &std::cell::RefCell<Vec<Value>>,
     method: &str,
     args: &[Value],
 ) -> Option<Result<Value, String>> {
+    if let ("discard" | "remove", [v]) = (method, args)
+        && let Err(e) = must_hash_in_set(v)
+    {
+        return Some(Err(e));
+    }
     let mut items = items.borrow_mut();
     let r = match (method, args) {
-        ("add", [v]) => match check_set_elem(v) {
+        ("add", [v]) => match must_hash(v) {
             Err(e) => Err(e),
             Ok(()) => {
                 if !items.iter().any(|y| py_eq(y, v)) {
@@ -5920,7 +7486,10 @@ fn set_method_mut(
                 items.remove(i);
                 Ok(Value::None)
             }
-            None => Err(format!("{} is not in the set", v.py_repr())),
+            None => Err(fill_msg(
+                &crate::messages::KEY_MISSING,
+                &[("key", &v.py_repr())],
+            )),
         },
         // Our sets are insertion-ordered, so pop removes the last element.
         ("pop", []) => items
@@ -5936,12 +7505,23 @@ fn set_method_mut(
 }
 
 /// Non-mutating set methods on a set value. Returns `None` if `recv` isn't a set
-/// or `method` isn't a non-mutating set method. Binary-op methods require a set
-/// argument (matching the compiled backends).
+/// or `method` isn't a non-mutating set method. The argument is anything a loop
+/// takes, as in CPython.
 fn set_method_val(recv: &Value, method: &str, args: &[Value]) -> Option<Result<Value, String>> {
     if !matches!(recv, Value::Set(_)) {
         return None;
     }
+    let other;
+    let args = match args {
+        [o] if !matches!(o, Value::Set(_)) => match make_set(o) {
+            Ok(s) => {
+                other = [s];
+                &other[..]
+            }
+            Err(e) => return Some(Err(e)),
+        },
+        _ => args,
+    };
     let r = match (method, args) {
         ("union", [o]) => set_binop(BinOp::BitOr, recv, o),
         ("intersection", [o]) => set_binop(BinOp::BitAnd, recv, o),
@@ -5949,8 +7529,10 @@ fn set_method_val(recv: &Value, method: &str, args: &[Value]) -> Option<Result<V
         ("symmetric_difference", [o]) => set_binop(BinOp::BitXor, recv, o),
         ("issubset", [o]) => set_subset(recv, o).map(Value::Bool),
         ("issuperset", [o]) => set_subset(o, recv).map(Value::Bool),
+        ("isdisjoint", [o]) => set_binop(BinOp::BitAnd, recv, o)
+            .map(|both| Value::Bool(matches!(&both, Value::Set(s) if s.borrow().is_empty()))),
         ("copy", []) => match recv {
-            Value::Set(items) => Ok(Value::set(items.borrow().clone())),
+            Value::Set(items) => Ok(Value::set_like(items.borrow().clone(), items.frozen)),
             _ => unreachable!("guarded by the matches! check above"),
         },
         _ => return None,
@@ -6006,7 +7588,10 @@ fn apply_unary(op: UnOp, v: Value) -> Result<Value, String> {
         UnOp::Invert => match v {
             Value::Int(n) => Ok(Value::Int(!n)),
             Value::Bool(b) => Ok(Value::Int(!(b as i64))),
-            _ => Err(format!("bad operand type for unary ~: '{}'", type_name(&v))),
+            _ => Err(format!(
+                "TypeError: bad operand type for unary ~: '{}'",
+                type_name(&v)
+            )),
         },
     }
 }
@@ -6034,7 +7619,8 @@ fn value_is_builtin(v: &Value, b: &str) -> bool {
         "str" => matches!(v, Value::Str(_)),
         "list" => matches!(v, Value::List(_)),
         "tuple" => matches!(v, Value::Tuple(_)),
-        "set" => matches!(v, Value::Set(_)),
+        "set" => matches!(v, Value::Set(s) if !s.frozen),
+        "frozenset" => v.is_frozen(),
         "dict" => matches!(v, Value::Dict(_)),
         _ => false,
     }
@@ -6045,7 +7631,8 @@ fn call_builtin(name: &str, args: &[Value]) -> Result<Value, String> {
     match (name, args) {
         ("len", [v]) => match v {
             Value::Str(s) => Ok(Value::Int(s.chars().count() as i64)),
-            Value::List(l) | Value::Set(l) => Ok(Value::Int(l.borrow().len() as i64)),
+            Value::List(l) => Ok(Value::Int(l.borrow().len() as i64)),
+            Value::Set(l) => Ok(Value::Int(l.borrow().len() as i64)),
             Value::Tuple(l) => Ok(Value::Int(l.len() as i64)),
             Value::Dict(d) => Ok(Value::Int(d.borrow().len() as i64)),
             _ => Err(fill_msg(
@@ -6062,7 +7649,7 @@ fn call_builtin(name: &str, args: &[Value]) -> Result<Value, String> {
         ("str", [v]) => Ok(Value::Str(v.py_str())),
         ("int", [v]) => match v {
             Value::Int(n) => Ok(Value::Int(*n)),
-            Value::Float(f) => Ok(Value::Int(*f as i64)),
+            Value::Float(f) => float_to_int(*f),
             Value::Bool(b) => Ok(Value::Int(if *b { 1 } else { 0 })),
             Value::Str(s) => parse_int_str(s),
             _ => Err(expected_number(v)),
@@ -6080,6 +7667,8 @@ fn call_builtin(name: &str, args: &[Value]) -> Result<Value, String> {
         ("bool", [v]) => Ok(Value::Bool(v.truthy())),
         ("set", []) => Ok(Value::set(Vec::new())),
         ("set", [v]) => make_set(v),
+        ("frozenset", []) => Ok(Value::frozenset(Vec::new())),
+        ("frozenset", [v]) => make_set(v).map(|s| frozen(&s)),
         ("list", []) => Ok(Value::list(Vec::new())),
         ("list", [v]) => Ok(Value::list(to_elements(v)?)),
         ("tuple", []) => Ok(Value::Tuple(Vec::new())),
@@ -6113,24 +7702,16 @@ fn call_builtin(name: &str, args: &[Value]) -> Result<Value, String> {
     }
 }
 
-/// `name.method(args)` on a list variable in `frame`'s scope (append / pop).
-fn list_method(
-    frame: &mut VmFrame,
-    name: &str,
-    method: &str,
-    args: Vec<Value>,
-) -> Result<Value, String> {
-    let recv = frame
-        .scope
-        .get_mut(name)
-        .ok_or_else(|| format!("name '{name}' is not defined"))?;
-    container_method(recv, method, args)
-}
-
 /// A container method against a mutable VALUE — shared by variable receivers
 /// (`xs.append(..)`, via the scope slot) and attribute receivers
 /// (`self.tricks.append(..)`, via the instance's attrs cell).
 fn container_method(recv: &mut Value, method: &str, args: Vec<Value>) -> Result<Value, String> {
+    if !cpython_has_method(recv, method) {
+        return Err(fill_msg(
+            &crate::messages::ATTR_MISSING,
+            &[("type", &type_label(recv)), ("name", method)],
+        ));
+    }
     let unsupported =
         || format!(".{method}() isn't in the step debugger's call-stack mode yet — use Run");
     match recv {
@@ -6170,14 +7751,17 @@ fn container_method(recv: &mut Value, method: &str, args: Vec<Value>) -> Result<
                     Ok(items.remove(real as usize))
                 }
                 // Stable insertion sort via `py_lt` — same shape as `sorted()`.
+                // On a copy: if two can't be compared, the list stays as it was.
                 ("sort", []) => {
-                    for i in 1..items.len() {
+                    let mut sorted = items.clone();
+                    for i in 1..sorted.len() {
                         let mut j = i;
-                        while j > 0 && py_lt(&items[j], &items[j - 1])? {
-                            items.swap(j, j - 1);
+                        while j > 0 && py_lt(&sorted[j], &sorted[j - 1])? {
+                            sorted.swap(j, j - 1);
                             j -= 1;
                         }
                     }
+                    *items = sorted;
                     Ok(Value::None)
                 }
                 ("reverse", []) => {
@@ -6220,8 +7804,42 @@ fn container_method(recv: &mut Value, method: &str, args: Vec<Value>) -> Result<
             _ => Err(unsupported()),
         },
         Value::Set(items) => {
+            if args.len() > 1
+                && matches!(
+                    method,
+                    "union"
+                        | "intersection"
+                        | "difference"
+                        | "update"
+                        | "intersection_update"
+                        | "difference_update"
+                )
+            {
+                return Err(crate::messages::TYPE_SET_ONE_ARGUMENT.text.to_string());
+            }
             if let Some(res) = set_method_mut(items, method, &args) {
                 return res;
+            }
+            // The in-place forms: the operator, and the set takes the result.
+            let in_place = match method {
+                "update" => Some(BinOp::BitOr),
+                "intersection_update" => Some(BinOp::BitAnd),
+                "difference_update" => Some(BinOp::Sub),
+                "symmetric_difference_update" => Some(BinOp::BitXor),
+                _ => None,
+            };
+            if let (Some(op), [o]) = (in_place, args.as_slice()) {
+                let other = match o {
+                    Value::Set(_) => o.clone(),
+                    _ => make_set(o)?,
+                };
+                let result = set_binop(op, &Value::Set(items.clone()), &other)?;
+                let Value::Set(result) = result else {
+                    unreachable!("set_binop makes a set")
+                };
+                let result = result.borrow().clone();
+                *items.borrow_mut() = result;
+                return Ok(Value::None);
             }
             // Non-mutating methods need the value; clone the set and dispatch.
             let recv = Value::Set(items.clone());
@@ -6229,7 +7847,20 @@ fn container_method(recv: &mut Value, method: &str, args: Vec<Value>) -> Result<
         }
         Value::Dict(pairs) => {
             let mut pairs = pairs.borrow_mut();
+            if let ("get" | "pop" | "setdefault", [k, ..]) = (method, args.as_slice()) {
+                must_hash(k)?;
+            }
             match (method, args.as_slice()) {
+                ("get", [k] | [k, _]) => Ok(pairs
+                    .iter()
+                    .find(|(dk, _)| py_eq(dk, k))
+                    .map(|(_, v)| v.clone())
+                    .or_else(|| args.get(1).cloned())
+                    .unwrap_or(Value::None)),
+                ("pop", [k, default]) => match pairs.iter().position(|(dk, _)| py_eq(dk, k)) {
+                    Some(i) => Ok(pairs.remove(i).1),
+                    None => Ok(default.clone()),
+                },
                 ("pop", [k]) => match pairs.iter().position(|(dk, _)| py_eq(dk, k)) {
                     Some(i) => Ok(pairs.remove(i).1),
                     None => Err(fill_msg(
@@ -6239,7 +7870,15 @@ fn container_method(recv: &mut Value, method: &str, args: Vec<Value>) -> Result<
                 },
                 ("update", [other]) => {
                     let Value::Dict(extra) = other else {
-                        return Err(".update() needs a dict argument".to_string());
+                        return Err(match other {
+                            Value::Str(_) | Value::List(_) | Value::Set(_) | Value::Tuple(_) => {
+                                crate::messages::TYPE_UPDATE_PAIRS.text.to_string()
+                            }
+                            _ => fill_msg(
+                                &crate::messages::TYPE_OBJ_NOT_ITERABLE,
+                                &[("type", &type_label(other))],
+                            ),
+                        });
                     };
                     for (k, v) in extra.borrow().iter() {
                         match pairs.iter_mut().find(|(dk, _)| py_eq(dk, k)) {
@@ -6974,6 +8613,40 @@ mod tests {
         }
     }
 
+    /// A comprehension over an instance calls its `__iter__` as a frame,
+    /// once per time the `for` clause starts, as a `for` statement does.
+    /// Expected output is CPython's.
+    #[test]
+    fn a_comprehension_walks_an_instance_through_its_iter() {
+        let src = "class Route:\n    def __init__(self, stops):\n        self.stops = stops\n\n    def __iter__(self):\n        print(\"asked\")\n        return iter(self.stops)\n\n\nclass Bare:\n    pass\n\n\nclass Wrong:\n    def __iter__(self):\n        return 5\n\n\nr = Route([3, 8, 5])\nprint([s * 2 for s in r if s != 8])\nprint([(a, b) for a in r for b in r if a < b])\nfor bad in [Bare(), Wrong()]:\n    try:\n        print([x for x in bad])\n    except TypeError as e:\n        print(\"TypeError:\", e)\n";
+        assert_eq!(
+            vm_run(src),
+            "asked\n[6, 10]\nasked\nasked\nasked\nasked\n[(3, 8), (3, 5), (5, 8)]\nTypeError: 'Bare' object is not iterable\nTypeError: iter() returned non-iterator of type 'int'\n"
+        );
+    }
+
+    /// A class's own `__eq__` decides `in`, `index`, `count`, `remove` and
+    /// `==` of lists and tuples that hold its instances, called as a frame
+    /// in CPython's order (the item on the left, the same instance equal
+    /// without asking); `sorted(key=...)` calls its function the same way.
+    /// Expected output is CPython's.
+    #[test]
+    fn containers_ask_a_class_for_its_eq_and_sorted_calls_its_key() {
+        let src = "class Stop:\n    def __init__(self, name, km):\n        self.name = name\n        self.km = km\n\n    def __eq__(self, other):\n        print(\"compare\", self.name, other.name)\n        return self.name == other.name\n\n    def __repr__(self):\n        return \"Stop(\" + self.name + \")\"\n\n\nclass Plain:\n    pass\n\n\nclass Trip:\n    def __init__(self):\n        self.stops = [Stop(\"dock\", 4), Stop(\"ramp\", 1)]\n\n    def drop(self, name):\n        self.stops.remove(Stop(name, 0))\n        return self.stops.count(Stop(\"ramp\", 0))\n\n\ndef by_km(stop):\n    return stop.km\n\n\ndef name_of(stop):\n    print(\"key\", stop.name)\n    return stop.name\n\n\nroute = [Stop(\"dock\", 4), Stop(\"ramp\", 1), Stop(\"goal\", 9)]\nprint(Stop(\"ramp\", 0) in route)\nprint(Stop(\"pit\", 0) not in route)\nprint(route[2] in route)\nprint(route.index(Stop(\"goal\", 0)))\nprint(route.count(Stop(\"ramp\", 0)))\nprint(Stop(\"a\", 1) in (Stop(\"a\", 2), Stop(\"b\", 3)))\nprint((Stop(\"a\", 1), Stop(\"b\", 1)).index(Stop(\"b\", 0)))\nprint(route == [Stop(\"dock\", 0), Stop(\"ramp\", 0), Stop(\"goal\", 0)])\nprint(route != [Stop(\"dock\", 0), Stop(\"ramp\", 0), Stop(\"x\", 0)])\nprint(route == [Stop(\"dock\", 0), Stop(\"ramp\", 0)])\nprint((Stop(\"a\", 1), 2) == (Stop(\"a\", 5), 2))\nprint((Stop(\"a\", 1), 2) == (Stop(\"a\", 5), 3))\nprint([[Stop(\"a\", 1)], 7] == [[Stop(\"a\", 2)], 7])\nprint([Stop(\"a\", 1)] in [[Stop(\"b\", 1)], [Stop(\"a\", 1)]])\np = Plain()\nprint(p in [Plain(), p], Plain() in [p], [p] == [p], [p] == [Plain()])\nprint(sorted(route, key=by_km))\nprint(sorted(route, key=by_km, reverse=True))\nprint(sorted(route, reverse=True, key=name_of))\nprint(sorted([\"ramp\", \"to\", \"goal\"], key=len), sorted([-3, 1, -2], key=abs, reverse=True))\nroute.remove(Stop(\"ramp\", 0))\nprint(route)\nt = Trip()\nprint(t.drop(\"dock\"), t.stops)\ntry:\n    route.remove(Stop(\"pit\", 0))\nexcept ValueError as e:\n    print(\"ValueError:\", e)\ntry:\n    print(route.index(Stop(\"pit\", 0)))\nexcept ValueError as e:\n    print(\"ValueError\")\n";
+        let want = "compare dock ramp\ncompare ramp ramp\nTrue\ncompare dock pit\ncompare ramp pit\ncompare goal pit\nTrue\ncompare dock goal\ncompare ramp goal\nTrue\ncompare dock goal\ncompare ramp goal\ncompare goal goal\n2\ncompare dock ramp\ncompare ramp ramp\ncompare goal ramp\n1\ncompare a a\nTrue\ncompare a b\ncompare b b\n1\ncompare dock dock\ncompare ramp ramp\ncompare goal goal\nTrue\ncompare dock dock\ncompare ramp ramp\ncompare goal x\nTrue\nFalse\ncompare a a\nTrue\ncompare a a\nFalse\ncompare a a\nTrue\ncompare b a\ncompare a a\nTrue\nTrue False True False\n[Stop(ramp), Stop(dock), Stop(goal)]\n[Stop(goal), Stop(dock), Stop(ramp)]\nkey dock\nkey ramp\nkey goal\n[Stop(ramp), Stop(goal), Stop(dock)]\n['to', 'ramp', 'goal'] [-3, -2, 1]\ncompare dock ramp\ncompare ramp ramp\n[Stop(dock), Stop(goal)]\ncompare dock dock\ncompare ramp ramp\n1 [Stop(ramp)]\ncompare dock pit\ncompare goal pit\nValueError: list.remove(x): x not in list\ncompare dock pit\ncompare goal pit\nValueError\n";
+        assert_eq!(vm_run(src), want);
+    }
+
+    /// `sorted(key=...)` in the step-over mode, which has no classes.
+    #[test]
+    fn sorted_with_a_key_in_step_over_mode() {
+        let src = "def last(word):\n    return word[-1]\nwords = [\"ramp\", \"to\", \"goal\"]\nprint(sorted(words, key=len), sorted(words, key=last, reverse=True))\nprint(sorted([-3, 1, -2], reverse=True, key=abs), words)\n";
+        let want =
+            "['to', 'ramp', 'goal'] ['ramp', 'to', 'goal']\n[-3, -2, 1] ['ramp', 'to', 'goal']\n";
+        assert_eq!(run_to_end(src), want);
+        assert_eq!(vm_run(src), want);
+    }
+
     /// A call inside a comprehension is stepped into, and the comprehension
     /// has no frame of its own, as in CPython 3.12 (PEP 709).
     #[test]
@@ -7624,11 +9297,31 @@ mod tests {
         );
     }
 
+    /// Without a `global`, a function can still change what a module variable
+    /// holds.
+    #[test]
+    fn a_function_calls_methods_on_module_variables() {
+        assert_eq!(
+            vm_run(
+                "import random\nd = {1: 1}\nxs = [1]\ns = {1}\nw = \"hi\"\n\
+                 def f(a):\n    d.update(a)\n    xs.append(2)\n    s.add(5)\n    \
+                 random.shuffle(xs)\n    return w.upper()\n\
+                 print(f({2: 2}), d, len(xs), s)\n"
+            ),
+            "HI {1: 1, 2: 2} 2 {1, 5}\n"
+        );
+    }
+
     #[test]
     fn sets_reject_mutable_elements() {
         // A list/dict/set can't be a set member; a tuple can.
-        assert!(vm_err("s = {[1, 2]}\n").is_some_and(|e| e.contains("tuple")));
-        assert!(vm_err("s = set()\ns.add([1])\n").is_some_and(|e| e.contains("tuple")));
+        for src in [
+            "s = {[1, 2]}\n",
+            "s = set()\ns.add([1])\n",
+            "s = {(1, [2])}\n",
+        ] {
+            assert!(vm_err(src).is_some_and(|e| e == "TypeError: unhashable type: 'list'"));
+        }
         // Tuples are valid set elements.
         assert_eq!(vm_run("s = {(1, 2), (3, 4)}\nprint(len(s))\n"), "2\n");
     }
@@ -7641,6 +9334,21 @@ mod tests {
         assert!(
             err.contains("'tuple' object does not support item assignment"),
             "{err}"
+        );
+    }
+
+    #[test]
+    fn a_set_method_takes_one_argument() {
+        let (_, status) = run_vm_to_end("a = {1}\na.update({2}, {3})\n");
+        let Status::Error { message, .. } = status else {
+            panic!("expected an error");
+        };
+        assert_eq!(message, crate::messages::TYPE_SET_ONE_ARGUMENT.text);
+        assert_eq!(
+            vm_run(
+                "class Crew:\n    def union(self, a, b):\n        return a + b\n\n\nprint(Crew().union(2, 3))\n"
+            ),
+            "5\n"
         );
     }
 
@@ -8112,6 +9820,100 @@ mod tests {
         assert_eq!(vm.watch_hit().unwrap().2, "0");
         vm.run(&[]);
         assert_eq!(vm.watch_hit().unwrap().2, "1");
+    }
+
+    /// Contracts (docs/CONTRACTS.md) stop the debugger with CPython's
+    /// AssertionError and message, as they stop Run: the front end rewrote
+    /// them before either saw the program.
+    #[test]
+    fn contracts_stop_both_steppers_with_cpythons_message() {
+        let src = "from contracts import requires, invariant\n\n\ndef total(n: int) -> int:\n    requires(n >= 0)\n    t = 0\n    i = 0\n    while i < n:\n        invariant(t >= i)\n        t = t + i - 3\n        i = i + 1\n    return t\n\n\nprint(total(5))\n";
+        let want = "the loop on line 8 should keep t >= i, but t = -3, i = 1 (line 9).";
+        let mut s = Stepper::new(src).expect("parse");
+        while s.is_paused() {
+            s.step();
+        }
+        assert!(
+            matches!(s.status(), Status::Error { message, .. } if message.contains(want)),
+            "{:?}",
+            s.status()
+        );
+        let (_, status) = run_vm_to_end(src);
+        assert!(
+            matches!(&status, Status::Error { message, .. } if message.contains(want)),
+            "{status:?}"
+        );
+    }
+
+    #[test]
+    fn ensures_stops_both_steppers_with_cpythons_message() {
+        let src = "from contracts import ensures\n\n\n@ensures(lambda n, result: result * 2 == n)\ndef half(n: int) -> int:\n    return n // 2\n\n\nprint(half(8))\nprint(half(9))\n";
+        let want = "`half` promised result * 2 == n, but returned 4 for n = 9 (line 4).";
+        let mut s = Stepper::new(src).expect("parse");
+        while s.is_paused() {
+            s.step();
+        }
+        assert!(
+            matches!(s.status(), Status::Error { message, .. } if message.contains(want)),
+            "{:?}",
+            s.status()
+        );
+        let (out, status) = run_vm_to_end(src);
+        assert_eq!(out, "4\n");
+        assert!(
+            matches!(&status, Status::Error { message, .. } if message.contains(want)),
+            "{status:?}"
+        );
+    }
+
+    /// Spliced library code (units.py, contracts.py) keeps its own file's
+    /// line numbers, so neither stepper may pause in it: every pause is on
+    /// one of the student's lines, and an error raised inside library code
+    /// blames the student's line.
+    #[test]
+    fn steppers_never_pause_in_library_code() {
+        fn stepper_lines(src: &str) -> (Vec<usize>, Status) {
+            let mut s = Stepper::new(src).expect("parse");
+            let mut lines = Vec::new();
+            while let Some(l) = s.current_line() {
+                lines.push(l);
+                s.step();
+            }
+            (lines, s.status().clone())
+        }
+        fn vm_lines(src: &str) -> (Vec<usize>, Status) {
+            let mut v = Vm::new(src).expect("parse");
+            let mut lines = Vec::new();
+            while let Some(l) = v.current_line() {
+                lines.push(l);
+                v.step();
+            }
+            (lines, v.status().clone())
+        }
+        let units = "from units import mm\n\n\nd = mm(5)\nprint(d)\n";
+        assert_eq!(vm_lines(units), (vec![4, 5], Status::Finished));
+        // The Stepper doesn't run classes, and units.py defines some: it
+        // refuses, without pointing at a line of units.py.
+        assert!(
+            matches!(stepper_lines(units), (lines, Status::Error { line: None, message })
+                if lines.is_empty() && message.contains("classes")),
+        );
+
+        let contracts = "from contracts import requires\n\n\ndef half(n: int) -> int:\n    requires(n >= 0)\n    return n // 2\n\n\nprint(half(4))\nprint(half(-3))\n";
+        let (lines, status) = vm_lines(contracts);
+        // Line 5 twice on the failing call: the contract's test, then the
+        // call that reports it, both on the student's `requires` line.
+        assert_eq!(lines, vec![4, 9, 5, 6, 10, 5, 5]);
+        assert!(
+            matches!(&status, Status::Error { line: Some(5), message } if message.contains("`half` needs n >= 0")),
+            "{status:?}"
+        );
+        let (lines, status) = stepper_lines(contracts);
+        assert_eq!(lines, vec![4, 9, 10]);
+        assert!(
+            matches!(&status, Status::Error { line: Some(10), message } if message.contains("`half` needs n >= 0")),
+            "{status:?}"
+        );
     }
 
     fn run_vm_to_end(src: &str) -> (String, Status) {

@@ -1,8 +1,8 @@
 /* Minimal bare-metal entry for the p2w native backend on RP2350 (Cortex-M33).
  *
  * Provides the Cortex-M vector table, a reset handler that initialises .data/.bss
- * and calls the compiled program's `main`, and `p2w_putc` (the runtime's only
- * host import) writing bytes to UART0. This is the device counterpart of the
+ * and calls the compiled program's `main`, and what the runtime imports from its
+ * host, starting with `p2w_putc`, which writes bytes to UART0. This is the device counterpart of the
  * host harness's putc.c.
  *
  * Hardware bring-up: `clocks_and_uart_init` (below) brings up the 12 MHz
@@ -233,6 +233,22 @@ int p2w_host_seed(void) {
  * program links and behaves like the simulator with nothing attached. */
 void p2w_robot_set_motor(int left, int right) { (void)left; (void)right; }
 void p2w_robot_stop(void) { }
+
+/* A program that can't go on (docs/EXCEPTIONS.md, "When a program stops").
+ * make_safe runs before the message: it turns off whatever the program was
+ * driving, touching registers only, so it works from a fault handler too.
+ * Real motors must be turned off HERE when they arrive. */
+void p2w_host_make_safe(void) {
+    p2w_robot_stop();
+}
+
+/* Then the board waits for a person to press reset. It never restarts by
+ * itself: a robot that did could drive off while someone reaches for it. */
+_Noreturn void p2w_host_stopped(void) {
+    for (;;) {
+        __asm__ volatile("wfi");
+    }
+}
 int p2w_robot__distance_mm(int sensor) { (void)sensor; return 2000; }
 int p2w_robot_read_line(int sensor) { (void)sensor; return 0; }
 double p2w_robot__tilt_deg(void) { return 0.0; }
@@ -448,9 +464,10 @@ void Reset_Handler(void) {
     run_scheduler(); /* never returns; with no timers it simply waits */
 }
 
+/* A hardware fault, such as the stack running out: stop like any error. */
 void Default_Handler(void) {
-    for (;;) {
-    }
+    p2w_host_make_safe();
+    p2w_host_stopped();
 }
 
 /* The Cortex-M vector table: initial SP, then exception handlers. The first two

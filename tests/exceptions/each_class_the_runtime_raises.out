@@ -1,0 +1,10 @@
+0 IndexError
+1 KeyError
+2 ValueError
+3 ZeroDivisionError
+4 TypeError
+5 AttributeError
+6 StopIteration
+7 TypeError
+8 ValueError
+9 OverflowError

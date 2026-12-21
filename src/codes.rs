@@ -161,6 +161,25 @@ pub const CODES: &[Code] = &[
     // CPython never checks a `list[int]` annotation, so this one is ours.
     c("type.packed-element", 148, Runtime, P2w),
     c("value.list-remove", 149, Runtime, Python("ValueError")),
+    c("input.end", 150, Runtime, Python("EOFError")),
+    c("math.domain", 151, Runtime, Python("ValueError")),
+    c("math.range", 152, Runtime, Python("OverflowError")),
+    c(
+        "value.int-from-infinity",
+        153,
+        Runtime,
+        Python("OverflowError"),
+    ),
+    c("value.int-from-nan", 154, Runtime, Python("ValueError")),
+    c("value.negative-shift", 155, Runtime, Python("ValueError")),
+    c("arith.pow-complex", 156, Runtime, Refusal),
+    c("value.empty-separator", 157, Runtime, Python("ValueError")),
+    c("type.join-item", 158, Runtime, Python("TypeError")),
+    c("type.not-an-integer", 159, Runtime, Python("TypeError")),
+    c("type.operands", 160, Runtime, Python("TypeError")),
+    c("type.file-text", 161, Runtime, Python("TypeError")),
+    c("type.update-pairs", 162, Runtime, Refusal),
+    c("type.set-one-argument", 163, Runtime, Refusal),
     // --- type-checker codes (201-299) --------------------------------------
     c("type.str-plus-number", 201, TypeCheck, Python("TypeError")),
     c(
@@ -315,6 +334,13 @@ mod tests {
         for m in crate::messages::ALL {
             let entry = lookup(m.key).unwrap_or_else(|| panic!("{} unregistered", m.key));
             assert_eq!(entry.source, Source::Runtime, "{}", m.key);
+            // `except` catches exactly what CPython raises too.
+            assert_eq!(
+                m.catchable,
+                matches!(entry.layer, Layer::Python(_)),
+                "{}",
+                m.key
+            );
             // A Python-layer message must print the exception it claims
             // (alone, when CPython has no message for it: `StopIteration`).
             if let Layer::Python(name) = entry.layer {

@@ -23,7 +23,7 @@
 //! `FuncCx` holds per-function state (locals, labels, loop stack) — `_start`
 //! is the only function today, but `def` lands as one `FuncCx` per function.
 
-use crate::ast::{BinOp, CompClause, Expr, ExprKind, Stmt, StmtKind, UnOp};
+use crate::ast::{BinOp, CompClause, Expr, ExprKind, Handler, Stmt, StmtKind, UnOp};
 use crate::emit::{Body, Func, Module};
 use crate::error::{CompileError, Fact};
 use crate::lint::{each_child_expr, for_each_child_block, stmt_exprs};
@@ -102,6 +102,7 @@ pub fn generate(stmts: &[Stmt]) -> Result<String> {
         uses_files: program_calls_open(stmts),
         ..Gen::default()
     };
+    crate::roles::for_each_stmt(stmts, &mut |s| g.uses_try |= !s.try_blocks().is_empty());
     g.slot_layouts = crate::attrs::slot_layouts(stmts);
     let all_attrs: std::collections::BTreeSet<&String> =
         g.slot_layouts.values().flatten().collect();
@@ -331,11 +332,8 @@ pub fn generate(stmts: &[Stmt]) -> Result<String> {
         g.fslot_layouts.insert(class, floats);
     }
 
-    // Pass 1.5: top-level slot inference. The prefix rule: count how many
-    // leading statements are plain assignments; only globals FIRST BOUND in
-    // that prefix may be typed (nothing else has run yet, so no code path —
-    // including a function body reading the global — can observe it
-    // uninitialized).
+    // Pass 1.5: top-level slot inference. Only globals no code path can read
+    // before they are set may be typed: a raw i32 or f64 can't say "not set".
     {
         let mut greprs = infer_slot_reprs(stmts, &HashMap::new(), &g.func_ret_reprs);
         let mut demoted = std::collections::HashSet::new();
@@ -343,40 +341,25 @@ pub fn generate(stmts: &[Stmt]) -> Result<String> {
         // Straight-line top-level reads before the first assignment demote
         // (same rule as function bodies: never let a typed slot read 0 where
         // the boxed null would have trapped).
-        collect_maybe_unassigned_reads(stmts, &mut std::collections::HashSet::new(), &mut demoted);
-        // A global READ inside a def body can be observed before any
-        // top-level assignment runs (an early call, or a handler after
-        // _start) — those must additionally be bound in the leading
-        // all-assignments prefix, where nothing else can have run yet.
-        let mut fn_reads = std::collections::HashSet::new();
-        for st in stmts {
-            if let StmtKind::Def { params, body, .. } = &st.kind {
-                let mut locals = function_assigned(body);
-                for p in params {
-                    locals.insert(p.clone());
-                }
-                collect_maybe_unassigned_reads(body, &mut locals, &mut fn_reads);
-            }
-        }
-        let mut prefix_bound = std::collections::HashSet::new();
-        for st in stmts {
-            match &st.kind {
-                StmtKind::Assign(name, _) | StmtKind::AnnAssign { name, .. } => {
-                    prefix_bound.insert(name.clone());
-                }
-                // Defs/classes/imports don't run top-level code; they don't
-                // end the prefix.
-                StmtKind::Def { .. } | StmtKind::ClassDef { .. } | StmtKind::Import(_) => {}
-                _ => break,
-            }
-        }
+        let mut demoted_reads = std::collections::HashSet::new();
+        crate::unset::maybe_unset_reads(
+            stmts,
+            &mut std::collections::HashSet::new(),
+            &mut demoted_reads,
+        );
+        demoted.extend(demoted_reads.iter().cloned());
+        // A global READ inside a function can be observed before any
+        // top-level assignment runs (an early call, or a handler).
+        let early = crate::unset::globals_read_early(stmts);
         greprs.retain(|n, r| {
             matches!(r, Repr::Int | Repr::Float)
                 && !demoted.contains(n)
                 && !fn_written.contains(n)
-                && (!fn_reads.contains(n) || prefix_bound.contains(n))
+                && !early.contains(n)
         });
         g.global_reprs = greprs;
+        g.early_globals = early;
+        g.top_maybe_unset = demoted_reads;
     }
 
     // Pass 2a: top-level statements become _start. Classes are built first
@@ -384,6 +367,7 @@ pub fn generate(stmts: &[Stmt]) -> Result<String> {
     // instance), then top-level variables (which become module globals).
     let mut cx = FuncCx {
         is_top: true,
+        maybe_unset: g.top_maybe_unset.clone(),
         greprs: g.global_reprs.clone(),
         rets: g.func_ret_reprs.clone(),
         ..Default::default()
@@ -635,7 +619,7 @@ pub fn generate(stmts: &[Stmt]) -> Result<String> {
     module
         .globals
         .push("(global $mnames (mut (ref null $ITEMS)) (ref.null $ITEMS))".into());
-    for f in raise_helpers() {
+    for f in raise_helpers(g.uses_try) {
         module.funcs.push(f);
     }
     // Scratch page for batched string marshalling: $marshal_str/$get_value/
@@ -877,6 +861,12 @@ pub fn generate(stmts: &[Stmt]) -> Result<String> {
             module.imports.push(imp.into());
         }
         let mut b = Body::new();
+        for (v, what) in [("$name", "a file's name"), ("$mode", "a file's mode")] {
+            b.push(format!(
+                "(if (i32.eqz (call $is_str (local.get {v}))) (then (call $raise_file_text (local.get {v}) {})))",
+                str_lit(what)
+            ));
+        }
         b.push(
             "(local.set $h (call $host_file_open (call $unwrap (local.get $name)) (call $unwrap (local.get $mode))))",
         );
@@ -954,6 +944,10 @@ pub fn generate(stmts: &[Stmt]) -> Result<String> {
         );
         b.push("(local.set $text (array.get $ITEMS (struct.get $LIST 1 (ref.cast (ref $LIST) (local.get $args))) (i32.const 0)))");
         b.push(format!(
+            "(if (i32.eqz (call $is_str (local.get $text))) (then (call $raise_file_text (local.get $text) {})))",
+            str_lit("what write() is given")
+        ));
+        b.push(format!(
             "(call $host_file_write {handle} (call $unwrap (local.get $text)))"
         ));
         b.push("(call $box (call $slen (local.get $text)))");
@@ -970,6 +964,9 @@ pub fn generate(stmts: &[Stmt]) -> Result<String> {
         module
             .imports
             .push(r#"(import "env" "on_frame" (func $on_frame (param i32)))"#.into());
+    }
+    if g.uses_try {
+        crate::throws::throw_errors(&mut module, g.uses_error_text, &str_lit(""));
     }
     // Drain the literal intern table LAST — helpers emitted above (including
     // the conditional blocks: random, floordiv, input …) register literals
@@ -1021,6 +1018,22 @@ fn push_msg(
     }
 }
 
+/// An error: print `m` on a line of its own, then stop. In a program with
+/// `try`, `throws.rs` turns this into throwing it.
+fn push_raise(
+    b: &mut Body,
+    depth: usize,
+    m: &'static crate::messages::Msg,
+    fill: impl FnMut(&mut Body, usize, &str),
+) {
+    let from = b.len();
+    b.push_in(depth, "(call $write_char (i32.const 10))");
+    push_msg(b, depth, m, fill);
+    b.push_in(depth, "(call $write_char (i32.const 10))");
+    b.push_in(depth, "unreachable");
+    b.mark_raise(from, m);
+}
+
 /// `push_msg` filler for messages that have no slots.
 fn no_slots(_: &mut Body, _: usize, slot: &str) {
     unreachable!("message has unexpected slot {{{slot}}}");
@@ -1033,10 +1046,10 @@ fn type_of_r(b: &mut Body, depth: usize, _slot: &str) {
 }
 
 /// The error-raising runtime: each $raise_* prints a Python-style message
-/// (on its own line) through write_char, then traps. Bodies end in
-/// `unreachable`, so call sites in value position add their own trailing
+/// (on its own line) through write_char, then traps (`push_raise`). Bodies end
+/// in `unreachable`, so call sites in value position add their own trailing
 /// `unreachable` to satisfy the validator.
-fn raise_helpers() -> Vec<Func> {
+fn raise_helpers(uses_try: bool) -> Vec<Func> {
     let mut fs = Vec::new();
 
     // $type_name: print the Python type name of a value.
@@ -1055,6 +1068,7 @@ fn raise_helpers() -> Vec<Func> {
         ("(call $is_str (local.get $r))", "str"),
         ("(ref.test (ref $LIST) (local.get $r))", "list"),
         ("(ref.test (ref $TUPLE) (local.get $r))", "tuple"),
+        ("(call $is_frozen (local.get $r))", "frozenset"),
         ("(ref.test (ref $SET) (local.get $r))", "set"),
         ("(ref.test (ref $DICT) (local.get $r))", "dict"),
         ("(ref.test (ref $NONE_T) (local.get $r))", "NoneType"),
@@ -1113,39 +1127,76 @@ fn raise_helpers() -> Vec<Func> {
     // $raise_type_num: numeric operation on a non-number. A null here means
     // a function local read before assignment — that's a NameError.
     let mut b = Body::new();
-    b.push("(call $write_char (i32.const 10))");
     b.push("(if (ref.is_null (local.get $r))");
     b.push_in(1, "(then");
-    push_msg(
+    push_raise(
         &mut b,
         2,
         &crate::messages::NAME_USE_BEFORE_ASSIGN,
         no_slots,
     );
-    b.push_in(2, "(call $write_char (i32.const 10))");
-    b.push_in(2, "unreachable");
     b.push_in(1, ")");
     b.push(")");
-    push_msg(&mut b, 0, &crate::messages::TYPE_EXPECTED_NUMBER, type_of_r);
-    b.push("(call $write_char (i32.const 10))");
-    b.push("unreachable");
+    push_raise(&mut b, 0, &crate::messages::TYPE_EXPECTED_NUMBER, type_of_r);
     fs.push(Func {
         signature: "(func $raise_type_num (param $r (ref null any))".into(),
         locals: vec![],
         body: b,
     });
 
+    // $need_set: a variable's value, or NameError when it has none yet. Only
+    // reads that might come too early call it (`unset.rs`).
+    let mut b = Body::new();
+    b.push("(if (ref.is_null (local.get $r)) (then (call $raise_type_num (local.get $r))))");
+    b.push("(local.get $r)");
+    fs.push(Func {
+        signature: "(func $need_set (param $r (ref null any)) (result (ref null any))".into(),
+        locals: vec![],
+        body: b,
+    });
+
+    // $raise_join_item / $raise_file_text: an item of join()'s list, or a
+    // file's name, mode or text, that isn't a string.
+    let mut b = Body::new();
+    push_raise(
+        &mut b,
+        0,
+        &crate::messages::TYPE_JOIN_ITEM,
+        |b, d, slot| match slot {
+            "index" => b.push_in(d, "(call $write_i32 (local.get $i))"),
+            _ => b.push_in(d, "(call $type_name (local.get $r))"),
+        },
+    );
+    fs.push(Func {
+        signature: "(func $raise_join_item (param $r (ref null any)) (param $i i32)".into(),
+        locals: vec![],
+        body: b,
+    });
+    let mut b = Body::new();
+    push_raise(
+        &mut b,
+        0,
+        &crate::messages::TYPE_FILE_TEXT,
+        |b, d, slot| match slot {
+            "what" => b.push_in(d, "(call $write_str (call $unwrap (local.get $what)))"),
+            _ => b.push_in(d, "(call $type_name (local.get $r))"),
+        },
+    );
+    fs.push(Func {
+        signature: "(func $raise_file_text (param $r (ref null any)) (param $what (ref null any))"
+            .into(),
+        locals: vec![],
+        body: b,
+    });
+
     // $raise_float_dunder: a __float__ method returned something not a float.
     let mut b = Body::new();
-    b.push("(call $write_char (i32.const 10))");
-    push_msg(
+    push_raise(
         &mut b,
         0,
         &crate::messages::TYPE_FLOAT_RETURNED_NON_FLOAT,
         type_of_r,
     );
-    b.push("(call $write_char (i32.const 10))");
-    b.push("unreachable");
     fs.push(Func {
         signature: "(func $raise_float_dunder (param $r (ref null any))".into(),
         locals: vec![],
@@ -1154,8 +1205,7 @@ fn raise_helpers() -> Vec<Func> {
 
     // $raise_matmul: `@` that neither operand's class defines.
     let mut b = Body::new();
-    b.push("(call $write_char (i32.const 10))");
-    push_msg(
+    push_raise(
         &mut b,
         0,
         &crate::messages::TYPE_UNSUPPORTED_OPERAND,
@@ -1165,8 +1215,6 @@ fn raise_helpers() -> Vec<Func> {
             _ => b.push_in(d, "(call $type_name (local.get $b))"),
         },
     );
-    b.push("(call $write_char (i32.const 10))");
-    b.push("unreachable");
     fs.push(Func {
         signature: "(func $raise_matmul (param $a (ref null any)) (param $b (ref null any))".into(),
         locals: vec![],
@@ -1175,8 +1223,7 @@ fn raise_helpers() -> Vec<Func> {
 
     // $raise_index: subscript position out of range.
     let mut b = Body::new();
-    b.push("(call $write_char (i32.const 10))");
-    push_msg(
+    push_raise(
         &mut b,
         0,
         &crate::messages::INDEX_OUT_OF_RANGE,
@@ -1191,8 +1238,6 @@ fn raise_helpers() -> Vec<Func> {
             b.push_in(d, ")");
         },
     );
-    b.push("(call $write_char (i32.const 10))");
-    b.push("unreachable");
     fs.push(Func {
         signature: "(func $raise_index (param $r (ref null any))".into(),
         locals: vec![],
@@ -1201,18 +1246,29 @@ fn raise_helpers() -> Vec<Func> {
 
     // $raise_pop_empty / $raise_pop_range / $raise_pop_empty_set /
     // $raise_list_remove: the wording CPython uses for `pop` and `remove`,
-    // which it keeps apart from subscript errors.
+    // which it keeps apart from subscript errors. The rest are messages with
+    // nothing to fill in.
     for (fname, msg) in [
+        ("$raise_input_end", &crate::messages::INPUT_END),
+        ("$raise_math_domain", &crate::messages::MATH_DOMAIN),
+        ("$raise_math_range", &crate::messages::MATH_RANGE),
+        ("$raise_int_inf", &crate::messages::INT_FROM_INFINITY),
+        ("$raise_int_nan", &crate::messages::INT_FROM_NAN),
+        ("$raise_shift_neg", &crate::messages::SHIFT_NEGATIVE),
+        ("$raise_pow_complex", &crate::messages::POW_COMPLEX),
+        ("$raise_empty_sep", &crate::messages::VALUE_EMPTY_SEPARATOR),
+        ("$raise_update_pairs", &crate::messages::TYPE_UPDATE_PAIRS),
+        (
+            "$raise_set_one_arg",
+            &crate::messages::TYPE_SET_ONE_ARGUMENT,
+        ),
         ("$raise_list_remove", &crate::messages::VALUE_LIST_REMOVE),
         ("$raise_pop_empty", &crate::messages::INDEX_POP_EMPTY),
         ("$raise_pop_range", &crate::messages::INDEX_POP_RANGE),
         ("$raise_pop_empty_set", &crate::messages::KEY_POP_EMPTY_SET),
     ] {
         let mut b = Body::new();
-        b.push("(call $write_char (i32.const 10))");
-        push_msg(&mut b, 0, msg, no_slots);
-        b.push("(call $write_char (i32.const 10))");
-        b.push("unreachable");
+        push_raise(&mut b, 0, msg, no_slots);
         fs.push(Func {
             signature: format!("(func {fname}"),
             locals: vec![],
@@ -1222,12 +1278,9 @@ fn raise_helpers() -> Vec<Func> {
 
     // $raise_key: dict lookup miss; the key prints in repr form.
     let mut b = Body::new();
-    b.push("(call $write_char (i32.const 10))");
-    push_msg(&mut b, 0, &crate::messages::KEY_MISSING, |b, d, _| {
+    push_raise(&mut b, 0, &crate::messages::KEY_MISSING, |b, d, _| {
         b.push_in(d, "(call $print_repr (local.get $k))");
     });
-    b.push("(call $write_char (i32.const 10))");
-    b.push("unreachable");
     fs.push(Func {
         signature: "(func $raise_key (param $k (ref null any))".into(),
         locals: vec![],
@@ -1236,10 +1289,7 @@ fn raise_helpers() -> Vec<Func> {
 
     // $raise_zero_div
     let mut b = Body::new();
-    b.push("(call $write_char (i32.const 10))");
-    push_msg(&mut b, 0, &crate::messages::ZERO_DIVISION, no_slots);
-    b.push("(call $write_char (i32.const 10))");
-    b.push("unreachable");
+    push_raise(&mut b, 0, &crate::messages::ZERO_DIVISION, no_slots);
     fs.push(Func {
         signature: "(func $raise_zero_div".into(),
         locals: vec![],
@@ -1253,12 +1303,9 @@ fn raise_helpers() -> Vec<Func> {
     // raw (`$print_str`, not `$print_repr`): the message text already quotes
     // the slot itself.
     let mut b = Body::new();
-    b.push("(call $write_char (i32.const 10))");
-    push_msg(&mut b, 0, &crate::messages::FILE_NOT_FOUND, |b, d, _| {
+    push_raise(&mut b, 0, &crate::messages::FILE_NOT_FOUND, |b, d, _| {
         b.push_in(d, "(call $print_str (local.get $name))");
     });
-    b.push("(call $write_char (i32.const 10))");
-    b.push("unreachable");
     fs.push(Func {
         signature: "(func $raise_file_not_found (param $name (ref null any))".into(),
         locals: vec![],
@@ -1270,6 +1317,7 @@ fn raise_helpers() -> Vec<Func> {
     // CPython's traceback for an uncaught raise, then traps. `$name` and
     // `$msg` are strings: the parser already turned the argument into
     // str(argument), or repr() for KeyError.
+    // With `try`, its class number comes first, for a clause to match.
     let mut b = Body::new();
     b.push("(call $write_char (i32.const 10))");
     b.push("(call $print_str (local.get $name))");
@@ -1280,9 +1328,12 @@ fn raise_helpers() -> Vec<Func> {
     );
     b.push("(call $write_char (i32.const 10))");
     b.push("unreachable");
+    b.mark_raise(0, &crate::messages::RAISED);
+    let class = if uses_try { " (param $class i32)" } else { "" };
     fs.push(Func {
-        signature: "(func $raise_user (param $name (ref null any)) (param $msg (ref null any))"
-            .into(),
+        signature: format!(
+            "(func $raise_user{class} (param $name (ref null any)) (param $msg (ref null any))"
+        ),
         locals: vec![],
         body: b,
     });
@@ -1294,10 +1345,7 @@ fn raise_helpers() -> Vec<Func> {
     // no indication. Failing loudly is strictly better; widening to 64 bits (or
     // further) is a separate piece of work tied to the value model.
     let mut b = Body::new();
-    b.push("(call $write_char (i32.const 10))");
-    push_msg(&mut b, 0, &crate::messages::INT_OVERFLOW, no_slots);
-    b.push("(call $write_char (i32.const 10))");
-    b.push("unreachable");
+    push_raise(&mut b, 0, &crate::messages::INT_OVERFLOW, no_slots);
     fs.push(Func {
         signature: "(func $raise_overflow".into(),
         locals: vec![],
@@ -1306,10 +1354,7 @@ fn raise_helpers() -> Vec<Func> {
 
     // $raise_pow_float: `**` with a fractional exponent.
     let mut b = Body::new();
-    b.push("(call $write_char (i32.const 10))");
-    push_msg(&mut b, 0, &crate::messages::TYPE_POW_FRACTIONAL, no_slots);
-    b.push("(call $write_char (i32.const 10))");
-    b.push("unreachable");
+    push_raise(&mut b, 0, &crate::messages::TYPE_POW_FRACTIONAL, no_slots);
     fs.push(Func {
         signature: "(func $raise_pow_float".into(),
         locals: vec![],
@@ -1326,6 +1371,58 @@ fn raise_helpers() -> Vec<Func> {
     b.push("(i32.wrap_i64 (local.get $r))");
     fs.push(Func {
         signature: "(func $ck32 (param $r i64) (result i32)".into(),
+        locals: vec![],
+        body: b,
+    });
+
+    // $f_to_i: a float toward zero as a whole number, as int() gives it.
+    // Infinity and nan have none, and one past 32 bits is an overflow like
+    // any other whole number that is.
+    let mut b = Body::new();
+    b.push("(if (f64.ne (local.get $x) (local.get $x)) (then (call $raise_int_nan)))");
+    b.push("(if (f64.eq (f64.abs (local.get $x)) (f64.const inf)) (then (call $raise_int_inf)))");
+    b.push("(local.set $x (f64.trunc (local.get $x)))");
+    b.push("(if (i32.or (f64.lt (local.get $x) (f64.const -2147483648)) (f64.gt (local.get $x) (f64.const 2147483647))) (then (call $raise_overflow)))");
+    b.push("(i32.trunc_f64_s (local.get $x))");
+    fs.push(Func {
+        signature: "(func $f_to_i (param $x f64) (result i32)".into(),
+        locals: vec![],
+        body: b,
+    });
+
+    // $math_ck: `r`, a math function's answer for `x`, or the error CPython
+    // raises: nan from a number is a domain error, and infinity from a finite
+    // one is past the range, or at a pole (log(0)) a domain error.
+    let mut b = Body::new();
+    b.push("(if (i32.and (f64.ne (local.get $r) (local.get $r)) (f64.eq (local.get $x) (local.get $x))) (then (call $raise_math_domain)))");
+    b.push("(if (i32.and (f64.eq (f64.abs (local.get $r)) (f64.const inf)) (f64.lt (f64.abs (local.get $x)) (f64.const inf)))");
+    b.push_in(
+        1,
+        "(then (if (local.get $pole) (then (call $raise_math_domain))) (call $raise_math_range)))",
+    );
+    b.push("(local.get $r)");
+    fs.push(Func {
+        signature: "(func $math_ck (param $x f64) (param $r f64) (param $pole i32) (result f64)"
+            .into(),
+        locals: vec![],
+        body: b,
+    });
+
+    // $pow_ck: the same for `r`, x to the power y. `x ** y` ($op 1) and
+    // math.pow (0) call the same trouble by different names.
+    let mut b = Body::new();
+    b.push("(if (i32.and (f64.ne (local.get $r) (local.get $r)) (i32.and (f64.eq (local.get $x) (local.get $x)) (f64.eq (local.get $y) (local.get $y))))");
+    b.push_in(
+        1,
+        "(then (if (local.get $op) (then (call $raise_pow_complex))) (call $raise_math_domain)))",
+    );
+    b.push("(if (i32.and (f64.eq (f64.abs (local.get $r)) (f64.const inf)) (i32.and (f64.lt (f64.abs (local.get $x)) (f64.const inf)) (f64.lt (f64.abs (local.get $y)) (f64.const inf))))");
+    b.push_in(1, "(then");
+    b.push_in(2, "(if (f64.eq (local.get $x) (f64.const 0)) (then (if (local.get $op) (then (call $raise_zero_div))) (call $raise_math_domain)))");
+    b.push_in(2, "(call $raise_math_range)))");
+    b.push("(local.get $r)");
+    fs.push(Func {
+        signature: "(func $pow_ck (param $x f64) (param $y f64) (param $r f64) (param $op i32) (result f64)".into(),
         locals: vec![],
         body: b,
     });
@@ -1422,8 +1519,7 @@ fn raise_helpers() -> Vec<Func> {
 
     // $raise_index_type: a list/tuple index that isn't a whole number.
     let mut b = Body::new();
-    b.push("(call $write_char (i32.const 10))");
-    push_msg(
+    push_raise(
         &mut b,
         0,
         &crate::messages::TYPE_INDEX_NOT_INT,
@@ -1432,8 +1528,6 @@ fn raise_helpers() -> Vec<Func> {
             _ => b.push_in(d, "(call $type_name (local.get $k))"),
         },
     );
-    b.push("(call $write_char (i32.const 10))");
-    b.push("unreachable");
     fs.push(Func {
         signature: "(func $raise_index_type (param $r (ref null any)) (param $k (ref null any))"
             .into(),
@@ -1456,10 +1550,7 @@ fn raise_helpers() -> Vec<Func> {
         ("$raise_unhashable", &crate::messages::TYPE_UNHASHABLE),
     ] {
         let mut b = Body::new();
-        b.push("(call $write_char (i32.const 10))");
-        push_msg(&mut b, 0, m, type_of_r);
-        b.push("(call $write_char (i32.const 10))");
-        b.push("unreachable");
+        push_raise(&mut b, 0, m, type_of_r);
         fs.push(Func {
             signature: format!("(func {fname} (param $r (ref null any))"),
             locals: vec![],
@@ -1472,15 +1563,12 @@ fn raise_helpers() -> Vec<Func> {
     // Says what a for loop CAN go through, and offers range() — which is what
     // the student almost always wanted when the value is a number.
     let mut b = Body::new();
-    b.push("(call $write_char (i32.const 10))");
-    push_msg(
+    push_raise(
         &mut b,
         0,
         &crate::messages::TYPE_FOR_NOT_ITERABLE,
         type_of_r,
     );
-    b.push("(call $write_char (i32.const 10))");
-    b.push("unreachable");
     fs.push(Func {
         signature: "(func $raise_not_iterable (param $r (ref null any))".into(),
         locals: vec![],
@@ -1524,10 +1612,7 @@ fn raise_helpers() -> Vec<Func> {
         ),
     ] {
         let mut b = Body::new();
-        b.push("(call $write_char (i32.const 10))");
-        push_msg(&mut b, 0, msg, type_of_r);
-        b.push("(call $write_char (i32.const 10))");
-        b.push("unreachable");
+        push_raise(&mut b, 0, msg, type_of_r);
         let param = if slot {
             " (param $r (ref null any))"
         } else {
@@ -1664,8 +1749,7 @@ fn raise_helpers() -> Vec<Func> {
 
     // $raise_no_attr: attribute miss (read or method) — names the attribute.
     let mut b = Body::new();
-    b.push("(call $write_char (i32.const 10))");
-    push_msg(&mut b, 0, &crate::messages::ATTR_MISSING, |b, d, slot| {
+    push_raise(&mut b, 0, &crate::messages::ATTR_MISSING, |b, d, slot| {
         b.push_in(
             d,
             match slot {
@@ -1674,8 +1758,6 @@ fn raise_helpers() -> Vec<Func> {
             },
         );
     });
-    b.push("(call $write_char (i32.const 10))");
-    b.push("unreachable");
     fs.push(Func {
         signature: "(func $raise_no_attr (param $obj (ref null any)) (param $name (ref null any))"
             .into(),
@@ -1686,8 +1768,7 @@ fn raise_helpers() -> Vec<Func> {
     // $raise_method_value: a method was read as a value (e.g. `f = d.speak`).
     // Bound methods aren't first-class in this subset.
     let mut b = Body::new();
-    b.push("(call $write_char (i32.const 10))");
-    push_msg(
+    push_raise(
         &mut b,
         0,
         &crate::messages::TYPE_METHOD_AS_VALUE,
@@ -1695,8 +1776,6 @@ fn raise_helpers() -> Vec<Func> {
             b.push_in(d, "(call $print_str (local.get $name))");
         },
     );
-    b.push("(call $write_char (i32.const 10))");
-    b.push("unreachable");
     fs.push(Func {
         signature:
             "(func $raise_method_value (param $obj (ref null any)) (param $name (ref null any))"
@@ -1707,12 +1786,9 @@ fn raise_helpers() -> Vec<Func> {
 
     // $raise_int_parse: int() of a string that isn't a valid integer.
     let mut b = Body::new();
-    b.push("(call $write_char (i32.const 10))");
-    push_msg(&mut b, 0, &crate::messages::VALUE_INT_PARSE, |b, d, _| {
+    push_raise(&mut b, 0, &crate::messages::VALUE_INT_PARSE, |b, d, _| {
         b.push_in(d, "(call $print_str (local.get $s))");
     });
-    b.push("(call $write_char (i32.const 10))");
-    b.push("unreachable");
     fs.push(Func {
         signature: "(func $raise_int_parse (param $s (ref null any))".into(),
         locals: vec![],
@@ -1721,10 +1797,7 @@ fn raise_helpers() -> Vec<Func> {
 
     // $raise_not_found: .index() of a value that isn't present.
     let mut b = Body::new();
-    b.push("(call $write_char (i32.const 10))");
-    push_msg(&mut b, 0, &crate::messages::VALUE_NOT_IN_SEQUENCE, no_slots);
-    b.push("(call $write_char (i32.const 10))");
-    b.push("unreachable");
+    push_raise(&mut b, 0, &crate::messages::VALUE_NOT_IN_SEQUENCE, no_slots);
     fs.push(Func {
         signature: "(func $raise_not_found".into(),
         locals: vec![],
@@ -1733,10 +1806,7 @@ fn raise_helpers() -> Vec<Func> {
 
     // $raise_setop: a set operator (|, &, ^, set - set) on a non-set.
     let mut b = Body::new();
-    b.push("(call $write_char (i32.const 10))");
-    push_msg(&mut b, 0, &crate::messages::TYPE_SET_OP, no_slots);
-    b.push("(call $write_char (i32.const 10))");
-    b.push("unreachable");
+    push_raise(&mut b, 0, &crate::messages::TYPE_SET_OP, no_slots);
     fs.push(Func {
         signature: "(func $raise_setop".into(),
         locals: vec![],
@@ -1745,10 +1815,7 @@ fn raise_helpers() -> Vec<Func> {
 
     // $raise_empty: min()/max() of an empty sequence.
     let mut b = Body::new();
-    b.push("(call $write_char (i32.const 10))");
-    push_msg(&mut b, 0, &crate::messages::VALUE_EMPTY_SEQUENCE, no_slots);
-    b.push("(call $write_char (i32.const 10))");
-    b.push("unreachable");
+    push_raise(&mut b, 0, &crate::messages::VALUE_EMPTY_SEQUENCE, no_slots);
     fs.push(Func {
         signature: "(func $raise_empty".into(),
         locals: vec![],
@@ -1757,12 +1824,9 @@ fn raise_helpers() -> Vec<Func> {
 
     // $raise_float_parse: float() of a string that isn't a valid number.
     let mut b = Body::new();
-    b.push("(call $write_char (i32.const 10))");
-    push_msg(&mut b, 0, &crate::messages::VALUE_FLOAT_PARSE, |b, d, _| {
+    push_raise(&mut b, 0, &crate::messages::VALUE_FLOAT_PARSE, |b, d, _| {
         b.push_in(d, "(call $print_str (local.get $s))");
     });
-    b.push("(call $write_char (i32.const 10))");
-    b.push("unreachable");
     fs.push(Func {
         signature: "(func $raise_float_parse (param $s (ref null any))".into(),
         locals: vec![],
@@ -1771,10 +1835,7 @@ fn raise_helpers() -> Vec<Func> {
 
     // $raise_unpack: tuple-unpacking length mismatch.
     let mut b = Body::new();
-    b.push("(call $write_char (i32.const 10))");
-    push_msg(&mut b, 0, &crate::messages::VALUE_UNPACK_COUNT, no_slots);
-    b.push("(call $write_char (i32.const 10))");
-    b.push("unreachable");
+    push_raise(&mut b, 0, &crate::messages::VALUE_UNPACK_COUNT, no_slots);
     fs.push(Func {
         signature: "(func $raise_unpack".into(),
         locals: vec![],
@@ -1783,10 +1844,7 @@ fn raise_helpers() -> Vec<Func> {
 
     // $raise_slice_step: slice step of zero.
     let mut b = Body::new();
-    b.push("(call $write_char (i32.const 10))");
-    push_msg(&mut b, 0, &crate::messages::VALUE_SLICE_STEP_ZERO, no_slots);
-    b.push("(call $write_char (i32.const 10))");
-    b.push("unreachable");
+    push_raise(&mut b, 0, &crate::messages::VALUE_SLICE_STEP_ZERO, no_slots);
     fs.push(Func {
         signature: "(func $raise_slice_step".into(),
         locals: vec![],
@@ -1795,10 +1853,7 @@ fn raise_helpers() -> Vec<Func> {
 
     // $raise_arity: a method got the wrong number of arguments.
     let mut b = Body::new();
-    b.push("(call $write_char (i32.const 10))");
-    push_msg(&mut b, 0, &crate::messages::TYPE_METHOD_ARITY, no_slots);
-    b.push("(call $write_char (i32.const 10))");
-    b.push("unreachable");
+    push_raise(&mut b, 0, &crate::messages::TYPE_METHOD_ARITY, no_slots);
     fs.push(Func {
         signature: "(func $raise_arity".into(),
         locals: vec![],
@@ -1872,10 +1927,7 @@ fn random_helpers() -> Vec<Func> {
     // 64-bit draw.
     let mut b = Body::new();
     b.push("(if (i32.gt_s (local.get $a) (local.get $b)) (then");
-    b.push_in(1, "(call $write_char (i32.const 10))");
-    push_msg(&mut b, 1, &crate::messages::VALUE_RANDINT_ORDER, no_slots);
-    b.push_in(1, "(call $write_char (i32.const 10))");
-    b.push_in(1, "unreachable");
+    push_raise(&mut b, 1, &crate::messages::VALUE_RANDINT_ORDER, no_slots);
     b.push("))");
     b.push("(local.set $span (i64.add (i64.sub (i64.extend_i32_s (local.get $b)) (i64.extend_i32_s (local.get $a))) (i64.const 1)))");
     b.push("(call $box (i32.add (local.get $a) (i32.wrap_i64 (i64.rem_u (call $rnd_next) (local.get $span)))))");
@@ -1889,10 +1941,7 @@ fn random_helpers() -> Vec<Func> {
     let mut b = Body::new();
     b.push("(local.set $n (call $py_len (local.get $xs)))");
     b.push("(if (i32.eqz (local.get $n)) (then");
-    b.push_in(1, "(call $write_char (i32.const 10))");
-    push_msg(&mut b, 1, &crate::messages::INDEX_CHOICE_EMPTY, no_slots);
-    b.push_in(1, "(call $write_char (i32.const 10))");
-    b.push_in(1, "unreachable");
+    push_raise(&mut b, 1, &crate::messages::INDEX_CHOICE_EMPTY, no_slots);
     b.push("))");
     b.push("(call $py_index (local.get $xs) (i32.wrap_i64 (i64.rem_u (call $rnd_next) (i64.extend_i32_s (local.get $n)))))");
     fs.push(Func {
@@ -2416,14 +2465,55 @@ fn runtime_helpers(uses_math: bool) -> Vec<Func> {
         body: b,
     });
 
+    // $must_hash: a dict key or set member can't be something that changes: a
+    // list, dict or set, or a tuple holding one. Looking for one is the same
+    // TypeError, except a set in a set ($finding 1), which CPython allows.
+    // An instance is asked for its __hash__ when its class has one: a class
+    // with __eq__ and no __hash__ of its own was given one that raises
+    // (hashing.rs).
+    let mut b = Body::new();
+    b.push("(if (i32.or (ref.test (ref i31) (local.get $v)) (call $is_str (local.get $v))) (then (return)))");
+    b.push(format!(
+        "(if (call $obj_has (local.get $v) {n}) (then (drop (call $obj_call0 (local.get $v) {n})) (return)))",
+        n = str_lit(crate::hashing::HASH)
+    ));
+    b.push("(if (ref.test (ref $TUPLE) (local.get $v))");
+    b.push_in(1, "(then");
+    b.push_in(2, "(local.set $t (ref.cast (ref $TUPLE) (local.get $v)))");
+    b.push_in(2, "(block $d (loop $l");
+    b.push_in(
+        3,
+        "(br_if $d (i32.ge_s (local.get $i) (struct.get $TUPLE 0 (local.get $t))))",
+    );
+    b.push_in(3, "(call $must_hash (array.get $ITEMS (struct.get $TUPLE 1 (local.get $t)) (local.get $i)) (i32.const 0))");
+    b.push_in(
+        3,
+        "(local.set $i (i32.add (local.get $i) (i32.const 1))) (br $l)))",
+    );
+    b.push_in(2, "(return)))");
+    b.push("(if (call $is_frozen (local.get $v)) (then (return)))");
+    b.push(
+        "(if (i32.and (local.get $finding) (ref.test (ref $SET) (local.get $v))) (then (return)))",
+    );
+    b.push("(if (i32.or (i32.or (ref.test (ref $LIST) (local.get $v)) (ref.test (ref $DICT) (local.get $v))) (ref.test (ref $SET) (local.get $v))) (then (call $raise_unhashable (local.get $v))))");
+    fs.push(Func {
+        signature: "(func $must_hash (param $v (ref null any)) (param $finding i32)".into(),
+        locals: vec![
+            "(local $i i32)".into(),
+            "(local $t (ref null $TUPLE))".into(),
+        ],
+        body: b,
+    });
+
     // $set_find: index of an element (by py_eq), or -1.
     let mut b = Body::new();
+    b.push("(call $must_hash (local.get $v) (i32.const 1))");
     b.push("(local.set $n (struct.get $SET 0 (local.get $s)))");
     b.push("(block $done (loop $next");
     b.push_in(2, "(br_if $done (i32.ge_s (local.get $i) (local.get $n)))");
     b.push_in(
         2,
-        "(if (call $py_eq (array.get $ITEMS (struct.get $SET 1 (local.get $s)) (local.get $i)) (local.get $v)) (then (return (local.get $i))))",
+        "(if (call $item_eq (array.get $ITEMS (struct.get $SET 1 (local.get $s)) (local.get $i)) (local.get $v)) (then (return (local.get $i))))",
     );
     b.push_in(2, "(local.set $i (i32.add (local.get $i) (i32.const 1)))");
     b.push_in(2, "(br $next)))");
@@ -2438,8 +2528,7 @@ fn runtime_helpers(uses_math: bool) -> Vec<Func> {
 
     // $set_insert: add an element if absent (amortized growth, like list).
     let mut b = Body::new();
-    // Set members must be immutable (hashable): reject list/dict/set elements.
-    b.push("(if (i32.or (i32.or (ref.test (ref $LIST) (local.get $v)) (ref.test (ref $DICT) (local.get $v))) (ref.test (ref $SET) (local.get $v))) (then (call $raise_unhashable (local.get $v))))");
+    b.push("(call $must_hash (local.get $v) (i32.const 0))");
     b.push("(if (i32.ge_s (call $set_find (local.get $s) (local.get $v)) (i32.const 0)) (then (return)))");
     b.push("(local.set $items (struct.get $SET 1 (local.get $s)))");
     b.push("(local.set $len (struct.get $SET 0 (local.get $s)))");
@@ -2478,6 +2567,25 @@ fn runtime_helpers(uses_math: bool) -> Vec<Func> {
     fs.push(Func {
         signature: "(func $set_remove_at (param $s (ref null $SET)) (param $idx i32)".into(),
         locals: vec!["(local $n i32)".into()],
+        body: b,
+    });
+
+    // A frozenset is a $SET whose third field is 1: everything that reads a
+    // set reads it, and what would change one asks $is_frozen first.
+    let mut b = Body::new();
+    b.push("(if (result i32) (ref.test (ref $SET) (local.get $x)) (then (struct.get_u $SET 2 (ref.cast (ref $SET) (local.get $x)))) (else (i32.const 0)))");
+    fs.push(Func {
+        signature: "(func $is_frozen (param $x (ref null any)) (result i32)".into(),
+        locals: vec![],
+        body: b,
+    });
+    // $freeze: `frozenset(it)`, from the fresh set $py_set made of it.
+    let mut b = Body::new();
+    b.push("(struct.set $SET 2 (ref.cast (ref $SET) (local.get $s)) (i32.const 1))");
+    b.push("(local.get $s)");
+    fs.push(Func {
+        signature: "(func $freeze (param $s (ref null any)) (result (ref null any))".into(),
+        locals: vec![],
         body: b,
     });
 
@@ -2662,6 +2770,8 @@ fn runtime_helpers(uses_math: bool) -> Vec<Func> {
         "(local.set $i (i32.add (local.get $i) (i32.const 1))) (br $xl2)))",
     );
     b.push("))");
+    // The result is the kind on the left: a frozenset gives a frozenset.
+    b.push("(struct.set $SET 2 (local.get $out) (struct.get_u $SET 2 (local.get $sa)))");
     b.push("(local.get $out)");
     fs.push(Func {
         signature:
@@ -2679,20 +2789,26 @@ fn runtime_helpers(uses_math: bool) -> Vec<Func> {
     });
 
     // $set_method: set.union/intersection/symmetric_difference/difference
-    // (modes 0/1/2/3 — like the operators but accepting any iterable) and
-    // issubset/issuperset (modes 4/5 -> bool). Non-set falls back to dispatch.
+    // (modes 0/1/2/3 — like the operators but accepting any iterable),
+    // issubset/issuperset/isdisjoint (modes 4/5/6 -> bool), and the in-place
+    // update/intersection_update/symmetric_difference_update/
+    // difference_update (modes 7..10: modes 0..3, with the set taking the
+    // result as `|=` does). The argument is anything a loop takes ($as_seq).
+    // Non-set falls back to dispatch.
     let mut b = Body::new();
     b.push("(if (i32.eqz (ref.test (ref $SET) (local.get $r))) (then (return (call $call_method (local.get $r) (local.get $name) (local.get $args)))))");
-    b.push("(if (i32.lt_s (local.get $mode) (i32.const 4)) (then (return (call $py_setop (local.get $r) (call $py_set (local.get $o)) (local.get $mode)))))");
+    b.push("(if (i32.lt_s (local.get $mode) (i32.const 4)) (then (return (call $py_setop (local.get $r) (call $py_set (call $as_seq (local.get $o))) (local.get $mode)))))");
+    b.push("(if (i32.and (i32.ge_s (local.get $mode) (i32.const 7)) (call $is_frozen (local.get $r))) (then (return (call $call_method (local.get $r) (local.get $name) (local.get $args)))))");
+    b.push("(if (i32.ge_s (local.get $mode) (i32.const 7)) (then (drop (call $py_inplace (local.get $r) (call $py_setop (local.get $r) (call $py_set (call $as_seq (local.get $o))) (i32.sub (local.get $mode) (i32.const 7))))) (return (global.get $NONE))))");
     b.push("(local.set $rs (ref.cast (ref $SET) (local.get $r)))");
-    b.push("(local.set $os (ref.cast (ref $SET) (call $py_set (local.get $o))))");
+    b.push("(local.set $os (ref.cast (ref $SET) (call $py_set (call $as_seq (local.get $o)))))");
     // mode 5 = issuperset (swap roles); else issubset. Either way every element
-    // of $rs must then be in $os.
+    // of $rs must then be in $os; for isdisjoint, none may be.
     b.push("(if (i32.eq (local.get $mode) (i32.const 5)) (then (local.set $tmp (local.get $rs)) (local.set $rs (local.get $os)) (local.set $os (local.get $tmp))))");
     b.push("(local.set $n (struct.get $SET 0 (local.get $rs)))");
     b.push("(block $d (loop $l");
     b.push_in(1, "(br_if $d (i32.ge_s (local.get $i) (local.get $n)))");
-    b.push_in(1, "(if (i32.lt_s (call $set_find (local.get $os) (array.get $ITEMS (struct.get $SET 1 (local.get $rs)) (local.get $i))) (i32.const 0)) (then (return (global.get $FALSE))))");
+    b.push_in(1, "(if (i32.eq (i32.lt_s (call $set_find (local.get $os) (array.get $ITEMS (struct.get $SET 1 (local.get $rs)) (local.get $i))) (i32.const 0)) (i32.ne (local.get $mode) (i32.const 6))) (then (return (global.get $FALSE))))");
     b.push_in(
         1,
         "(local.set $i (i32.add (local.get $i) (i32.const 1))) (br $l)))",
@@ -2712,9 +2828,27 @@ fn runtime_helpers(uses_math: bool) -> Vec<Func> {
         body: b,
     });
 
-    // $dict_update: merge another dict's entries (overwriting).
+    // $set_one_arg: a set method that CPython lets take several arguments,
+    // given several. A set takes one at a time here; an instance with a
+    // method of that name is called as usual.
     let mut b = Body::new();
+    b.push("(if (ref.test (ref $SET) (local.get $r)) (then (call $raise_set_one_arg)))");
+    b.push("(call $call_method (local.get $r) (local.get $name) (local.get $args))");
+    fs.push(Func {
+        signature:
+            "(func $set_one_arg (param $r (ref null any)) (param $name (ref null any)) (param $args (ref null any)) (result (ref null any))"
+                .into(),
+        locals: vec![],
+        body: b,
+    });
+
+    // $dict_update: merge another dict's entries (overwriting). `update` on
+    // a set is $set_method's.
+    let mut b = Body::new();
+    b.push("(if (ref.test (ref $SET) (local.get $r)) (then (return (call $set_method (local.get $r) (local.get $o) (i32.const 7) (local.get $name) (local.get $args)))))");
     b.push("(if (i32.eqz (ref.test (ref $DICT) (local.get $r))) (then (return (call $call_method (local.get $r) (local.get $name) (local.get $args)))))");
+    b.push("(if (i32.eqz (ref.test (ref $DICT) (local.get $o)))");
+    b.push_in(1, "(then (if (i32.or (i32.or (call $is_str (local.get $o)) (ref.test (ref $SET) (local.get $o))) (i32.or (ref.test (ref $LIST) (local.get $o)) (ref.test (ref $TUPLE) (local.get $o)))) (then (call $raise_update_pairs))) (call $raise_obj_not_iterable (local.get $o))))");
     b.push("(local.set $od (ref.cast (ref $DICT) (local.get $o)))");
     b.push("(local.set $n (struct.get $DICT 0 (local.get $od)))");
     b.push("(block $d (loop $l");
@@ -2775,6 +2909,7 @@ fn runtime_helpers(uses_math: bool) -> Vec<Func> {
 
     // $dict_clear: `clear()` on a dict, a list or a set: empty it in place.
     let mut b = Body::new();
+    b.push(FROZEN_HAS_NO_SUCH_METHOD);
     b.push("(if (ref.test (ref $LIST) (local.get $r)) (then (struct.set $LIST 0 (ref.cast (ref $LIST) (local.get $r)) (i32.const 0)) (return (global.get $NONE))))");
     b.push("(if (ref.test (ref $SET) (local.get $r)) (then (struct.set $SET 0 (ref.cast (ref $SET) (local.get $r)) (i32.const 0)) (return (global.get $NONE))))");
     b.push("(if (i32.eqz (ref.test (ref $DICT) (local.get $r))) (then (return (call $call_method (local.get $r) (local.get $name) (local.get $args)))))");
@@ -2854,6 +2989,14 @@ fn runtime_helpers(uses_math: bool) -> Vec<Func> {
     // $print_set: `{e1, e2}` (sorted display via $set_display_seq); empty -> `set()`.
     let mut b = Body::new();
     b.push("(local.set $n (struct.get $SET 0 (local.get $s)))");
+    // A frozenset shows as `frozenset({...})`, an empty one as `frozenset()`.
+    b.push("(local.set $fz (struct.get_u $SET 2 (local.get $s)))");
+    b.push("(if (local.get $fz) (then");
+    for c in "frozenset(".bytes() {
+        b.push_in(1, format!("(call $write_char (i32.const {c}))"));
+    }
+    b.push("))");
+    b.push("(if (i32.and (local.get $fz) (i32.eqz (local.get $n))) (then (call $write_char (i32.const 41)) (return)))");
     b.push("(if (i32.eqz (local.get $n))");
     b.push_in(1, "(then");
     for c in "set()".bytes() {
@@ -2875,9 +3018,11 @@ fn runtime_helpers(uses_math: bool) -> Vec<Func> {
     b.push_in(2, "(local.set $i (i32.add (local.get $i) (i32.const 1)))");
     b.push_in(2, "(br $next)))");
     b.push("(call $write_char (i32.const 125))"); // }
+    b.push("(if (local.get $fz) (then (call $write_char (i32.const 41))))");
     fs.push(Func {
         signature: "(func $print_set (param $s (ref null $SET))".into(),
         locals: vec![
+            "(local $fz i32)".into(),
             "(local $n i32)".into(),
             "(local $i i32)".into(),
             "(local $seq (ref null any))".into(),
@@ -2890,6 +3035,7 @@ fn runtime_helpers(uses_math: bool) -> Vec<Func> {
     // absent; discard is a no-op if absent.
     for (fname, mode) in [("$set_add", 0), ("$set_discard", 1), ("$set_remove", 2)] {
         let mut b = Body::new();
+        b.push(FROZEN_HAS_NO_SUCH_METHOD);
         if mode == 2 {
             // `xs.remove(x)` on a list: the first element equal to x (by
             // ==, so 2.0 finds a 2), else CPython's ValueError.
@@ -2903,7 +3049,7 @@ fn runtime_helpers(uses_math: bool) -> Vec<Func> {
             );
             b.push_in(
                 2,
-                "(br_if $found (call $py_eq (array.get $ITEMS (struct.get $LIST 1 (local.get $ll)) (local.get $idx)) (local.get $v)))",
+                "(br_if $found (call $item_eq (array.get $ITEMS (struct.get $LIST 1 (local.get $ll)) (local.get $idx)) (local.get $v)))",
             );
             b.push_in(
                 2,
@@ -2950,13 +3096,14 @@ fn runtime_helpers(uses_math: bool) -> Vec<Func> {
 
     // $dict_find: index of a key (by py_eq), or -1.
     let mut b = Body::new();
+    b.push("(call $must_hash (local.get $k) (i32.const 0))");
     b.push("(local.set $n (struct.get $DICT 0 (local.get $d)))");
     b.push("(block $done");
     b.push_in(1, "(loop $next");
     b.push_in(2, "(br_if $done (i32.ge_s (local.get $i) (local.get $n)))");
     b.push_in(
         2,
-        "(if (call $py_eq (array.get $ITEMS (struct.get $DICT 1 (local.get $d)) (local.get $i)) (local.get $k))",
+        "(if (call $item_eq (array.get $ITEMS (struct.get $DICT 1 (local.get $d)) (local.get $i)) (local.get $k))",
     );
     b.push_in(3, "(then (return (local.get $i)))");
     b.push_in(2, ")");
@@ -3273,7 +3420,7 @@ fn runtime_helpers(uses_math: bool) -> Vec<Func> {
     b.push_in(2, "(if (i32.lt_s (local.get $j) (i32.const 0))");
     b.push_in(3, "(then (return (i32.const 0)))");
     b.push_in(2, ")");
-    b.push_in(2, "(if (i32.eqz (call $py_eq");
+    b.push_in(2, "(if (i32.eqz (call $item_eq");
     b.push_in(
         4,
         "(array.get $ITEMS (struct.get $DICT 2 (local.get $a)) (local.get $i))",
@@ -3343,7 +3490,7 @@ fn runtime_helpers(uses_math: bool) -> Vec<Func> {
     b.push_in(2, "(br_if $done (i32.ge_s (local.get $i) (local.get $n)))");
     b.push_in(
         2,
-        "(if (call $py_eq (array.get $ITEMS (struct.get $LIST 1 (local.get $l)) (local.get $i)) (local.get $item))",
+        "(if (call $item_eq (array.get $ITEMS (struct.get $LIST 1 (local.get $l)) (local.get $i)) (local.get $item))",
     );
     b.push_in(3, "(then (return (i32.const 1)))");
     b.push_in(2, ")");
@@ -3368,7 +3515,7 @@ fn runtime_helpers(uses_math: bool) -> Vec<Func> {
     b.push_in(2, "(br_if $done (i32.ge_s (local.get $i) (local.get $n)))");
     b.push_in(
         2,
-        "(if (call $py_eq (array.get $ITEMS (struct.get $TUPLE 1 (local.get $l)) (local.get $i)) (local.get $item))",
+        "(if (call $item_eq (array.get $ITEMS (struct.get $TUPLE 1 (local.get $l)) (local.get $i)) (local.get $item))",
     );
     b.push_in(3, "(then (return (i32.const 1)))");
     b.push_in(2, ")");
@@ -3639,6 +3786,10 @@ fn runtime_helpers(uses_math: bool) -> Vec<Func> {
         b.push(format!("(local.set $n (struct.get {ty} 0 (local.get $s)))"));
         if ty == "$SET" {
             b.push(format!(
+                "(if (i32.and (i32.eqz (local.get $n)) (struct.get_u $SET 2 (local.get $s))) (then (return {})))",
+                str_lit("frozenset()")
+            ));
+            b.push(format!(
                 "(if (i32.eqz (local.get $n)) (then (return {})))",
                 str_lit("set()")
             ));
@@ -3672,6 +3823,14 @@ fn runtime_helpers(uses_math: bool) -> Vec<Func> {
             b.push(format!(
                 "(if (i32.eq (local.get $n) (i32.const 1)) (then (local.set $res (call $py_add (local.get $res) {}))))",
                 str_lit(",")
+            ));
+        }
+        if ty == "$SET" {
+            b.push(format!(
+                "(if (struct.get_u $SET 2 (local.get $s)) (then (return (call $py_add (call $py_add (call $py_add {} (local.get $res)) {}) {}))))",
+                str_lit("frozenset("),
+                str_lit(close),
+                str_lit(")")
             ));
         }
         b.push(format!(
@@ -3881,7 +4040,7 @@ fn runtime_helpers(uses_math: bool) -> Vec<Func> {
     // exactly Python's round()). round(x, n) is $py_round2, in
     // decimal_helpers(): it needs the float's exact value, so the host does it.
     let mut b = Body::new();
-    b.push("(call $box (i32.trunc_sat_f64_s (f64.nearest (call $unbox_f64 (local.get $r)))))");
+    b.push("(call $box (call $f_to_i (f64.nearest (call $unbox_f64 (local.get $r)))))");
     fs.push(Func {
         signature: "(func $py_round1 (param $r (ref null any)) (result (ref null any))".into(),
         locals: vec![],
@@ -3894,7 +4053,7 @@ fn runtime_helpers(uses_math: bool) -> Vec<Func> {
     b.push("(if (ref.test (ref $FLOAT) (local.get $r))");
     b.push_in(
         1,
-        "(then (return (call $box (i32.trunc_sat_f64_s (struct.get $FLOAT 0 (ref.cast (ref $FLOAT) (local.get $r)))))))",
+        "(then (return (call $box (call $f_to_i (struct.get $FLOAT 0 (ref.cast (ref $FLOAT) (local.get $r)))))))",
     );
     b.push(")");
     b.push("(if (call $is_str (local.get $r))");
@@ -4088,7 +4247,7 @@ fn runtime_helpers(uses_math: bool) -> Vec<Func> {
         body: b,
     });
 
-    // $list_eq: element-wise equality (recurses through $py_eq).
+    // $list_eq: element-wise equality (recurses through $item_eq).
     let mut b = Body::new();
     b.push("(local.set $n (struct.get $LIST 0 (local.get $a)))");
     b.push("(if (i32.ne (local.get $n) (struct.get $LIST 0 (local.get $b)))");
@@ -4097,7 +4256,7 @@ fn runtime_helpers(uses_math: bool) -> Vec<Func> {
     b.push("(block $done");
     b.push_in(1, "(loop $next");
     b.push_in(2, "(br_if $done (i32.ge_s (local.get $i) (local.get $n)))");
-    b.push_in(2, "(if (i32.eqz (call $py_eq");
+    b.push_in(2, "(if (i32.eqz (call $item_eq");
     b.push_in(
         4,
         "(array.get $ITEMS (struct.get $LIST 1 (local.get $a)) (local.get $i))",
@@ -4121,7 +4280,7 @@ fn runtime_helpers(uses_math: bool) -> Vec<Func> {
         body: b,
     });
 
-    // $tuple_eq: element-wise equality (recurses through $py_eq), like list_eq.
+    // $tuple_eq: element-wise equality (recurses through $item_eq), like list_eq.
     let mut b = Body::new();
     b.push("(local.set $n (struct.get $TUPLE 0 (local.get $a)))");
     b.push("(if (i32.ne (local.get $n) (struct.get $TUPLE 0 (local.get $b)))");
@@ -4130,7 +4289,7 @@ fn runtime_helpers(uses_math: bool) -> Vec<Func> {
     b.push("(block $done");
     b.push_in(1, "(loop $next");
     b.push_in(2, "(br_if $done (i32.ge_s (local.get $i) (local.get $n)))");
-    b.push_in(2, "(if (i32.eqz (call $py_eq");
+    b.push_in(2, "(if (i32.eqz (call $item_eq");
     b.push_in(
         4,
         "(array.get $ITEMS (struct.get $TUPLE 1 (local.get $a)) (local.get $i))",
@@ -4169,78 +4328,59 @@ fn runtime_helpers(uses_math: bool) -> Vec<Func> {
         "(if (call $obj_has (local.get $b) {n}) (then (return (call $obj_call1 (local.get $b) (local.get $a) {n}))))",
         n = str_lit("__rpow__")
     ));
-    // A FLOAT EXPONENT OF EXACTLY 0.5 IS A SQUARE ROOT, and `f64.sqrt` is a
-    // WASM instruction — so `x ** 0.5` is not merely possible, it is one op.
-    // It is also the only fractional power a student reaches for: RMS error,
-    // distance, standard deviation. Leaving it broken while `math.sqrt(x)`
-    // worked meant one value had two spellings and one of them trapped.
-    //
-    // Checked at runtime rather than on a literal, so a COMPUTED 0.5 works too.
+    // A float exponent. `x ** 0.5` is one f64.sqrt instruction, the same bits
+    // as the correctly rounded pow for a positive x (a computed 0.5 counts
+    // too). Anything else is src/crmath_core.rs's pow. A module whose every
+    // `**` is sure not to need it never splices it, and the trap stands in so
+    // the symbol always resolves.
+    let cr_pow = |y: &str| {
+        if uses_math {
+            format!("(call $mw_m_pow (local.get $base) {y})")
+        } else {
+            "(block (result f64) (call $raise_pow_float) (unreachable))".to_string()
+        }
+    };
     b.push("(if (ref.test (ref $FLOAT) (local.get $b))");
     b.push_in(1, "(then");
+    b.push_in(2, "(local.set $base (call $unbox_f64 (local.get $a)))");
+    b.push_in(2, "(local.set $y (call $unbox_f64 (local.get $b)))");
+    b.push_in(2, "(if (i32.and (f64.eq (local.get $y) (f64.const 0.5)) (f64.gt (local.get $base) (f64.const 0))) (then (return (struct.new $FLOAT (f64.sqrt (local.get $base))))))");
     b.push_in(
         2,
-        "(if (f64.eq (call $unbox_f64 (local.get $b)) (f64.const 0.5))",
+        format!(
+            "(return (struct.new $FLOAT (call $pow_ck (local.get $base) (local.get $y) {} (i32.const 1))))",
+            cr_pow("(local.get $y)")
+        ),
     );
-    b.push_in(
-        3,
-        "(then (return (struct.new $FLOAT (f64.sqrt (call $unbox_f64 (local.get $a)))))))",
-    );
-    // Any other fractional power: the correctly rounded pow
-    // (src/crmath_core.rs) when the module carries the
-    // vendored math. A module whose every `**` exponent is a literal int
-    // never splices it, and this branch is unreachable there — the trap
-    // stays for that case so the symbol always resolves.
-    if uses_math {
-        b.push_in(
-            2,
-            "(return (struct.new $FLOAT (call $mw_m_pow (call $unbox_f64 (local.get $a)) (call $unbox_f64 (local.get $b)))))",
-        );
-    } else {
-        b.push_in(2, "(call $raise_pow_float)");
-    }
     b.push_in(1, ")");
     b.push(")");
     b.push("(local.set $e (call $unbox (local.get $b)))");
-    b.push("(if (i32.lt_s (local.get $e) (i32.const 0))");
+    // A float base, or a negative exponent: a float. Powers 0, 1, 2 and -1
+    // are one exact-or-correctly-rounded step; multiplying any further would
+    // round at each step and drift from CPython's answer.
+    b.push("(if (i32.or (i32.lt_s (local.get $e) (i32.const 0)) (ref.test (ref $FLOAT) (local.get $a)))");
     b.push_in(1, "(then");
     b.push_in(2, "(local.set $base (call $unbox_f64 (local.get $a)))");
-    b.push_in(
-        2,
-        "(if (f64.eq (local.get $base) (f64.const 0)) (then (call $raise_zero_div)))",
-    );
-    b.push_in(2, "(local.set $facc (f64.const 1))");
-    b.push_in(2, "(local.set $i (i32.const 0))");
-    b.push_in(2, "(block $d (loop $l");
+    b.push_in(2, "(local.set $y (f64.convert_i32_s (local.get $e)))");
+    b.push_in(2, "(local.set $facc");
     b.push_in(
         3,
-        "(br_if $d (i32.ge_s (local.get $i) (i32.sub (i32.const 0) (local.get $e))))",
+        "(if (result f64) (i32.eqz (local.get $e)) (then (f64.const 1))",
     );
     b.push_in(
         3,
-        "(local.set $facc (f64.mul (local.get $facc) (local.get $base)))",
+        "(else (if (result f64) (i32.eq (local.get $e) (i32.const 1)) (then (local.get $base))",
     );
-    b.push_in(3, "(local.set $i (i32.add (local.get $i) (i32.const 1)))");
-    b.push_in(3, "(br $l)))");
-    b.push_in(
-        2,
-        "(return (struct.new $FLOAT (f64.div (f64.const 1) (local.get $facc))))))",
-    );
-    // non-negative exponent, float base
-    b.push("(if (ref.test (ref $FLOAT) (local.get $a))");
-    b.push_in(1, "(then");
-    b.push_in(2, "(local.set $base (call $unbox_f64 (local.get $a)))");
-    b.push_in(2, "(local.set $facc (f64.const 1))");
-    b.push_in(2, "(local.set $i (i32.const 0))");
-    b.push_in(2, "(block $d2 (loop $l2");
-    b.push_in(3, "(br_if $d2 (i32.ge_s (local.get $i) (local.get $e)))");
-    b.push_in(
-        3,
-        "(local.set $facc (f64.mul (local.get $facc) (local.get $base)))",
-    );
-    b.push_in(3, "(local.set $i (i32.add (local.get $i) (i32.const 1)))");
-    b.push_in(3, "(br $l2)))");
-    b.push_in(2, "(return (struct.new $FLOAT (local.get $facc)))))");
+    b.push_in(3, "(else (if (result f64) (i32.eq (local.get $e) (i32.const 2)) (then (f64.mul (local.get $base) (local.get $base)))");
+    b.push_in(3, "(else (if (result f64) (i32.eq (local.get $e) (i32.const -1)) (then (f64.div (f64.const 1) (local.get $base)))");
+    b.push_in(3, format!("(else {}))))))))", cr_pow("(local.get $y)")));
+    b.push_in(2, ")");
+    b.push_in(2, "(return (struct.new $FLOAT (call $pow_ck (local.get $base) (local.get $y) (local.get $facc) (i32.const 1))))))");
+    // 0, 1 and -1 never grow, so they need no loop; any other base overflows
+    // within 31 steps.
+    b.push("(local.set $n (call $unbox (local.get $a)))");
+    b.push("(if (i32.le_u (i32.add (local.get $n) (i32.const 1)) (i32.const 2))");
+    b.push_in(1, "(then (if (i32.gt_s (local.get $e) (i32.const 2)) (then (local.set $e (i32.sub (i32.const 2) (i32.and (local.get $e) (i32.const 1))))))))");
     // non-negative exponent, integer base
     b.push("(local.set $acc (i32.const 1))");
     b.push("(local.set $i (i32.const 0))");
@@ -4248,7 +4388,7 @@ fn runtime_helpers(uses_math: bool) -> Vec<Func> {
     b.push_in(1, "(br_if $d3 (i32.ge_s (local.get $i) (local.get $e)))");
     b.push_in(
         1,
-        "(local.set $acc (call $ck32 (i64.mul (i64.extend_i32_s (local.get $acc)) (i64.extend_i32_s (call $unbox (local.get $a))))))",
+        "(local.set $acc (call $ck32 (i64.mul (i64.extend_i32_s (local.get $acc)) (i64.extend_i32_s (local.get $n)))))",
     );
     b.push_in(1, "(local.set $i (i32.add (local.get $i) (i32.const 1)))");
     b.push_in(1, "(br $l3)))");
@@ -4261,8 +4401,10 @@ fn runtime_helpers(uses_math: bool) -> Vec<Func> {
             "(local $e i32)".into(),
             "(local $i i32)".into(),
             "(local $acc i32)".into(),
+            "(local $n i32)".into(),
             "(local $facc f64)".into(),
             "(local $base f64)".into(),
+            "(local $y f64)".into(),
         ],
         body: b,
     });
@@ -4545,6 +4687,7 @@ fn runtime_helpers(uses_math: bool) -> Vec<Func> {
     b.push_in(1, "(struct.set $LIST 0 (ref.cast (ref $LIST) (local.get $a)) (struct.get $LIST 0 (ref.cast (ref $LIST) (local.get $r))))");
     b.push_in(1, "(struct.set $LIST 1 (ref.cast (ref $LIST) (local.get $a)) (struct.get $LIST 1 (ref.cast (ref $LIST) (local.get $r))))");
     b.push_in(1, "(return (local.get $a))))");
+    b.push("(if (call $is_frozen (local.get $a)) (then (return (local.get $r))))");
     b.push("(if (i32.and (ref.test (ref $SET) (local.get $a)) (ref.test (ref $SET) (local.get $r))) (then");
     b.push_in(1, "(struct.set $SET 0 (ref.cast (ref $SET) (local.get $a)) (struct.get $SET 0 (ref.cast (ref $SET) (local.get $r))))");
     b.push_in(1, "(struct.set $SET 1 (ref.cast (ref $SET) (local.get $a)) (struct.get $SET 1 (ref.cast (ref $SET) (local.get $r))))");
@@ -4761,25 +4904,34 @@ fn runtime_helpers(uses_math: bool) -> Vec<Func> {
         body: b,
     });
 
-    // $py_shl / $py_shr: integer bit shifts. WASM masks the shift count mod 32,
-    // which matches viper's machine-word semantics and the native i32 backend;
-    // `>>` is arithmetic (signed) shift.
+    // $py_shl / $py_shr: integer bit shifts. Past 32 bits `<<` is an overflow,
+    // as in any other whole-number arithmetic, and `>>` has shifted every bit
+    // out, leaving the sign.
     let mut b = Body::new();
-    b.push("(call $box (i32.shl (call $unbox (local.get $a)) (call $unbox (local.get $b))))");
+    b.push("(local.set $n (call $unbox (local.get $b)))");
+    b.push("(local.set $x (call $unbox (local.get $a)))");
+    b.push("(if (i32.lt_s (local.get $n) (i32.const 0)) (then (call $raise_shift_neg)))");
+    b.push("(if (i32.eqz (local.get $x)) (then (return (call $box (i32.const 0)))))");
+    b.push("(if (i32.gt_s (local.get $n) (i32.const 31)) (then (call $raise_overflow)))");
+    b.push("(call $box (call $ck32 (i64.shl (i64.extend_i32_s (local.get $x)) (i64.extend_i32_s (local.get $n)))))");
     fs.push(Func {
         signature:
             "(func $py_shl (param $a (ref null any)) (param $b (ref null any)) (result (ref null any))"
                 .into(),
-        locals: vec![],
+        locals: vec!["(local $n i32)".into(), "(local $x i32)".into()],
         body: b,
     });
     let mut b = Body::new();
-    b.push("(call $box (i32.shr_s (call $unbox (local.get $a)) (call $unbox (local.get $b))))");
+    b.push("(local.set $n (call $unbox (local.get $b)))");
+    b.push("(local.set $x (call $unbox (local.get $a)))");
+    b.push("(if (i32.lt_s (local.get $n) (i32.const 0)) (then (call $raise_shift_neg)))");
+    b.push("(if (i32.gt_s (local.get $n) (i32.const 31)) (then (local.set $n (i32.const 31))))");
+    b.push("(call $box (i32.shr_s (local.get $x) (local.get $n)))");
     fs.push(Func {
         signature:
             "(func $py_shr (param $a (ref null any)) (param $b (ref null any)) (result (ref null any))"
                 .into(),
-        locals: vec![],
+        locals: vec!["(local $n i32)".into(), "(local $x i32)".into()],
         body: b,
     });
 
@@ -4872,7 +5024,74 @@ fn runtime_helpers(uses_math: bool) -> Vec<Func> {
         locals: vec![],
         body: b,
     });
+    // $set_cmp: `<` `<=` `>` `>=` (ops 2..5) on two sets: (proper) subset
+    // and superset. The superset forms are the subset ones with the sides
+    // swapped; the proper ones (even ops) also need the smaller set to be
+    // smaller.
     let mut b = Body::new();
+    b.push("(if (i32.ge_s (local.get $op) (i32.const 4)) (then (local.set $t (local.get $a)) (local.set $a (local.get $b)) (local.set $b (local.get $t))))");
+    b.push("(local.set $n (struct.get $SET 0 (local.get $a)))");
+    b.push("(if (i32.eqz (i32.and (local.get $op) (i32.const 1))) (then (if (i32.ge_s (local.get $n) (struct.get $SET 0 (local.get $b))) (then (return (i32.const 0))))))");
+    b.push("(block $d (loop $l");
+    b.push_in(1, "(br_if $d (i32.ge_s (local.get $i) (local.get $n)))");
+    b.push_in(1, "(if (i32.lt_s (call $set_find (local.get $b) (array.get $ITEMS (struct.get $SET 1 (local.get $a)) (local.get $i))) (i32.const 0)) (then (return (i32.const 0))))");
+    b.push_in(
+        1,
+        "(local.set $i (i32.add (local.get $i) (i32.const 1))) (br $l)))",
+    );
+    b.push("(i32.const 1)");
+    fs.push(Func {
+        signature: "(func $set_cmp (param $a (ref null $SET)) (param $b (ref null $SET)) (param $op i32) (result i32)".into(),
+        locals: vec![
+            "(local $t (ref null $SET))".into(),
+            "(local $n i32)".into(),
+            "(local $i i32)".into(),
+        ],
+        body: b,
+    });
+    // $seq_cmp: `<` `<=` `>` `>=` (ops 2..5) on two lists or two tuples,
+    // item by item as CPython does: the first pair that isn't equal decides,
+    // by the same operator ($cmp_cond, so it may be an instance's own); if
+    // one runs out first, the lengths decide.
+    let mut b = Body::new();
+    b.push("(local.set $na (call $py_len (local.get $a)))");
+    b.push("(local.set $nb (call $py_len (local.get $b)))");
+    b.push("(block $d (loop $l");
+    b.push_in(1, "(br_if $d (i32.or (i32.ge_s (local.get $i) (local.get $na)) (i32.ge_s (local.get $i) (local.get $nb))))");
+    b.push_in(
+        1,
+        "(local.set $x (call $py_index (local.get $a) (local.get $i)))",
+    );
+    b.push_in(
+        1,
+        "(local.set $y (call $py_index (local.get $b) (local.get $i)))",
+    );
+    b.push_in(1, "(if (i32.eqz (call $item_eq (local.get $x) (local.get $y))) (then (return (call $cmp_cond (local.get $x) (local.get $y) (local.get $op)))))");
+    b.push_in(
+        1,
+        "(local.set $i (i32.add (local.get $i) (i32.const 1))) (br $l)))",
+    );
+    b.push("(if (i32.eq (local.get $op) (i32.const 2)) (then (return (i32.lt_s (local.get $na) (local.get $nb)))))");
+    b.push("(if (i32.eq (local.get $op) (i32.const 3)) (then (return (i32.le_s (local.get $na) (local.get $nb)))))");
+    b.push("(if (i32.eq (local.get $op) (i32.const 4)) (then (return (i32.gt_s (local.get $na) (local.get $nb)))))");
+    b.push("(i32.ge_s (local.get $na) (local.get $nb))");
+    fs.push(Func {
+        signature: "(func $seq_cmp (param $a (ref null any)) (param $b (ref null any)) (param $op i32) (result i32)".into(),
+        locals: vec![
+            "(local $na i32)".into(),
+            "(local $nb i32)".into(),
+            "(local $i i32)".into(),
+            "(local $x (ref null any))".into(),
+            "(local $y (ref null any))".into(),
+        ],
+        body: b,
+    });
+    let mut b = Body::new();
+    b.push(format!(
+        "(if (i32.and (i32.ge_s (local.get $op) (i32.const 2)) {SAME_SEQ}) (then (return (call $seq_cmp (local.get $a) (local.get $b) (local.get $op)))))"
+    ));
+    b.push("(if (i32.and (i32.ge_s (local.get $op) (i32.const 2)) (i32.and (ref.test (ref $SET) (local.get $a)) (ref.test (ref $SET) (local.get $b))))");
+    b.push_in(1, "(then (return (call $set_cmp (ref.cast (ref $SET) (local.get $a)) (ref.cast (ref $SET) (local.get $b)) (local.get $op)))))");
     for (k, (_, _, plain)) in cmp_ops.iter().enumerate() {
         b.push(format!(
             "(if (i32.eq (local.get $op) (i32.const {k})) (then (return {plain})))"
@@ -4987,6 +5206,25 @@ fn runtime_helpers(uses_math: bool) -> Vec<Func> {
     fs.push(Func {
         signature: "(func $py_eq (param $a (ref null any)) (param $b (ref null any)) (result i32)"
             .into(),
+        locals: vec![],
+        body: b,
+    });
+
+    // $item_eq: how a container compares one of its items with a value. The
+    // very same object counts as equal without asking its __eq__, as in
+    // CPython; anything else is `==`.
+    let mut b = Body::new();
+    b.push("(if (i32.and (ref.test (ref $OBJECT) (local.get $a)) (ref.test (ref $OBJECT) (local.get $b)))");
+    b.push_in(
+        1,
+        "(then (if (ref.eq (ref.cast (ref $OBJECT) (local.get $a)) (ref.cast (ref $OBJECT) (local.get $b))) (then (return (i32.const 1)))))",
+    );
+    b.push(")");
+    b.push("(call $py_eq (local.get $a) (local.get $b))");
+    fs.push(Func {
+        signature:
+            "(func $item_eq (param $a (ref null any)) (param $b (ref null any)) (result i32)"
+                .into(),
         locals: vec![],
         body: b,
     });
@@ -5175,29 +5413,101 @@ fn runtime_helpers(uses_math: bool) -> Vec<Func> {
         body: b,
     });
 
-    // $py_sum: numeric sum of an iterable, starting from 0 (via $py_add).
+    // $py_sum: the items of an iterable added to `start`. Floats are added
+    // the way CPython adds them (3.12 on): what each step loses to rounding
+    // is kept in $lost and put back at the end, so the last digit agrees.
+    // runtime/src/lib.rs (try_sum) says more, and does the same steps.
+    let is_float = |v: &str| format!("(ref.test (ref $FLOAT) (local.get {v}))");
+    let float_of =
+        |v: &str| format!("(struct.get $FLOAT 0 (ref.cast (ref $FLOAT) (local.get {v})))");
+    let is_whole = "(i32.or (i32.or (ref.test (ref i31) (local.get $el)) (ref.test (ref $INT) (local.get $el))) (ref.test (ref $BOOL) (local.get $el)))";
+    // The total with what was lost put back; not once the total is infinite,
+    // when the loss is no longer a number (x - x is 0 only for a finite x).
+    let put_back = "(if (i32.and (f64.ne (local.get $lost) (f64.const 0)) (f64.eq (f64.sub (local.get $lost) (local.get $lost)) (f64.const 0))) (then (local.set $acc (struct.new $FLOAT (f64.add (local.get $total) (local.get $lost))))))";
     let mut b = Body::new();
-    b.push("(local.set $acc (call $box (i32.const 0)))");
+    b.push("(call $need_number (local.get $start))");
+    b.push("(local.set $acc (local.get $start))");
     b.push("(local.set $n (call $py_len (local.get $seq)))");
     b.push("(block $done");
     b.push_in(1, "(loop $next");
     b.push_in(2, "(br_if $done (i32.ge_s (local.get $i) (local.get $n)))");
     b.push_in(
         2,
-        "(local.set $acc (call $py_add (local.get $acc) (call $py_index (local.get $seq) (local.get $i))))",
+        "(local.set $el (call $py_index (local.get $seq) (local.get $i)))",
     );
     b.push_in(2, "(local.set $i (i32.add (local.get $i) (i32.const 1)))");
+    b.push_in(2, format!("(if {}", is_float("$acc")));
+    b.push_in(3, "(then");
+    b.push_in(4, format!("(local.set $total {})", float_of("$acc")));
+    b.push_in(4, format!("(if {}", is_float("$el")));
+    b.push_in(5, "(then");
+    b.push_in(6, format!("(local.set $x {})", float_of("$el")));
+    b.push_in(
+        6,
+        "(local.set $sum (f64.add (local.get $total) (local.get $x)))",
+    );
+    b.push_in(6, "(local.set $lost (f64.add (local.get $lost)");
+    b.push_in(
+        7,
+        "(if (result f64) (f64.ge (f64.abs (local.get $total)) (f64.abs (local.get $x)))",
+    );
+    b.push_in(
+        8,
+        "(then (f64.add (f64.sub (local.get $total) (local.get $sum)) (local.get $x)))",
+    );
+    b.push_in(
+        8,
+        "(else (f64.add (f64.sub (local.get $x) (local.get $sum)) (local.get $total))))))",
+    );
+    b.push_in(6, "(local.set $acc (struct.new $FLOAT (local.get $sum)))");
+    b.push_in(6, "(br $next))");
+    b.push_in(5, format!("(else (if (i32.eqz {is_whole})"));
+    b.push_in(
+        6,
+        format!("(then {put_back} (local.set $lost (f64.const 0))))))"),
+    );
+    b.push_in(3, ")");
+    b.push_in(2, ")");
+    b.push_in(
+        2,
+        "(local.set $acc (call $py_add (local.get $acc) (local.get $el)))",
+    );
     b.push_in(2, "(br $next)");
     b.push_in(1, ")");
     b.push(")");
+    b.push(format!("(if {}", is_float("$acc")));
+    b.push_in(
+        1,
+        format!("(then (local.set $total {}) {put_back})", float_of("$acc")),
+    );
+    b.push(")");
     b.push("(local.get $acc)");
     fs.push(Func {
-        signature: "(func $py_sum (param $seq (ref null any)) (result (ref null any))".into(),
+        signature: "(func $py_sum (param $seq (ref null any)) (param $start (ref null any)) (result (ref null any))".into(),
         locals: vec![
             "(local $acc (ref null any))".into(),
+            "(local $el (ref null any))".into(),
             "(local $n i32)".into(),
             "(local $i i32)".into(),
+            "(local $total f64)".into(),
+            "(local $x f64)".into(),
+            "(local $sum f64)".into(),
+            "(local $lost f64)".into(),
         ],
+        body: b,
+    });
+
+    // $need_number: a TypeError unless this is an int, a bool or a float.
+    let mut b = Body::new();
+    b.push("(if (i32.eqz (i32.or (i32.or (ref.test (ref i31) (local.get $r)) (ref.test (ref $INT) (local.get $r))) (i32.or (ref.test (ref $BOOL) (local.get $r)) (ref.test (ref $FLOAT) (local.get $r)))))");
+    b.push_in(
+        1,
+        "(then (call $raise_type_num (local.get $r)) (unreachable))",
+    );
+    b.push(")");
+    fs.push(Func {
+        signature: "(func $need_number (param $r (ref null any))".into(),
+        locals: vec![],
         body: b,
     });
 
@@ -5273,9 +5583,12 @@ fn runtime_helpers(uses_math: bool) -> Vec<Func> {
         body: b,
     });
 
-    // $sort_lt: `a < b` for sorting — lexicographic for two strings, numeric
-    // otherwise.
+    // $sort_lt: `a < b` for sorting — lexicographic for two strings, item by
+    // item for two lists or two tuples ($seq_cmp), numeric otherwise.
     let mut b = Body::new();
+    b.push(format!(
+        "(if {SAME_SEQ} (then (return (call $seq_cmp (local.get $a) (local.get $b) (i32.const 2)))))"
+    ));
     b.push("(if (i32.and (call $is_str (local.get $a)) (call $is_str (local.get $b)))");
     b.push_in(
         1,
@@ -5566,7 +5879,7 @@ fn runtime_helpers(uses_math: bool) -> Vec<Func> {
         );
         b.push_in(2, "(block $d (loop $l");
         b.push_in(3, "(br_if $d (i32.ge_s (local.get $i) (local.get $n)))");
-        b.push_in(3, format!("(if (call $py_eq (array.get $ITEMS (struct.get {ty} 1 (ref.cast (ref {ty}) (local.get $r))) (local.get $i)) (local.get $v)) (then (local.set $cnt (i32.add (local.get $cnt) (i32.const 1)))))"));
+        b.push_in(3, format!("(if (call $item_eq (array.get $ITEMS (struct.get {ty} 1 (ref.cast (ref {ty}) (local.get $r))) (local.get $i)) (local.get $v)) (then (local.set $cnt (i32.add (local.get $cnt) (i32.const 1)))))"));
         b.push_in(
             3,
             "(local.set $i (i32.add (local.get $i) (i32.const 1))) (br $l)))",
@@ -5600,7 +5913,7 @@ fn runtime_helpers(uses_math: bool) -> Vec<Func> {
         b.push_in(2, "(local.set $i (i32.const 0))");
         b.push_in(2, "(block $d (loop $l");
         b.push_in(3, "(br_if $d (i32.ge_s (local.get $i) (local.get $n)))");
-        b.push_in(3, format!("(if (call $py_eq (array.get $ITEMS (struct.get {ty} 1 (ref.cast (ref {ty}) (local.get $r))) (local.get $i)) (local.get $v)) (then (return (call $box (local.get $i)))))"));
+        b.push_in(3, format!("(if (call $item_eq (array.get $ITEMS (struct.get {ty} 1 (ref.cast (ref {ty}) (local.get $r))) (local.get $i)) (local.get $v)) (then (return (call $box (local.get $i)))))"));
         b.push_in(
             3,
             "(local.set $i (i32.add (local.get $i) (i32.const 1))) (br $l)))",
@@ -5810,10 +6123,7 @@ fn runtime_helpers(uses_math: bool) -> Vec<Func> {
     b.push_in(2, "(local.set $sepc (local.get $sep))");
     b.push_in(2, "(local.set $sl (call $slen (local.get $sepc)))");
     b.push_in(2, "(if (i32.eqz (local.get $sl))");
-    b.push_in(
-        3,
-        "(then (drop (call $list_append (local.get $lst) (local.get $ss))) (return (local.get $lst))))",
-    );
+    b.push_in(3, "(then (call $raise_empty_sep)))");
     b.push_in(2, "(local.set $start (i32.const 0))");
     b.push_in(2, "(block $pd (loop $pn");
     b.push_in(
@@ -5874,7 +6184,12 @@ fn runtime_helpers(uses_math: bool) -> Vec<Func> {
     b.push_in(2, "(br_if $ld (i32.ge_s (local.get $i) (local.get $cnt)))");
     b.push_in(
         2,
-        "(local.set $total (i32.add (local.get $total) (call $slen (call $py_index (local.get $it) (local.get $i)))))",
+        "(local.set $elem (call $py_index (local.get $it) (local.get $i)))",
+    );
+    b.push_in(2, "(if (i32.eqz (call $is_str (local.get $elem))) (then (call $raise_join_item (local.get $elem) (local.get $i))))");
+    b.push_in(
+        2,
+        "(local.set $total (i32.add (local.get $total) (call $slen (local.get $elem))))",
     );
     b.push_in(2, "(local.set $i (i32.add (local.get $i) (i32.const 1)))");
     b.push_in(2, "(br $ln)))");
@@ -6353,20 +6668,14 @@ fn runtime_helpers(uses_math: bool) -> Vec<Func> {
         body: b,
     });
     let mut b = Body::new();
-    b.push("(call $write_char (i32.const 10))");
-    push_msg(&mut b, 0, &crate::messages::TYPE_FILL_CHAR, |_, _, _| {});
-    b.push("(call $write_char (i32.const 10))");
-    b.push("unreachable");
+    push_raise(&mut b, 0, &crate::messages::TYPE_FILL_CHAR, |_, _, _| {});
     fs.push(Func {
         signature: "(func $raise_fill_char".into(),
         locals: vec![],
         body: b,
     });
     let mut b = Body::new();
-    b.push("(call $write_char (i32.const 10))");
-    push_msg(&mut b, 0, &crate::messages::TYPE_STRIP_ARG, |_, _, _| {});
-    b.push("(call $write_char (i32.const 10))");
-    b.push("unreachable");
+    push_raise(&mut b, 0, &crate::messages::TYPE_STRIP_ARG, |_, _, _| {});
     fs.push(Func {
         signature: "(func $raise_strip_arg".into(),
         locals: vec![],
@@ -6379,6 +6688,7 @@ fn runtime_helpers(uses_math: bool) -> Vec<Func> {
     b.push(
         "(if (ref.test (ref $LIST) (local.get $r)) (then (return (call $py_list (local.get $r)))))",
     );
+    b.push("(if (call $is_frozen (local.get $r)) (then (return (local.get $r))))");
     b.push(
         "(if (ref.test (ref $SET) (local.get $r)) (then (return (call $py_set (local.get $r)))))",
     );
@@ -6592,6 +6902,7 @@ fn runtime_helpers(uses_math: bool) -> Vec<Func> {
     b.push_in(2, "(return (local.get $val))))");
     // set.pop(): our sets keep insertion order, so the last element goes —
     // the same one the native runtime and the Stepper take.
+    b.push(FROZEN_HAS_NO_SUCH_METHOD);
     b.push("(if (i32.and (ref.test (ref $SET) (local.get $r)) (i32.eqz (local.get $nargs)))");
     b.push_in(1, "(then");
     b.push_in(2, "(local.set $ss (ref.cast (ref $SET) (local.get $r)))");
@@ -6701,10 +7012,7 @@ fn decimal_helpers() -> Vec<Func> {
         body: b,
     });
     let mut b = Body::new();
-    b.push("(call $write_char (i32.const 10))");
-    push_msg(&mut b, 0, &crate::messages::ROUND_OVERFLOW, |_, _, _| {});
-    b.push("(call $write_char (i32.const 10))");
-    b.push("unreachable");
+    push_raise(&mut b, 0, &crate::messages::ROUND_OVERFLOW, |_, _, _| {});
     fs.push(Func {
         signature: "(func $raise_round_overflow".into(),
         locals: vec![],
@@ -7043,6 +7351,17 @@ fn class_helpers() -> Vec<Func> {
         body: b,
     });
 
+    // $print_whole: print one value, a container as finished text.
+    let mut b = Body::new();
+    b.push("(if (i32.or (i32.or (ref.test (ref $LIST) (local.get $r)) (ref.test (ref $TUPLE) (local.get $r))) (i32.or (ref.test (ref $SET) (local.get $r)) (ref.test (ref $DICT) (local.get $r))))");
+    b.push_in(1, "(then (call $print_str (call $to_str (local.get $r))))");
+    b.push_in(1, "(else (call $print_value (local.get $r))))");
+    fs.push(Func {
+        signature: "(func $print_whole (param $r (ref null any))".into(),
+        locals: vec![],
+        body: b,
+    });
+
     // $object_display: print an instance via its string form ($object_to_str
     // builds it — __str__/__repr__ result or the `<Name object>` default).
     let mut b = Body::new();
@@ -7206,7 +7525,8 @@ fn class_helpers() -> Vec<Func> {
 
 /// `$read_line`: read bytes from the `env.read_char` host import until a
 /// newline or EOF (-1), returning a string with the newline stripped (a stray
-/// `\r` is dropped, so `\r\n` input works). Emitted only when `input()` is used.
+/// `\r` is dropped, so `\r\n` input works). EOF before any character is
+/// CPython's EOFError. Emitted only when `input()` is used.
 fn read_line_helper() -> Func {
     let mut b = Body::new();
     b.push("(local.set $cap (i32.const 16))");
@@ -7246,6 +7566,7 @@ fn read_line_helper() -> Func {
     b.push_in(2, "(br $next)");
     b.push_in(1, ")");
     b.push(")");
+    b.push("(if (i32.and (i32.lt_s (local.get $c) (i32.const 0)) (i32.eqz (local.get $len))) (then (call $raise_input_end)))");
     // Trim to exactly $len.
     b.push("(local.set $out (array.new_default $U16S (local.get $len)))");
     b.push("(call $scopy (local.get $out) (i32.const 0) (local.get $buf) (i32.const 0) (local.get $len))");
@@ -7333,6 +7654,10 @@ fn floormod_helper() -> Func {
 /// Module-wide codegen state.
 #[derive(Default)]
 struct Gen {
+    /// The program has a `try`: errors are thrown (`throws.rs`).
+    uses_try: bool,
+    /// Some clause uses the text of its error.
+    uses_error_text: bool,
     /// Set when `round(x, n)` or a `.nf` format is used — gates
     /// `decimal_helpers()` and the `p2w:float.fmt_float`/`round_f64` imports.
     uses_decimal: bool,
@@ -7345,7 +7670,7 @@ struct Gen {
     from_random: std::collections::HashSet<String>,
     uses_random: bool,
     /// Fractional-capable `**` or math.exp/log/log2/log10/pow anywhere:
-    /// splice the vendored libm WAT (src/math_wat.rs) into the module.
+    /// splice the vendored math WAT (src/math_wat.rs) into the module.
     uses_math: bool,
     uses_floormod: bool,
     /// Set when `input()` is used, so the `env.read_char` import and the
@@ -7396,6 +7721,10 @@ struct Gen {
     /// binding is in the leading all-assignments prefix — so nothing can run
     /// (and read a zero) before the global holds a real value.
     global_reprs: HashMap<String, Repr>,
+    /// Module variables a function may read before they are set, and those
+    /// the top level may (`unset.rs`).
+    early_globals: std::collections::HashSet<String>,
+    top_maybe_unset: std::collections::HashSet<String>,
     /// Parameter names of each function, for binding keyword arguments.
     func_params: HashMap<String, Vec<String>>,
     /// User classes: name -> base class name (None if no base). Collected in
@@ -7532,6 +7861,10 @@ struct FuncCx {
     /// In a `for`, continue targets the inner `$c` block so the counter
     /// increment still runs; in a `while`, it targets the loop head (re-test).
     loops: Vec<(String, String)>,
+    /// The `try` bodies around this point that have a `finally`.
+    finals: Vec<Final>,
+    /// The locals holding the errors of the clauses around this point.
+    errors: Vec<String>,
     /// Inside a method: the enclosing class name and the `self` parameter
     /// name, so `super().m(...)` can resolve from the class's base with the
     /// real `self`. `None` at top level and in plain functions.
@@ -7555,7 +7888,30 @@ struct FuncCx {
     /// Names this function declares `global`: assigning one sets the module
     /// variable.
     globals: std::collections::HashSet<String>,
+    /// Names this function may read before they have a value (`unset.rs`).
+    /// They stay boxed, null until set, and each read checks.
+    maybe_unset: std::collections::HashSet<String>,
 }
+
+/// A `try` body every way out of which goes through its `finally`.
+struct Final {
+    n: usize,
+    /// How many loops there were around the `try`.
+    loops: usize,
+    /// The ways out used so far. The first is number 2: 0 is reaching the end
+    /// of the body, 1 an error.
+    ways: Vec<Way>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Way {
+    Break,
+    Continue,
+    Return,
+}
+
+/// The local that holds a `return` value while a `finally` runs.
+const RETURNED: &str = ".returned";
 
 impl FuncCx {
     /// Whether assigning `name` here sets a module global: everything at top
@@ -7783,7 +8139,7 @@ impl Gen {
                             }
                         }
                     };
-                    out.push(format!("(return {raw})"));
+                    self.gen_return(cx, raw, out);
                     return Ok(());
                 }
                 let v = match value {
@@ -7793,11 +8149,10 @@ impl Gen {
                     }
                     None => "(global.get $NONE)".to_string(),
                 };
-                out.push(format!("(return {v})"));
+                self.gen_return(cx, v, out);
                 Ok(())
             }
             StmtKind::Raise { class, message } => {
-                // Uncaught (there is no `try` yet): print and trap.
                 let name = Expr {
                     kind: ExprKind::Str(class.clone()),
                     line: s.line,
@@ -7807,7 +8162,11 @@ impl Gen {
                 self.type_of(cx, message)?;
                 let n = self.value_expr(cx, &name)?;
                 let m = self.value_expr(cx, message)?;
-                out.push(format!("(call $raise_user {n} {m})"));
+                let class = match crate::messages::class_number(class) {
+                    Some(c) if self.uses_try => format!(" (i32.const {c})"),
+                    _ => String::new(),
+                };
+                out.push(format!("(call $raise_user{class} {n} {m})"));
                 out.push("unreachable");
                 Ok(())
             }
@@ -7849,27 +8208,22 @@ impl Gen {
                 ));
                 Ok(())
             }
+            StmtKind::Try {
+                body,
+                handlers,
+                else_body,
+            } => self.gen_try(cx, body, handlers, else_body, out),
+            StmtKind::TryFinally { body, finally } => {
+                self.gen_try_finally(cx, body, finally, s.line, out)
+            }
+            StmtKind::Reraise => {
+                let e = cx.errors.last().cloned().unwrap_or_default();
+                out.push(format!("(throw $error (ref.as_non_null (local.get ${e})))"));
+                Ok(())
+            }
             StmtKind::While { cond, body } => self.gen_while(cx, cond, body, out),
-            StmtKind::Break => match cx.loops.last() {
-                Some((brk, _)) => {
-                    out.push(format!("(br {brk})"));
-                    Ok(())
-                }
-                None => Err(CompileError::at(
-                    s.line,
-                    "'break' can only be used inside a loop",
-                )),
-            },
-            StmtKind::Continue => match cx.loops.last() {
-                Some((_, cont)) => {
-                    out.push(format!("(br {cont})"));
-                    Ok(())
-                }
-                None => Err(CompileError::at(
-                    s.line,
-                    "'continue' can only be used inside a loop",
-                )),
-            },
+            StmtKind::Break => self.leave(cx, Way::Break, s.line, out),
+            StmtKind::Continue => self.leave(cx, Way::Continue, s.line, out),
             // `pass` — a no-op: emit no instructions.
             StmtKind::Pass | StmtKind::Global(_) => Ok(()),
         }
@@ -7916,7 +8270,14 @@ impl Gen {
                     Some(local) => local,
                     None => self.value_expr(cx, arg)?,
                 };
-                out.push(format!("(call $print_value {v})"));
+                // With classes, a container's text can come from a `__repr__`
+                // that prints or raises: make all of it first, as CPython does.
+                let print = if self.classes.is_empty() {
+                    "$print_value"
+                } else {
+                    "$print_whole"
+                };
+                out.push(format!("(call {print} {v})"));
             }
         }
         emit_char(out, b'\n');
@@ -7985,6 +8346,167 @@ impl Gen {
         } else {
             Ok(None)
         }
+    }
+
+    /// `return v`: the value is worked out before any `finally` runs, and kept
+    /// while they do.
+    fn gen_return(&mut self, cx: &mut FuncCx, v: String, out: &mut Body) {
+        if cx.finals.is_empty() {
+            out.push(format!("(return {v})"));
+            return;
+        }
+        if !cx.locals.iter().any(|(n, _)| n == RETURNED) {
+            let ty = match cx.ret_scalar {
+                Some(Repr::Int) => "i32",
+                Some(Repr::Float) => "f64",
+                _ => VAL,
+            };
+            cx.locals.push((RETURNED.to_string(), ty.to_string()));
+        }
+        out.push(format!("(local.set ${RETURNED} {v})"));
+        // Through a `finally`, so it can't fail.
+        let _ = self.leave(cx, Way::Return, 0, out);
+    }
+
+    /// Go where `way` goes. A `finally` on the way runs first, and then
+    /// carries on from here.
+    fn leave(&mut self, cx: &mut FuncCx, way: Way, line: usize, out: &mut Body) -> Result<()> {
+        let loops = cx.loops.len();
+        if let Some(f) = cx.finals.last_mut()
+            && (way == Way::Return || f.loops == loops)
+        {
+            let k = f.ways.iter().position(|w| *w == way).unwrap_or_else(|| {
+                f.ways.push(way);
+                f.ways.len() - 1
+            });
+            let n = f.n;
+            out.push(format!("(local.set $.next{n} (i32.const {}))", k + 2));
+            out.push(format!("(br $finally{n})"));
+            return Ok(());
+        }
+        let outside =
+            |what| CompileError::at(line, format!("'{what}' can only be used inside a loop"));
+        out.push(match (way, cx.loops.last()) {
+            (Way::Return, _) => format!("(return (local.get ${RETURNED}))"),
+            (Way::Break, Some((brk, _))) => format!("(br {brk})"),
+            (Way::Continue, Some((_, cont))) => format!("(br {cont})"),
+            (Way::Break, None) => return Err(outside("break")),
+            (Way::Continue, None) => return Err(outside("continue")),
+        });
+        Ok(())
+    }
+
+    /// `(local.set $e (the error body raises))`, with `after` run instead if
+    /// it raises none.
+    fn gen_tried(
+        &mut self,
+        cx: &mut FuncCx,
+        body: &[Stmt],
+        n: usize,
+        out: &mut Body,
+        after: &str,
+    ) -> Result<String> {
+        let e = format!(".error{n}");
+        cx.locals.push((e.clone(), "(ref null $ERROR)".to_string()));
+        let mut b = Body::new();
+        self.stmts(cx, body, &mut b)?;
+        out.push(format!(
+            "(local.set ${e} (block $caught{n} (result (ref $ERROR))"
+        ));
+        out.append(crate::throws::tried(b, "", n, 1), 0);
+        out.push_in(1, format!("{after}))"));
+        Ok(e)
+    }
+
+    fn gen_try(
+        &mut self,
+        cx: &mut FuncCx,
+        body: &[Stmt],
+        handlers: &[Handler],
+        else_body: &[Stmt],
+        out: &mut Body,
+    ) -> Result<()> {
+        let n = cx.fresh();
+        out.push(format!("(block $tryend{n}"));
+        out.push(format!("(block $tryelse{n}"));
+        let e = self.gen_tried(cx, body, n, out, &format!("(br $tryelse{n})"))?;
+        for h in handlers {
+            let tests: Vec<String> = h
+                .classes
+                .iter()
+                .filter_map(|c| crate::messages::class_number(c))
+                .map(|c| crate::throws::is_class(&format!("(local.get ${e})"), c))
+                .collect();
+            let test = tests
+                .into_iter()
+                .reduce(|a, b| format!("(i32.or {a} {b})"))
+                .unwrap_or_default();
+            out.push(format!("(if {test}"));
+            out.push_in(1, "(then");
+            let mut b = Body::new();
+            cx.errors.push(e.clone());
+            let r = self.stmts(cx, &h.body, &mut b);
+            cx.errors.pop();
+            r?;
+            out.append(b, 2);
+            out.push_in(2, format!("(br $tryend{n})))"));
+        }
+        // No clause is for it: on outward.
+        out.push(format!(
+            "(throw $error (ref.as_non_null (local.get ${e}))))"
+        ));
+        let mut b = Body::new();
+        self.stmts(cx, else_body, &mut b)?;
+        out.append(b, 0);
+        out.push(")");
+        Ok(())
+    }
+
+    /// One copy of `finally`, which every way out of the body goes to, having
+    /// first written down where it was going.
+    fn gen_try_finally(
+        &mut self,
+        cx: &mut FuncCx,
+        body: &[Stmt],
+        finally: &[Stmt],
+        line: usize,
+        out: &mut Body,
+    ) -> Result<()> {
+        let n = cx.fresh();
+        cx.locals.push((format!(".next{n}"), "i32".to_string()));
+        cx.finals.push(Final {
+            n,
+            loops: cx.loops.len(),
+            ways: Vec::new(),
+        });
+        out.push(format!("(block $finally{n}"));
+        let e = self.gen_tried(
+            cx,
+            body,
+            n,
+            out,
+            &format!("(local.set $.next{n} (i32.const 0)) (br $finally{n})"),
+        );
+        let ways = cx.finals.pop().map(|f| f.ways).unwrap_or_default();
+        let e = e?;
+        out.push(format!("(local.set $.next{n} (i32.const 1)))"));
+        let mut b = Body::new();
+        self.stmts(cx, finally, &mut b)?;
+        out.append(b, 0);
+        out.push(format!(
+            "(if (i32.eq (local.get $.next{n}) (i32.const 1)) (then (throw $error (ref.as_non_null (local.get ${e})))))"
+        ));
+        for (k, way) in ways.into_iter().enumerate() {
+            let mut b = Body::new();
+            self.leave(cx, way, line, &mut b)?;
+            out.push(format!(
+                "(if (i32.eq (local.get $.next{n}) (i32.const {})) (then",
+                k + 2
+            ));
+            out.append(b, 1);
+            out.push("))");
+        }
+        Ok(())
     }
 
     fn gen_while(
@@ -8118,6 +8640,16 @@ impl Gen {
         Ok(())
     }
 
+    /// The names a function may read before they have a value: its own
+    /// locals, and module variables it could be called too early for.
+    fn maybe_unset(&self, params: &[String], body: &[Stmt]) -> std::collections::HashSet<String> {
+        let mut reads = std::collections::HashSet::new();
+        crate::unset::maybe_unset_reads(body, &mut params.iter().cloned().collect(), &mut reads);
+        let locals = crate::hoist::function_locals(params, body);
+        reads.retain(|n| locals.contains(n) || self.early_globals.contains(n));
+        reads
+    }
+
     /// Compile one `def` into its own WASM function. Python scoping rule:
     /// names assigned anywhere in the body (plus parameters) are locals;
     /// everything else resolves to module globals.
@@ -8161,7 +8693,8 @@ impl Gen {
         // at runtime; a raw i32/f64 slot would silently read 0. Keep the slot
         // ONLY when every read is preceded by a straight-line assignment —
         // assignments inside a branch or loop don't count for code after it.
-        collect_maybe_unassigned_reads(body, &mut std::collections::HashSet::new(), &mut demoted);
+        cx.maybe_unset = self.maybe_unset(params, body);
+        demoted.extend(cx.maybe_unset.iter().cloned());
         for n in &demoted {
             reprs.remove(n);
         }
@@ -8434,6 +8967,13 @@ impl Gen {
             self.uses_math = true;
             let a0 = self.value_expr(cx, &args[0])?;
             let a1 = self.value_expr(cx, &args[1])?;
+            if method == "pow" {
+                let (x, y) = (cx.scratch_local("f64"), cx.scratch_local("f64"));
+                return Ok(format!(
+                    "(struct.new $FLOAT (call $pow_ck (local.tee ${x} (call $unbox_f64 {a0})) (local.tee ${y} (call $unbox_f64 {a1})) (call $mw_m_pow (local.get ${x}) (local.get ${y})) (i32.const 0)))"
+                ));
+            }
+            // CPython gives infinity, not an error, for a hypot too large.
             return Ok(format!(
                 "(struct.new $FLOAT (call $mw_m_{method} (call $unbox_f64 {a0}) (call $unbox_f64 {a1})))"
             ));
@@ -8446,12 +8986,23 @@ impl Gen {
         }
         let x = self.value_expr(cx, &args[0])?;
         let float = |op: &str| format!("(struct.new $FLOAT ({op} (call $unbox_f64 {x})))");
-        let to_int =
-            |op: &str| format!("(call $box (i32.trunc_sat_f64_s ({op} (call $unbox_f64 {x}))))");
+        let to_int = |op: &str| format!("(call $box (call $f_to_i ({op} (call $unbox_f64 {x}))))");
         match method {
-            "sqrt" => Ok(float("f64.sqrt")),
-            "exp" | "log" | "log2" | "log10" | "sin" | "cos" | "tan" | "asin" | "acos" | "atan"
-            | "tanh" => {
+            // Checked: an input they have no answer for is an error.
+            "sqrt" | "exp" | "log" | "log2" | "log10" | "sin" | "cos" | "tan" | "asin" | "acos" => {
+                let op = if method == "sqrt" {
+                    "f64.sqrt".to_string()
+                } else {
+                    self.uses_math = true;
+                    format!("call $mw_m_{method}")
+                };
+                let pole = i32::from(method.starts_with("log"));
+                let t = cx.scratch_local("f64");
+                Ok(format!(
+                    "(struct.new $FLOAT (call $math_ck (local.tee ${t} (call $unbox_f64 {x})) ({op} (local.get ${t})) (i32.const {pole})))"
+                ))
+            }
+            "atan" | "tanh" => {
                 self.uses_math = true;
                 Ok(float(&format!("call $mw_m_{method}")))
             }
@@ -8608,6 +9159,31 @@ impl Gen {
 
     /// Build an `$LIST` from argument expressions (the method-call args
     /// container; same shape as a list literal).
+    /// A built-in method's arguments, each evaluated once: every argument as
+    /// its own expression, and the list of them that the helper hands on
+    /// when the receiver turns out to be an instance with a method of that
+    /// name. The list is built first, into a scratch local; the arguments
+    /// are read back out of it. (The first argument's expression is the one
+    /// that builds the list, so it must come before the others and before
+    /// the list where they are used: every helper takes them in that order.)
+    fn args_once(&mut self, cx: &mut FuncCx, args: &[Expr]) -> Result<(Vec<String>, String)> {
+        let list = self.list_of(cx, args)?;
+        if args.is_empty() {
+            return Ok((Vec::new(), list));
+        }
+        let tmp = cx.scratch_local("(ref null $LIST)");
+        let item = |from: String, i: usize| {
+            format!("(array.get $ITEMS (struct.get $LIST 1 {from}) (i32.const {i}))")
+        };
+        let once = (0..args.len())
+            .map(|i| match i {
+                0 => item(format!("(local.tee ${tmp} {list})"), 0),
+                _ => item(format!("(local.get ${tmp})"), i),
+            })
+            .collect();
+        Ok((once, format!("(local.get ${tmp})")))
+    }
+
     fn list_of(&mut self, cx: &mut FuncCx, args: &[Expr]) -> Result<String> {
         let mut items = String::new();
         for a in args {
@@ -8653,6 +9229,7 @@ impl Gen {
             cx.vars.insert(p.clone(), Ty::Value);
         }
         let assigned = function_assigned(&m.body);
+        cx.maybe_unset = self.maybe_unset(&m.params, &m.body);
         cx.globals = crate::hoist::declared_globals(&m.body)
             .into_iter()
             .collect();
@@ -9197,6 +9774,8 @@ impl Gen {
                         Repr::Int => format!("(call $box (local.get ${n}))"),
                         _ => format!("(struct.new $FLOAT (local.get ${n}))"),
                     })
+                } else if cx.vars.contains_key(n) && cx.maybe_unset.contains(n) {
+                    Ok(format!("(call $need_set (local.get ${n}))"))
                 } else if cx.vars.contains_key(n) {
                     Ok(format!("(local.get ${n})"))
                 } else if self.is_global(n) {
@@ -9204,6 +9783,9 @@ impl Gen {
                         Some(Repr::Int) => format!("(call $box (global.get $g_{n}))"),
                         Some(Repr::Float) => {
                             format!("(struct.new $FLOAT (global.get $g_{n}))")
+                        }
+                        None if cx.maybe_unset.contains(n) => {
+                            format!("(call $need_set (global.get $g_{n}))")
                         }
                         _ => format!("(global.get $g_{n})"),
                     })
@@ -9356,14 +9938,30 @@ impl Gen {
                 Ok(format!("(call $py_matmul {lhs} {rhs})"))
             }
             ExprKind::Bin(BinOp::Pow, a, b) => {
-                // An exponent that could be fractional at runtime needs
-                // the vendored pow; only a literal int exponent (optionally
-                // negated) provably cannot be. `x ** 0.5` still takes
-                // $py_pow's one-instruction f64.sqrt path first.
-                match &b.kind {
-                    ExprKind::Int(_) => {}
-                    ExprKind::Unary(UnOp::Neg, inner) if matches!(inner.kind, ExprKind::Int(_)) => {
-                    }
+                // $py_pow does whole-number bases, and powers 0, 1, 2 and -1,
+                // by itself; anything that might be another needs the
+                // vendored pow.
+                let literal = match &b.kind {
+                    ExprKind::Int(n) => Some(*n),
+                    ExprKind::Unary(UnOp::Neg, inner) => match inner.kind {
+                        ExprKind::Int(n) => Some(-n),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                let int_base = || {
+                    let look = |n: &str| {
+                        if cx.vars.contains_key(n) {
+                            cx.reprs.get(n).copied()
+                        } else {
+                            cx.greprs.get(n).copied()
+                        }
+                    };
+                    crate::repr::infer_expr_repr(a, &look, &cx.rets) == Some(Repr::Int)
+                };
+                match literal {
+                    Some(-1..=2) => {}
+                    Some(3..) if int_base() => {}
                     _ => self.uses_math = true,
                 }
                 let lhs = self.value_expr(cx, a)?;
@@ -9464,8 +10062,28 @@ impl Gen {
                 }
             }
             ExprKind::Dict(entries) => {
-                // Known divergence: duplicate literal keys keep the FIRST
-                // entry here (Python keeps the last) — rare enough to defer.
+                // Different text or whole-number literals can go straight into
+                // the arrays. Any other key could repeat one, be unhashable
+                // or do something, so those dicts are filled a pair at a
+                // time, key then value, as in CPython.
+                let mut seen: Vec<&ExprKind> = Vec::new();
+                let plain = entries.iter().all(|(k, _)| {
+                    let new = matches!(k.kind, ExprKind::Int(_) | ExprKind::Str(_))
+                        && !seen.contains(&&k.kind);
+                    seen.push(&k.kind);
+                    new
+                });
+                if !plain {
+                    let d = cx.scratch_local(VAL);
+                    let mut sets = String::new();
+                    for (k, v) in entries {
+                        let (k, v) = (self.value_expr(cx, k)?, self.value_expr(cx, v)?);
+                        sets.push_str(&format!(" (call $dict_set (local.get ${d}) {k} {v})"));
+                    }
+                    return Ok(format!(
+                        "(block (result (ref null any)) (local.set ${d} (struct.new $DICT (i32.const 0) (array.new_fixed $ITEMS 0) (array.new_fixed $ITEMS 0))){sets} (local.get ${d}))"
+                    ));
+                }
                 let mut keys = String::new();
                 let mut vals = String::new();
                 for (k, v) in entries {
@@ -9820,8 +10438,8 @@ impl Gen {
                     }
                     "strip" | "lstrip" | "rstrip" if args.len() == 1 => {
                         let r = self.value_expr(cx, recv)?;
-                        let chars = self.value_expr(cx, &args[0])?;
-                        let argl = self.list_of(cx, args)?;
+                        let (once, argl) = self.args_once(cx, args)?;
+                        let chars = once[0].clone();
                         let mode = match method.as_str() {
                             "lstrip" => 1,
                             "rstrip" => 2,
@@ -9834,12 +10452,12 @@ impl Gen {
                     }
                     "ljust" | "rjust" | "center" if (1..=2).contains(&args.len()) => {
                         let r = self.value_expr(cx, recv)?;
-                        let w = self.value_expr(cx, &args[0])?;
+                        let (once, argl) = self.args_once(cx, args)?;
+                        let w = once[0].clone();
                         let fill = match args.get(1) {
-                            Some(f) => self.value_expr(cx, f)?,
+                            Some(_) => once[1].clone(),
                             None => "(global.get $NONE)".to_string(),
                         };
-                        let argl = self.list_of(cx, args)?;
                         let kind = match method.as_str() {
                             "ljust" => 0,
                             "rjust" => 1,
@@ -9865,8 +10483,8 @@ impl Gen {
                     }
                     "zfill" if args.len() == 1 => {
                         let r = self.value_expr(cx, recv)?;
-                        let w = self.value_expr(cx, &args[0])?;
-                        let argl = self.list_of(cx, args)?;
+                        let (once, argl) = self.args_once(cx, args)?;
+                        let w = once[0].clone();
                         return Ok(format!(
                             "(call $str_zfill {r} {w} {} {argl})",
                             str_lit(method)
@@ -9874,12 +10492,12 @@ impl Gen {
                     }
                     "split" if args.len() <= 1 => {
                         let r = self.value_expr(cx, recv)?;
+                        let (once, argl) = self.args_once(cx, args)?;
                         let sep = if args.len() == 1 {
-                            self.value_expr(cx, &args[0])?
+                            once[0].clone()
                         } else {
                             "(global.get $NONE)".to_string()
                         };
-                        let argl = self.list_of(cx, args)?;
                         return Ok(format!(
                             "(call $str_split {r} {sep} {} {argl})",
                             str_lit(method)
@@ -9887,8 +10505,8 @@ impl Gen {
                     }
                     "join" if args.len() == 1 => {
                         let r = self.value_expr(cx, recv)?;
-                        let it = format!("(call $as_seq {})", self.value_expr(cx, &args[0])?);
-                        let argl = self.list_of(cx, args)?;
+                        let (once, argl) = self.args_once(cx, args)?;
+                        let it = format!("(call $as_seq {})", once[0].clone());
                         return Ok(format!(
                             "(call $str_join {r} {it} {} {argl})",
                             str_lit(method)
@@ -9898,8 +10516,8 @@ impl Gen {
                     // substring (str); index: element/substring with ValueError.
                     "count" | "find" | "index" if args.len() == 1 => {
                         let r = self.value_expr(cx, recv)?;
-                        let sub = self.value_expr(cx, &args[0])?;
-                        let argl = self.list_of(cx, args)?;
+                        let (once, argl) = self.args_once(cx, args)?;
+                        let sub = once[0].clone();
                         let helper = match method.as_str() {
                             "count" => "$py_count",
                             "find" => "$str_find",
@@ -9923,8 +10541,8 @@ impl Gen {
                     }
                     "extend" if args.len() == 1 => {
                         let r = self.value_expr(cx, recv)?;
-                        let it = self.value_expr(cx, &args[0])?;
-                        let argl = self.list_of(cx, args)?;
+                        let (once, argl) = self.args_once(cx, args)?;
+                        let it = once[0].clone();
                         return Ok(format!(
                             "(call $list_extend {r} {it} {} {argl})",
                             str_lit(method)
@@ -9932,9 +10550,9 @@ impl Gen {
                     }
                     "insert" if args.len() == 2 => {
                         let r = self.value_expr(cx, recv)?;
-                        let iv = self.value_expr(cx, &args[0])?;
-                        let x = self.value_expr(cx, &args[1])?;
-                        let argl = self.list_of(cx, args)?;
+                        let (once, argl) = self.args_once(cx, args)?;
+                        let iv = once[0].clone();
+                        let x = once[1].clone();
                         return Ok(format!(
                             "(call $list_insert {r} {iv} {x} {} {argl})",
                             str_lit(method)
@@ -9947,29 +10565,52 @@ impl Gen {
                     | "symmetric_difference"
                     | "issubset"
                     | "issuperset"
+                    | "isdisjoint"
+                    | "intersection_update"
+                    | "symmetric_difference_update"
+                    | "difference_update"
                         if args.len() == 1 =>
                     {
                         let r = self.value_expr(cx, recv)?;
-                        let o = self.value_expr(cx, &args[0])?;
-                        let argl = self.list_of(cx, args)?;
+                        let (once, argl) = self.args_once(cx, args)?;
+                        let o = once[0].clone();
                         let mode = match method.as_str() {
                             "union" => 0,
                             "intersection" => 1,
                             "symmetric_difference" => 2,
                             "difference" => 3,
                             "issubset" => 4,
-                            _ => 5,
+                            "issuperset" => 5,
+                            "isdisjoint" => 6,
+                            "intersection_update" => 8,
+                            "symmetric_difference_update" => 9,
+                            _ => 10,
                         };
                         return Ok(format!(
                             "(call $set_method {r} {o} (i32.const {mode}) {} {argl})",
                             str_lit(method)
                         ));
                     }
+                    "union"
+                    | "intersection"
+                    | "difference"
+                    | "update"
+                    | "intersection_update"
+                    | "difference_update"
+                        if args.len() >= 2 =>
+                    {
+                        let r = self.value_expr(cx, recv)?;
+                        let argl = self.list_of(cx, args)?;
+                        return Ok(format!(
+                            "(call $set_one_arg {r} {} {argl})",
+                            str_lit(method)
+                        ));
+                    }
                     // dict methods.
                     "update" if args.len() == 1 => {
                         let r = self.value_expr(cx, recv)?;
-                        let o = self.value_expr(cx, &args[0])?;
-                        let argl = self.list_of(cx, args)?;
+                        let (once, argl) = self.args_once(cx, args)?;
+                        let o = once[0].clone();
                         return Ok(format!(
                             "(call $dict_update {r} {o} {} {argl})",
                             str_lit(method)
@@ -9982,13 +10623,13 @@ impl Gen {
                     }
                     "setdefault" if (1..=2).contains(&args.len()) => {
                         let r = self.value_expr(cx, recv)?;
-                        let key = self.value_expr(cx, &args[0])?;
+                        let (once, argl) = self.args_once(cx, args)?;
+                        let key = once[0].clone();
                         let default = if args.len() == 2 {
-                            self.value_expr(cx, &args[1])?
+                            once[1].clone()
                         } else {
                             "(global.get $NONE)".to_string()
                         };
-                        let argl = self.list_of(cx, args)?;
                         return Ok(format!(
                             "(call $dict_setdefault {r} {key} {default} {} {argl})",
                             str_lit(method)
@@ -9997,8 +10638,8 @@ impl Gen {
                     // set methods: add / discard / remove.
                     "add" | "discard" | "remove" if args.len() == 1 => {
                         let r = self.value_expr(cx, recv)?;
-                        let v = self.value_expr(cx, &args[0])?;
-                        let argl = self.list_of(cx, args)?;
+                        let (once, argl) = self.args_once(cx, args)?;
+                        let v = once[0].clone();
                         let helper = match method.as_str() {
                             "add" => "$set_add",
                             "discard" => "$set_discard",
@@ -10021,9 +10662,9 @@ impl Gen {
                     }
                     "replace" if args.len() == 2 => {
                         let r = self.value_expr(cx, recv)?;
-                        let old = self.value_expr(cx, &args[0])?;
-                        let new = self.value_expr(cx, &args[1])?;
-                        let argl = self.list_of(cx, args)?;
+                        let (once, argl) = self.args_once(cx, args)?;
+                        let old = once[0].clone();
+                        let new = once[1].clone();
                         return Ok(format!(
                             "(call $str_replace {r} {old} {new} {} {argl})",
                             str_lit(method)
@@ -10031,8 +10672,8 @@ impl Gen {
                     }
                     "startswith" | "endswith" if args.len() == 1 => {
                         let r = self.value_expr(cx, recv)?;
-                        let p = self.value_expr(cx, &args[0])?;
-                        let argl = self.list_of(cx, args)?;
+                        let (once, argl) = self.args_once(cx, args)?;
+                        let p = once[0].clone();
                         let helper = if method == "startswith" {
                             "$str_starts"
                         } else {
@@ -10046,13 +10687,13 @@ impl Gen {
                     // dict.get(key[, default]) — never raises.
                     "get" if (1..=2).contains(&args.len()) => {
                         let r = self.value_expr(cx, recv)?;
-                        let key = self.value_expr(cx, &args[0])?;
+                        let (once, argl) = self.args_once(cx, args)?;
+                        let key = once[0].clone();
                         let default = if args.len() == 2 {
-                            self.value_expr(cx, &args[1])?
+                            once[1].clone()
                         } else {
                             "(global.get $NONE)".to_string()
                         };
-                        let argl = self.list_of(cx, args)?;
                         return Ok(format!(
                             "(call $dict_get_default {r} {key} {default} {} {argl})",
                             str_lit(method)
@@ -10061,17 +10702,17 @@ impl Gen {
                     // dict.pop(key[, default]) and list.pop([index]).
                     "pop" if args.len() <= 2 => {
                         let r = self.value_expr(cx, recv)?;
+                        let (once, argl) = self.args_once(cx, args)?;
                         let arg = if !args.is_empty() {
-                            self.value_expr(cx, &args[0])?
+                            once[0].clone()
                         } else {
                             "(global.get $NONE)".to_string()
                         };
                         let default = if args.len() == 2 {
-                            self.value_expr(cx, &args[1])?
+                            once[1].clone()
                         } else {
                             "(global.get $NONE)".to_string()
                         };
-                        let argl = self.list_of(cx, args)?;
                         return Ok(format!(
                             "(call $py_pop {r} {arg} {default} (i32.const {}) {} {argl})",
                             args.len(),
@@ -10147,6 +10788,8 @@ impl Gen {
                 if args.iter().any(|a| matches!(a.kind, ExprKind::Kwarg(..)))
                     && !self.funcs.contains_key(n.as_str())
                     && n != "sorted"
+                    && !(n == "sum"
+                        && matches!(&args[..], [_, a] if matches!(&a.kind, ExprKind::Kwarg(k, _) if k == "start")))
                 {
                     return Err(CompileError::at_expr(
                         e,
@@ -10225,7 +10868,13 @@ impl Gen {
                                     IsKind::Builtin("str") => format!("(call $is_str {v})"),
                                     IsKind::Builtin("list") => rt("$LIST"),
                                     IsKind::Builtin("tuple") => rt("$TUPLE"),
-                                    IsKind::Builtin("set") => rt("$SET"),
+                                    IsKind::Builtin("set") => format!(
+                                        "(i32.and {} (i32.eqz (call $is_frozen {v})))",
+                                        rt("$SET")
+                                    ),
+                                    IsKind::Builtin("frozenset") => {
+                                        format!("(call $is_frozen {v})")
+                                    }
                                     IsKind::Builtin(_) => rt("$DICT"),
                                 }
                             };
@@ -10292,9 +10941,13 @@ impl Gen {
                             let b = format!("(call $as_seq {})", self.value_expr(cx, &args[1])?);
                             return Ok(format!("(call $zip2 {a} {b})"));
                         }
-                        "sum" if args.len() == 1 => {
+                        "sum" if args.len() == 1 || args.len() == 2 => {
                             let seq = format!("(call $as_seq {})", self.value_expr(cx, &args[0])?);
-                            return Ok(format!("(call $py_sum {seq})"));
+                            let start = match args.get(1) {
+                                Some(a) => self.value_expr(cx, crate::ast::sum_start(a))?,
+                                None => "(call $box (i32.const 0))".to_string(),
+                            };
+                            return Ok(format!("(call $py_sum {seq} {start})"));
                         }
                         // sorted(seq) / sorted(seq, reverse=<bool>) /
                         // sorted(seq, key=<name>) / both together, in either
@@ -10445,6 +11098,14 @@ impl Gen {
                                 "(ref.null eq)".to_string()
                             };
                             return Ok(format!("(call $py_set {it})"));
+                        }
+                        "frozenset" if args.len() <= 1 => {
+                            let it = if args.len() == 1 {
+                                format!("(call $as_seq {})", self.value_expr(cx, &args[0])?)
+                            } else {
+                                "(ref.null eq)".to_string()
+                            };
+                            return Ok(format!("(call $freeze (call $py_set {it}))"));
                         }
                         // list() / list(iterable) and tuple() / tuple(iterable):
                         // materialize any iterable via the same len+index walk.
@@ -10715,6 +11376,14 @@ impl Gen {
                         }
                         // input([prompt]) -> a line from stdin (newline
                         // stripped); a prompt is printed first.
+                        // What `as e` sets `e` to.
+                        crate::parser::ERROR_TEXT => {
+                            self.uses_error_text = true;
+                            let e = cx.errors.last().cloned().unwrap_or_default();
+                            return Ok(format!(
+                                "(call $error_text (ref.as_non_null (local.get ${e})))"
+                            ));
+                        }
                         "input" if args.len() <= 1 => {
                             self.uses_input = true;
                             if args.len() == 1 {
@@ -11410,6 +12079,13 @@ thread_local! {
 /// A string literal as a VALUE: interned to an imported JS-string global
 /// (the quote-module mechanism — the import NAME is the literal), read back
 /// internalized so it lives in the (ref null any) universal value.
+/// Are `$a` and `$b` two lists, or two tuples?
+const SAME_SEQ: &str = "(i32.or (i32.and (ref.test (ref $LIST) (local.get $a)) (ref.test (ref $LIST) (local.get $b))) (i32.and (ref.test (ref $TUPLE) (local.get $a)) (ref.test (ref $TUPLE) (local.get $b))))";
+
+/// The first thing a helper that would change a set does: a frozenset has
+/// no such method, which the ordinary dispatch reports as CPython does.
+const FROZEN_HAS_NO_SUCH_METHOD: &str = "(if (call $is_frozen (local.get $r)) (then (return (call $call_method (local.get $r) (local.get $name) (local.get $args)))))";
+
 fn str_lit(s: &str) -> String {
     let idx = STR_LITS.with(|t| {
         let mut t = t.borrow_mut();
@@ -11459,187 +12135,6 @@ fn const_float(e: &Expr) -> Option<f64> {
 /// (gen_for/gen_foreach still bind boxed values) and comprehension variables
 /// (comp_for stores boxed elements through the same local). Conservative
 /// full-expression walk, so a comp nested anywhere still demotes its name.
-/// Reads that MIGHT happen before the name's first assignment, in
-/// document order. `defined` = names assigned on every path so far (a
-/// nested block inherits a copy; its assignments don't escape). Any name
-/// read while not in `defined` lands in `demote` — its slot must stay
-/// boxed so the use-before-assign NameError survives.
-fn collect_maybe_unassigned_reads(
-    body: &[Stmt],
-    defined: &mut std::collections::HashSet<String>,
-    demote: &mut std::collections::HashSet<String>,
-) {
-    fn reads(
-        e: &Expr,
-        defined: &std::collections::HashSet<String>,
-        demote: &mut std::collections::HashSet<String>,
-    ) {
-        match &e.kind {
-            ExprKind::Name(n) => {
-                if !defined.contains(n) {
-                    demote.insert(n.clone());
-                }
-            }
-            ExprKind::Unary(_, i) => reads(i, defined, demote),
-            ExprKind::Bin(_, a, b) => {
-                reads(a, defined, demote);
-                reads(b, defined, demote);
-            }
-            ExprKind::Chain(_, parts, _) => {
-                for p in parts {
-                    reads(p, defined, demote);
-                }
-            }
-            ExprKind::Call(_, args) | ExprKind::List(args) | ExprKind::Tuple(args) => {
-                for a in args {
-                    reads(a, defined, demote);
-                }
-            }
-            ExprKind::MethodCall(obj, _, args) => {
-                reads(obj, defined, demote);
-                for a in args {
-                    reads(a, defined, demote);
-                }
-            }
-            ExprKind::Dict(pairs) => {
-                for (k, v) in pairs {
-                    reads(k, defined, demote);
-                    reads(v, defined, demote);
-                }
-            }
-            ExprKind::Index(a, b) => {
-                reads(a, defined, demote);
-                reads(b, defined, demote);
-            }
-            ExprKind::Slice {
-                obj,
-                start,
-                stop,
-                step,
-            } => {
-                reads(obj, defined, demote);
-                for o in [start, stop, step].into_iter().flatten() {
-                    reads(o, defined, demote);
-                }
-            }
-            ExprKind::Attr(a, _) | ExprKind::Kwarg(_, a) => reads(a, defined, demote),
-            ExprKind::IfExp { cond, then, orelse } => {
-                reads(cond, defined, demote);
-                reads(then, defined, demote);
-                reads(orelse, defined, demote);
-            }
-            // Comprehension vars are demoted wholesale elsewhere; their
-            // bodies still read outer names.
-            ExprKind::ListComp { element, clauses } | ExprKind::SetComp { element, clauses } => {
-                reads(element, defined, demote);
-                for c in clauses {
-                    match c {
-                        CompClause::For { iter, .. } => reads(iter, defined, demote),
-                        CompClause::If(e2) => reads(e2, defined, demote),
-                    }
-                }
-            }
-            ExprKind::DictComp {
-                key,
-                value,
-                clauses,
-            } => {
-                reads(key, defined, demote);
-                reads(value, defined, demote);
-                for c in clauses {
-                    match c {
-                        CompClause::For { iter, .. } => reads(iter, defined, demote),
-                        CompClause::If(e2) => reads(e2, defined, demote),
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    for st in body {
-        match &st.kind {
-            StmtKind::Assign(name, e) | StmtKind::AnnAssign { name, value: e, .. } => {
-                reads(e, defined, demote);
-                defined.insert(name.clone());
-            }
-            StmtKind::Expr(e) | StmtKind::Return(Some(e)) => reads(e, defined, demote),
-            StmtKind::If {
-                cond,
-                body,
-                elifs,
-                else_body,
-            } => {
-                reads(cond, defined, demote);
-                let mut d = defined.clone();
-                collect_maybe_unassigned_reads(body, &mut d, demote);
-                for (c, b) in elifs {
-                    reads(c, defined, demote);
-                    let mut d = defined.clone();
-                    collect_maybe_unassigned_reads(b, &mut d, demote);
-                }
-                if let Some(b) = else_body {
-                    let mut d = defined.clone();
-                    collect_maybe_unassigned_reads(b, &mut d, demote);
-                }
-            }
-            StmtKind::While { cond, body } => {
-                reads(cond, defined, demote);
-                let mut d = defined.clone();
-                collect_maybe_unassigned_reads(body, &mut d, demote);
-            }
-            StmtKind::For {
-                var,
-                start,
-                end,
-                step,
-                body,
-                ..
-            } => {
-                reads(start, defined, demote);
-                reads(end, defined, demote);
-                reads(step, defined, demote);
-                let mut d = defined.clone();
-                d.insert(var.clone());
-                collect_maybe_unassigned_reads(body, &mut d, demote);
-            }
-            StmtKind::ForEach {
-                var,
-                iterable,
-                body,
-            } => {
-                reads(iterable, defined, demote);
-                let mut d = defined.clone();
-                d.insert(var.clone());
-                collect_maybe_unassigned_reads(body, &mut d, demote);
-            }
-            StmtKind::SetIndex {
-                target,
-                index,
-                value,
-            } => {
-                reads(target, defined, demote);
-                reads(index, defined, demote);
-                reads(value, defined, demote);
-            }
-            StmtKind::SetAttr { obj, value, .. } => {
-                reads(obj, defined, demote);
-                reads(value, defined, demote);
-            }
-            StmtKind::UnpackAssign { targets, value } => {
-                reads(value, defined, demote);
-                for t in targets {
-                    if let ExprKind::Name(n) = &t.kind {
-                        defined.insert(n.clone());
-                    } else {
-                        reads(t, defined, demote);
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-}
-
 fn collect_loop_and_comp_vars(body: &[Stmt], out: &mut std::collections::HashSet<String>) {
     fn expr(e: &Expr, out: &mut std::collections::HashSet<String>) {
         match &e.kind {
@@ -11757,6 +12252,11 @@ fn collect_loop_and_comp_vars(body: &[Stmt], out: &mut std::collections::HashSet
                 expr(cond, out);
                 collect_loop_and_comp_vars(body, out);
             }
+            StmtKind::Try { .. } | StmtKind::TryFinally { .. } => {
+                for b in st.try_blocks() {
+                    collect_loop_and_comp_vars(b, out);
+                }
+            }
             StmtKind::If {
                 cond,
                 body,
@@ -11817,6 +12317,17 @@ fn all_paths_return(body: &[Stmt]) -> bool {
                     && elifs.iter().all(|(_, b)| all_paths_return(b))
                     && else_body.as_ref().is_some_and(|b| all_paths_return(b))
             }
+            StmtKind::Try {
+                body,
+                handlers,
+                else_body,
+            } => {
+                handlers.iter().all(|h| all_paths_return(&h.body))
+                    && (all_paths_return(body) || all_paths_return(else_body))
+            }
+            StmtKind::TryFinally { body, .. } => all_paths_return(body),
+            // The clause a `with` watches for errors with.
+            StmtKind::Reraise => true,
             // Loops may run zero times; anything else doesn't return.
             _ => false,
         },
@@ -11863,6 +12374,11 @@ fn collect_assigned(stmts: &[Stmt], out: &mut std::collections::HashSet<String>)
             }
             StmtKind::SetIndex { .. } => {}
             StmtKind::While { body, .. } => collect_assigned(body, out),
+            StmtKind::Try { .. } | StmtKind::TryFinally { .. } => {
+                for b in s.try_blocks() {
+                    collect_assigned(b, out);
+                }
+            }
             StmtKind::If {
                 body,
                 elifs,
@@ -12190,9 +12706,10 @@ mod tests {
     fn string_equality_uses_py_eq() {
         let wat = compile("print(\"a\" == \"b\")").unwrap();
         assert!(wat.contains("(call $py_eq"));
-        // In a condition, the boxed-bool round-trip is skipped.
+        // In a condition its truth is tested with no boxed bool between
+        // ($cmp_cond, which ends in $py_eq when neither side is an object).
         let wat = compile("if \"a\" == \"b\":\n    print(1)\n").unwrap();
-        assert!(wat.contains("(if (call $py_eq"));
+        assert!(wat.contains("(if (call $cmp_cond"));
     }
 
     #[test]

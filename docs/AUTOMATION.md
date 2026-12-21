@@ -121,9 +121,9 @@ web's `on(selector, event, fn)`.
 **Today:** no exceptions (a known gap). For an automation, network and JSON
 failures are the normal case, so this comes before anything networked.
 
-**Status: for review.** `SUBSET_POLICY.md` recorded exceptions as blocked at
-gate 1; its section "Reopened 2026-11-21" argues this proposal through all
-four gates, with open questions. No compiler code until that is reviewed.
+**Status: reviewed 2026-12-07** (`SUBSET_POLICY.md`): `raise` shipped;
+`try` follows its groundwork. What `try` / `except` means is written down in
+`docs/EXCEPTIONS.md`, which replaces the details below where they differ.
 
 **Proposal: `try` / `except`**, a CPython-faithful subset, not a
 result-value convention (which would teach a pattern students never see in
@@ -140,8 +140,9 @@ Python):
   on native and the Pico, compiler-generated error returns checked at each
   call, with no unwinder (PyMCU carries its runtime error code in a CPU
   register in the same spirit; credited in `NOTICE`).
-- An uncaught exception ends the callback with its existing message and
-  code from `ERROR_CODES.md`, in kid words.
+- An uncaught exception in a callback prints its existing message, in kid
+  words, and stops the program (`docs/EXCEPTIONS.md`, "An error in a
+  callback").
 
 ## 5. Component glue and WASI 0.3
 

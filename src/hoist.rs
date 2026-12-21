@@ -454,6 +454,9 @@ pub(crate) fn stmt_exprs_mut(s: &mut Stmt, f: &mut impl FnMut(&mut Expr)) {
             }
         }
         StmtKind::Return(None)
+        | StmtKind::Reraise
+        | StmtKind::Try { .. }
+        | StmtKind::TryFinally { .. }
         | StmtKind::Break
         | StmtKind::Continue
         | StmtKind::Pass
@@ -468,6 +471,11 @@ pub(crate) fn stmt_exprs_mut(s: &mut Stmt, f: &mut impl FnMut(&mut Expr)) {
 /// exactly what a scope-sensitive caller must NOT reuse as-is.
 pub(crate) fn child_blocks_mut(s: &mut Stmt, f: &mut impl FnMut(&mut Vec<Stmt>)) {
     match &mut s.kind {
+        StmtKind::Try { .. } | StmtKind::TryFinally { .. } => {
+            for b in s.try_blocks_mut() {
+                f(b);
+            }
+        }
         StmtKind::If {
             body,
             elifs,
@@ -775,6 +783,11 @@ fn bind_math_constants(stmts: &mut Vec<Stmt>) {
                 }
                 continue;
             }
+            StmtKind::Try { .. } | StmtKind::TryFinally { .. } => {
+                for b in s.try_blocks_mut() {
+                    bind_math_constants(b);
+                }
+            }
             StmtKind::If {
                 body,
                 elifs,
@@ -911,7 +924,13 @@ fn lower_every(program: &mut [Stmt]) -> Result<(), CompileError> {
     err.map_or(Ok(()), Err)
 }
 
-pub fn hoist_nested_functions(mut program: Vec<Stmt>) -> Result<Vec<Stmt>, CompileError> {
+pub fn hoist_nested_functions(
+    mut program: Vec<Stmt>,
+    source: &str,
+) -> Result<Vec<Stmt>, CompileError> {
+    // Contracts first: their import is consumed before modules are spliced
+    // (docs/CONTRACTS.md).
+    crate::contracts::lower(&mut program, source)?;
     drop_docstrings(&mut program);
     crate::modules::lower_import_aliases(&mut program)?;
     crate::modules::lower_modules(&mut program)?;
@@ -919,6 +938,7 @@ pub fn hoist_nested_functions(mut program: Vec<Stmt>) -> Result<Vec<Stmt>, Compi
     crate::modules::lower_prelude_functions(&mut program)?;
     crate::modules::lower_properties(&mut program)?;
     crate::enums::lower_enums(&mut program)?;
+    crate::hashing::lower_unhashable(&mut program);
     lower_every(&mut program)?;
     bind_math_constants(&mut program);
     check_global_decls(&program)?;
@@ -975,7 +995,7 @@ mod tests {
     fn hoist(src: &str) -> Result<Vec<Stmt>, String> {
         let toks = lexer::lex(src).unwrap();
         let stmts = parser::parse(&toks).unwrap();
-        hoist_nested_functions(stmts).map_err(|e| e.message)
+        hoist_nested_functions(stmts, src).map_err(|e| e.message)
     }
 
     /// Every top-level def, as (name, params) — and no nested defs survive.

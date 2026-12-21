@@ -93,12 +93,21 @@ pub enum StmtKind {
     /// `return [expr]` (inside a function; bare return yields None)
     Return(Option<Expr>),
     /// `raise Name(argument)`: stop with one of Python's built-in errors
-    /// (`BUILTIN_ERRORS`). `message` is the text CPython prints after
+    /// (`messages::CLASSES`). `message` is the text CPython prints after
     /// `Name: `: `str()` of the argument (`repr()` for `KeyError`), or `""`
-    /// with no argument, in which case only `Name` is printed. There is no
-    /// `try` yet, so a raise always ends the program, as an uncaught one does
-    /// in CPython.
+    /// with no argument, in which case only `Name` is printed.
     Raise { class: String, message: Expr },
+    /// `raise` alone: the error of the `except` clause it is written in, again.
+    Reraise,
+    /// `try: body`, its `except` clauses and its `else` (empty if it has
+    /// none). A `finally` as well puts this inside a `TryFinally`.
+    Try {
+        body: Vec<Stmt>,
+        handlers: Vec<Handler>,
+        else_body: Vec<Stmt>,
+    },
+    /// `try: body finally: finally`: `finally` runs once, however `body` ends.
+    TryFinally { body: Vec<Stmt>, finally: Vec<Stmt> },
     /// `target[index] = value`
     SetIndex {
         target: Expr,
@@ -129,6 +138,89 @@ pub enum StmtKind {
     UnpackAssign { targets: Vec<Expr>, value: Expr },
     /// `import name[, name]*` (only `math` is supported for now).
     Import(Vec<String>),
+}
+
+/// One `except` clause. `as e` is the first statement of its body, setting `e`
+/// to the error's text (`parser::ERROR_TEXT`): `e` is only ever text
+/// (docs/EXCEPTIONS.md, rule 5).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Handler {
+    /// Built-in class names; each also catches the classes below it.
+    pub classes: Vec<String>,
+    pub body: Vec<Stmt>,
+    pub line: usize,
+}
+
+impl Stmt {
+    /// The body of a `with`, if this is the `try` the parser makes of one
+    /// (`Parser::with_stmt`): a `try` the program wrote has its source span.
+    pub fn with_body(&self) -> Option<&Vec<Stmt>> {
+        match &self.kind {
+            StmtKind::TryFinally { body, .. } if self.span == (0, 0) => {
+                body.first().and_then(|s| match &s.kind {
+                    StmtKind::Try { body, .. } if s.span == (0, 0) => Some(body),
+                    _ => None,
+                })
+            }
+            _ => None,
+        }
+    }
+
+    /// The test and message of an `assert`, if this is the `if` the parser
+    /// makes of one (`Parser::assert_stmt`). No message is the empty text.
+    pub fn assert_parts(&self) -> Option<(&Expr, &Expr)> {
+        let StmtKind::If { cond, body, .. } = &self.kind else {
+            return None;
+        };
+        // A `not` the program wrote has its place in the source.
+        if cond.full_span != (0, 0) {
+            return None;
+        }
+        match (&cond.kind, body.as_slice()) {
+            (
+                ExprKind::Unary(UnOp::Not, test),
+                [
+                    Stmt {
+                        kind: StmtKind::Raise { class, message },
+                        ..
+                    },
+                ],
+            ) if class == "AssertionError" => Some((test, message)),
+            _ => None,
+        }
+    }
+
+    /// The blocks of a `try` statement, in the order written; none for any
+    /// other statement.
+    pub fn try_blocks(&self) -> Vec<&Vec<Stmt>> {
+        match &self.kind {
+            StmtKind::Try {
+                body,
+                handlers,
+                else_body,
+            } => std::iter::once(body)
+                .chain(handlers.iter().map(|h| &h.body))
+                .chain([else_body])
+                .collect(),
+            StmtKind::TryFinally { body, finally } => vec![body, finally],
+            _ => Vec::new(),
+        }
+    }
+
+    pub fn try_blocks_mut(&mut self) -> Vec<&mut Vec<Stmt>> {
+        match &mut self.kind {
+            StmtKind::Try {
+                body,
+                handlers,
+                else_body,
+            } => std::iter::once(body)
+                .chain(handlers.iter_mut().map(|h| &mut h.body))
+                .chain([else_body])
+                .collect(),
+            StmtKind::TryFinally { body, finally } => vec![body, finally],
+            _ => Vec::new(),
+        }
+    }
 }
 
 /// A method inside a class body. `params[0]` is conventionally `self`.
@@ -388,5 +480,14 @@ impl BinOp {
             BinOp::BitXor => BinOp::IBitXor,
             op => op,
         }
+    }
+}
+
+/// The second argument of `sum(items, start)`, which may be written
+/// `start=...`.
+pub fn sum_start(arg: &Expr) -> &Expr {
+    match &arg.kind {
+        ExprKind::Kwarg(k, v) if k == "start" => v,
+        _ => arg,
     }
 }

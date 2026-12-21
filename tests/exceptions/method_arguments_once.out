@@ -1,0 +1,29 @@
+made insert
+made extend
+made append
+made count
+made index
+1 2
+made add
+made discard
+made union
+3
+made update
+made get
+made setdefault
+1 3
+made replace
+made split
+made startswith
+a+b ['a', 'b'] True
+made join
+made find
+made zfill
+x,y 2 007
+made strip
+made ljust
+-b a-b  |
+[1, 2] [3]
+made dict pop
+made list pop
+1 3

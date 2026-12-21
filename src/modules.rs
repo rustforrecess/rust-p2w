@@ -59,12 +59,33 @@ pub(crate) fn display_name(name: &str) -> &str {
     name.rsplit('.').next().unwrap_or(name)
 }
 
+/// Is `name` one the front end gave to spliced library code: a
+/// Python-written module's (`units.mm`), the contracts module's
+/// (`contracts.requires_failed`), or a prelude built-in's (`builtins.slice`)?
+/// No program can write a dotted name, so none of these is the student's.
+pub(crate) fn is_library_name(name: &str) -> bool {
+    name.split_once('.').is_some_and(|(head, _)| {
+        head == "contracts" || head == "builtins" || MODULES.iter().any(|(m, _)| *m == head)
+    })
+}
+
+/// A top-level statement that defines spliced library code.
+pub(crate) fn is_library_stmt(s: &Stmt) -> bool {
+    match &s.kind {
+        StmtKind::Def { name, .. }
+        | StmtKind::ClassDef { name, .. }
+        | StmtKind::Assign(name, _)
+        | StmtKind::AnnAssign { name, .. } => is_library_name(name),
+        _ => false,
+    }
+}
+
 fn source_of(module: &str) -> Option<&'static str> {
     MODULES.iter().find(|(n, _)| *n == module).map(|(_, s)| *s)
 }
 
 /// The names a module defines at top level, in source order.
-fn top_level_names(stmts: &[Stmt]) -> Vec<String> {
+pub(crate) fn top_level_names(stmts: &[Stmt]) -> Vec<String> {
     let mut out = Vec::new();
     for s in stmts {
         let n = match &s.kind {
@@ -83,7 +104,7 @@ fn top_level_names(stmts: &[Stmt]) -> Vec<String> {
 
 /// Rename every reference in `stmts` (definitions, names, calls, class
 /// bases, class-name attribute bases) through `map`.
-fn rename(stmts: &mut [Stmt], map: &BTreeMap<String, String>) {
+pub(crate) fn rename(stmts: &mut [Stmt], map: &BTreeMap<String, String>) {
     for s in stmts.iter_mut() {
         match &mut s.kind {
             StmtKind::Def { name, .. }
@@ -119,7 +140,7 @@ fn rename(stmts: &mut [Stmt], map: &BTreeMap<String, String>) {
     }
 }
 
-fn rename_expr(e: &mut Expr, map: &BTreeMap<String, String>) {
+pub(crate) fn rename_expr(e: &mut Expr, map: &BTreeMap<String, String>) {
     crate::fnval::each_child_expr_mut(e, &mut |c| rename_expr(c, map));
     match &mut e.kind {
         ExprKind::Name(n) | ExprKind::Call(n, _) => {
@@ -459,7 +480,7 @@ pub fn lower_modules(program: &mut Vec<Stmt>) -> Result<(), CompileError> {
 /// what keeps `capabilities()` exact: robot.py's `tilt()` calls the host's
 /// `_tilt_deg`, and a program that never asks for the tilt must not import
 /// it.
-fn prune_unreached(spliced: &mut Vec<Stmt>, program: &[Stmt]) {
+pub(crate) fn prune_unreached(spliced: &mut Vec<Stmt>, program: &[Stmt]) {
     fn defined(s: &Stmt) -> Option<&str> {
         match &s.kind {
             StmtKind::Def { name, .. } | StmtKind::ClassDef { name, .. } => Some(name),

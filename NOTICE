@@ -204,6 +204,23 @@ nothing here depends on those licenses since no code is used.
      its ast.h and parser.cc were seen, to confirm the design exists; no
      code was read or used.
 
+14. Contracts (src/contracts.rs, stdlib/contracts.py, src/every_input.rs) —
+    ideas from published work and documented behaviour; no code was read or
+    used
+   - Bertrand Meyer's Design by Contract (Eiffel): `requires` and `ensures`
+     as part of a function's definition, checked while it runs.
+   - Dafny: the names `requires`, `ensures` and `invariant`, and checking a
+     promise against the arguments as they were passed (its `old`).
+   - Nagini: Python contracts spelled as ordinary function calls.
+   - icontract and deal: `ensures` as a Python decorator taking a lambda.
+   - Rust's `#[track_caller]` and C++'s `std::source_location`: the compiler
+     telling a function where it was called from.
+   - Daniel Jackson's small-scope hypothesis (Alloy): most mistakes show up
+     on some small input, so try them all (`p2w every-input`).
+   - DeMillo, Lipton and Sayward, "Hints on Test Data Selection" (1978),
+     mutation testing: small wrong versions of a program, here used to test
+     the contract rather than the tests.
+
 ================================================================================
 CORE-MATH — MIT License
 ================================================================================

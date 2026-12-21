@@ -292,10 +292,14 @@ pub extern "C" fn p2w_live() -> i32 {
 /// TypeError). See VALUE_MODEL.md.
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_unbox_int(v: Value) -> i32 {
+    try_unbox_int(v).unwrap_or(0)
+}
+
+fn try_unbox_int(v: Value) -> R<i32> {
     if !is_int(v) {
-        trap("expected an int");
+        return Err(raise_type(&messages::TYPE_NOT_AN_INTEGER, type_label(v)));
     }
-    as_int(v) as i32
+    Ok(as_int(v) as i32)
 }
 
 /// Cumulative allocations so far (objects + buffers). Resets with the heap.
@@ -358,6 +362,10 @@ pub extern "C" fn p2w_can_reuse_farray(v: Value, n: i32) -> bool {
 /// plain copy path with identical semantics.
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_add_assign(a: Value, b: Value) -> Value {
+    or_zero(try_add_assign(a, b))
+}
+
+fn try_add_assign(a: Value, b: Value) -> R<Value> {
     demote(a);
     demote(b); // packed -> list (see demote)
     // Unique string append.
@@ -377,7 +385,7 @@ pub extern "C" fn p2w_add_assign(a: Value, b: Value) -> Value {
                 wr_byte(a as usize + 12 + la + i, str_byte(b, i));
             }
             wr(a as usize + 8, (la + lb) as u32);
-            return a; // in place: no allocation, a's bytes never copied
+            return Ok(a); // in place: no allocation, a's bytes never copied
         }
         // Grow with slack so the next appends land in place.
         let p = alloc(need * 2);
@@ -392,7 +400,7 @@ pub extern "C" fn p2w_add_assign(a: Value, b: Value) -> Value {
             wr_byte(p + 12 + la + i, str_byte(b, i));
         }
         p2w_release(a);
-        return p as Value;
+        return Ok(p as Value);
     }
     // Unique list extend: push b's elements into a's existing buffer.
     if is_heap(a)
@@ -406,13 +414,13 @@ pub extern "C" fn p2w_add_assign(a: Value, b: Value) -> Value {
         for i in 0..coll_len(b as usize) {
             list_push(ao, owned(list_get(b as usize, i)));
         }
-        return a;
+        return Ok(a);
     }
     // Fallback: plain add, then release the consumed old value (a no-op for
-    // inline scalars).
-    let r = p2w_add(a, b);
+    // inline scalars). If the add fails, x keeps it: it isn't consumed.
+    let r = try_add(a, b)?;
     p2w_release(a);
-    r
+    Ok(r)
 }
 
 /// The `+` of `target += value`, when the old value is ours to consume
@@ -422,13 +430,17 @@ pub extern "C" fn p2w_add_assign(a: Value, b: Value) -> Value {
 /// `a`, BORROWS `b`.
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_iadd_assign(a: Value, b: Value) -> Value {
+    or_zero(try_iadd_assign(a, b))
+}
+
+fn try_iadd_assign(a: Value, b: Value) -> R<Value> {
     demote(a);
     demote(b);
     if is_heap(a) && obj_tag(a) == T_LIST && is_heap(b) && obj_tag(b) == T_LIST {
-        list_extend_impl(a, b); // reads b's length once: `xs += xs` doubles once
-        return a;
+        list_extend_impl(a, b)?; // reads b's length once: `xs += xs` doubles once
+        return Ok(a);
     }
-    p2w_add_assign(a, b)
+    try_add_assign(a, b)
 }
 
 /// The `+` of `target += value` where the old value is borrowed (a
@@ -436,14 +448,18 @@ pub extern "C" fn p2w_iadd_assign(a: Value, b: Value) -> Value {
 /// both and returns an owned value: the same list, retained.
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_iadd(a: Value, b: Value) -> Value {
+    or_zero(try_iadd(a, b))
+}
+
+fn try_iadd(a: Value, b: Value) -> R<Value> {
     demote(a);
     demote(b);
     if is_heap(a) && obj_tag(a) == T_LIST && is_heap(b) && obj_tag(b) == T_LIST {
-        list_extend_impl(a, b);
+        list_extend_impl(a, b)?;
         p2w_retain(a);
-        return a;
+        return Ok(a);
     }
-    p2w_add(a, b)
+    try_add(a, b)
 }
 
 /// `a OP= b` (`*=`, `-=`, `|=`, `&=`, `^=`) after the base operator gave
@@ -460,6 +476,7 @@ pub extern "C" fn p2w_inplace(a: Value, r: Value) -> Value {
     if a != r
         && is_heap(a)
         && is_heap(r)
+        && !is_frozen(a)
         && matches!(obj_tag(a), T_LIST | T_SET | T_DICT)
         && obj_tag(a) == obj_tag(r)
     {
@@ -480,47 +497,38 @@ pub extern "C" fn p2w_inplace(a: Value, r: Value) -> Value {
 /// formatter twice: once to size the buffer, once to fill it (no_std, no Vec).
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_str_of(v: Value) -> Value {
-    let mut n = 0usize;
-    write_value(v, &mut |_| n += 1);
-    let p = alloc(12 + n);
-    wr(p, T_STR);
-    wr(p + 4, 1);
-    live_inc();
-    wr(p + 8, n as u32);
-    let mut i = 0usize;
-    write_value(v, &mut |b| {
-        wr_byte(p + 12 + i, b);
-        i += 1;
-    });
-    p as Value
+    or_zero(try_str_of(v))
+}
+
+fn try_str_of(v: Value) -> R<Value> {
+    if is_heap(v) && obj_tag(v) == T_STR {
+        return Ok(owned(v)); // text is its own str()
+    }
+    let mut text = Text::new();
+    write_value(v, &mut |b| text.push(b))?;
+    Ok(text.finish())
 }
 
 /// `repr(v)` as a fresh string: `write_repr`, the form containers print
 /// their items in (strings quoted). Borrows `v`.
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_repr_of(v: Value) -> Value {
-    let mut n = 0usize;
-    write_repr(v, &mut |_| n += 1);
-    let p = alloc(12 + n);
-    wr(p, T_STR);
-    wr(p + 4, 1);
-    live_inc();
-    wr(p + 8, n as u32);
-    let mut i = 0usize;
-    write_repr(v, &mut |b| {
-        wr_byte(p + 12 + i, b);
-        i += 1;
-    });
-    p as Value
+    or_zero(try_repr_of(v))
+}
+
+fn try_repr_of(v: Value) -> R<Value> {
+    let mut text = Text::new();
+    write_repr(v, &mut |b| text.push(b))?;
+    Ok(text.finish())
 }
 
 /// Resolve Python slice bounds against `len`: apply the `V_NONE` defaults and
 /// clamp explicit indices per CPython's PySlice_AdjustIndices. Traps on
 /// `step == 0`. Returns `(start, stop, step)`.
-fn slice_bounds(len: i64, start_v: Value, stop_v: Value, step_v: Value) -> (i64, i64, i64) {
+fn slice_bounds(len: i64, start_v: Value, stop_v: Value, step_v: Value) -> R<(i64, i64, i64)> {
     let step = if step_v == V_NONE { 1 } else { as_int(step_v) };
     if step == 0 {
-        trap(messages::VALUE_SLICE_STEP_ZERO.text);
+        return Err(raise(&messages::VALUE_SLICE_STEP_ZERO));
     }
     let adjust = |raw: i64| -> i64 {
         let mut i = raw;
@@ -544,7 +552,7 @@ fn slice_bounds(len: i64, start_v: Value, stop_v: Value, step_v: Value) -> (i64,
     } else {
         adjust(as_int(stop_v))
     };
-    (start, stop, step)
+    Ok((start, stop, step))
 }
 
 /// `obj[start:stop:step]` for lists and strings — Python slice semantics: each
@@ -553,24 +561,30 @@ fn slice_bounds(len: i64, start_v: Value, stop_v: Value, step_v: Value) -> (i64,
 /// An instance gets `obj.__getitem__(slice(start, stop, step))`, as in CPython.
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_slice(obj: Value, start_v: Value, stop_v: Value, step_v: Value) -> Value {
+    or_zero(try_slice(obj, start_v, stop_v, step_v))
+}
+
+fn try_slice(obj: Value, start_v: Value, stop_v: Value, step_v: Value) -> R<Value> {
     demote(obj); // packed -> list (see demote)
     if is_obj(obj) {
-        let s = unsafe { p2w_make_slice(start_v, stop_v, step_v) };
+        let s = call_make_slice(start_v, stop_v, step_v)?;
         if s != 0 {
-            let r = unsafe { p2w_obj_op(OP_GETITEM, obj, s) }; // borrows both
-            p2w_release(s);
-            return r;
+            let s = Held(s);
+            return call_obj_op(OP_GETITEM, obj, s.0); // borrows both
         }
     }
     if !(is_heap(obj) && matches!(obj_tag(obj), T_STR | T_LIST)) {
-        trap_msg(&messages::TYPE_NOT_SUBSCRIPTABLE, type_label(obj));
+        return Err(raise_type(
+            &messages::TYPE_NOT_SUBSCRIPTABLE,
+            type_label(obj),
+        ));
     }
     let o = obj as usize;
     let len = rd(o + 8) as i64; // element/byte count (same offset for str and list)
-    let (start, stop, step) = slice_bounds(len, start_v, stop_v, step_v);
+    let (start, stop, step) = slice_bounds(len, start_v, stop_v, step_v)?;
     let take = |i: i64| if step > 0 { i < stop } else { i > stop };
 
-    if obj_tag(obj) == T_STR {
+    Ok(if obj_tag(obj) == T_STR {
         // Two passes (no_std, no Vec): size the result, then fill it.
         let mut n = 0usize;
         let mut i = start;
@@ -599,7 +613,7 @@ pub extern "C" fn p2w_slice(obj: Value, start_v: Value, stop_v: Value, step_v: V
             i += step;
         }
         result
-    }
+    })
 }
 
 /// `x = xs[a:b:c]` where the old value is ours — the slice drop-reuse.
@@ -623,11 +637,15 @@ pub extern "C" fn p2w_slice_assign(
     stop_v: Value,
     step_v: Value,
 ) -> Value {
+    or_zero(try_slice_assign(obj, start_v, stop_v, step_v))
+}
+
+fn try_slice_assign(obj: Value, start_v: Value, stop_v: Value, step_v: Value) -> R<Value> {
     demote(obj); // packed -> list (see demote)
     if is_heap(obj) && matches!(obj_tag(obj), T_STR | T_LIST) && rd(obj as usize + 4) == 1 {
         let o = obj as usize;
         let len = rd(o + 8) as i64;
-        let (start, stop, step) = slice_bounds(len, start_v, stop_v, step_v);
+        let (start, stop, step) = slice_bounds(len, start_v, stop_v, step_v)?;
         if step >= 1 {
             if obj_tag(obj) == T_STR {
                 let mut j = 0i64;
@@ -654,25 +672,30 @@ pub extern "C" fn p2w_slice_assign(
                 }
                 set_len(o, j);
             }
-            return obj;
+            return Ok(obj);
         }
     }
-    let r = p2w_slice(obj, start_v, stop_v, step_v);
+    // If it fails, x keeps its old value: it isn't consumed.
+    let r = try_slice(obj, start_v, stop_v, step_v)?;
     p2w_release(obj);
-    r
+    Ok(r)
 }
 
 /// Extract a raw `f64` from a boxed value (the unbox half for floats). Accepts a
 /// boxed int too (Python int→float promotion); traps otherwise.
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_unbox_float(v: Value) -> f64 {
-    if is_float(v) {
+    try_unbox_float(v).unwrap_or(0.0)
+}
+
+fn try_unbox_float(v: Value) -> R<f64> {
+    Ok(if is_float(v) {
         as_f64(v)
     } else if is_int(v) {
         as_int(v) as f64
     } else {
-        trap("expected a float")
-    }
+        return Err(raise_type(&messages::TYPE_EXPECTED_NUMBER, type_label(v)));
+    })
 }
 
 // --- The allocator ---------------------------------------------------------
@@ -787,7 +810,7 @@ fn alloc(payload: usize) -> usize {
         // use.
         let blk = CURSOR;
         if !ensure_capacity(blk + need) {
-            trap("out of memory");
+            stop("out of memory");
         }
         wr(blk, need as u32);
         CURSOR = blk + need;
@@ -867,7 +890,36 @@ fn is_heap(v: Value) -> bool {
 }
 
 fn obj_tag(v: Value) -> u32 {
-    rd(v as usize)
+    rd(v as usize) & TAG_KIND
+}
+
+/// The tag word's low byte says what kind of object this is.
+const TAG_KIND: u32 = 0xff;
+/// Set in a set's tag word: a frozenset. It reads as a set everywhere
+/// (`obj_tag` is still T_SET); what would change a set asks `is_frozen`.
+const TAG_FROZEN: u32 = 0x100;
+
+fn is_frozen(v: Value) -> bool {
+    is_heap(v) && rd(v as usize) == (T_SET | TAG_FROZEN)
+}
+
+/// Make the fresh set `set` a frozenset. Takes it and gives it back.
+#[unsafe(no_mangle)]
+pub extern "C" fn p2w_frozenset(set: Value) -> Value {
+    if is_heap(set) && obj_tag(set) == T_SET {
+        wr(set as usize, T_SET | TAG_FROZEN);
+    }
+    set
+}
+
+/// A new empty set of the kind `like` is: the result of a set operation
+/// is a frozenset when its left side is one.
+fn set_like(like: usize) -> Value {
+    let r = coll_new(T_SET);
+    if is_frozen(like as Value) {
+        wr(r as usize, T_SET | TAG_FROZEN);
+    }
+    r
 }
 
 fn str_len(v: Value) -> usize {
@@ -954,12 +1006,12 @@ fn str_strip(v: Value, left: bool, right: bool) -> Value {
 /// `s.strip(chars)` / `lstrip(chars)` / `rstrip(chars)` — drop leading
 /// and/or trailing CODE POINTS that occur in `chars`. `chars` None is the
 /// whitespace strip. BORROWS both.
-fn str_strip_chars(v: Value, chars: Value, left: bool, right: bool) -> Value {
+fn str_strip_chars(v: Value, chars: Value, left: bool, right: bool) -> R<Value> {
     if chars == V_NONE {
-        return str_strip(v, left, right);
+        return Ok(str_strip(v, left, right));
     }
     if !(is_heap(chars) && obj_tag(chars) == T_STR) {
-        trap_msg(&messages::TYPE_STRIP_ARG, type_label(chars));
+        return Err(raise_type(&messages::TYPE_STRIP_ARG, type_label(chars)));
     }
     let set = str_as_str(chars);
     let mut s = str_as_str(v);
@@ -969,24 +1021,24 @@ fn str_strip_chars(v: Value, chars: Value, left: bool, right: bool) -> Value {
     if right {
         s = s.trim_end_matches(|c| set.contains(c));
     }
-    str_alloc(s.as_bytes())
+    Ok(str_alloc(s.as_bytes()))
 }
 
 /// `s.ljust(w, fill)` (kind 0) / `rjust` (1) / `center` (2). Width counts
 /// code points. CPython's center puts the odd extra fill on the left when
 /// the width is odd: left = pad // 2 + (pad & width & 1). BORROWS all.
-fn str_just(v: Value, width: Value, fill: Value, kind: u8) -> Value {
+fn str_just(v: Value, width: Value, fill: Value, kind: u8) -> R<Value> {
     let fill: &[u8] = if fill == V_NONE {
         b" "
     } else if is_heap(fill) && obj_tag(fill) == T_STR && str_cp_len(fill) == 1 {
         str_as_str(fill).as_bytes()
     } else {
-        trap(messages::TYPE_FILL_CHAR.text);
+        return Err(raise(&messages::TYPE_FILL_CHAR));
     };
     let w = as_int(width);
     let n = str_cp_len(v) as i64;
     if w <= n {
-        return str_alloc(str_as_str(v).as_bytes());
+        return Ok(str_alloc(str_as_str(v).as_bytes()));
     }
     let pad = (w - n) as usize;
     let left = match kind {
@@ -997,7 +1049,7 @@ fn str_just(v: Value, width: Value, fill: Value, kind: u8) -> Value {
     let body = str_as_str(v).as_bytes();
     let fw = fill.len();
     let lb = left * fw;
-    str_alloc_sized(body.len() + pad * fw, |i| {
+    Ok(str_alloc_sized(body.len() + pad * fw, |i| {
         if i < lb {
             fill[i % fw]
         } else if i < lb + body.len() {
@@ -1005,7 +1057,7 @@ fn str_just(v: Value, width: Value, fill: Value, kind: u8) -> Value {
         } else {
             fill[(i - lb - body.len()) % fw]
         }
-    })
+    }))
 }
 
 /// `str.capitalize()` — first byte upper, the rest lower. BORROWS `v`.
@@ -1051,7 +1103,10 @@ fn str_title(v: Value) -> Value {
 /// a one-element list — this project's own simplification (not CPython's
 /// `ValueError`), matching the WASM backend's `$str_split` exactly. BORROWS
 /// `v`/`sep`; returns an owned list of owned strings.
-fn str_split(v: Value, sep: Option<Value>) -> Value {
+fn str_split(v: Value, sep: Option<Value>) -> R<Value> {
+    if sep.is_some_and(|s| str_len(s) == 0) {
+        return Err(raise(&messages::VALUE_EMPTY_SEPARATOR));
+    }
     let lst = coll_new(T_LIST);
     let n = str_len(v);
     match sep {
@@ -1076,9 +1131,7 @@ fn str_split(v: Value, sep: Option<Value>) -> Value {
         }
         Some(sepv) => {
             let sl = str_len(sepv);
-            if sl == 0 {
-                list_push(lst as usize, owned(v));
-            } else {
+            {
                 let mut start = 0usize;
                 let mut i = 0usize;
                 while i + sl <= n {
@@ -1101,7 +1154,7 @@ fn str_split(v: Value, sep: Option<Value>) -> Value {
             }
         }
     }
-    lst
+    Ok(lst)
 }
 
 /// `sep.join(iterable)` — join the string elements of any Python-indexable
@@ -1110,17 +1163,23 @@ fn str_split(v: Value, sep: Option<Value>) -> Value {
 /// `$py_len`/`$py_index` the same way). Traps if any element isn't a
 /// string. BORROWS `sep`/`it`; returns a fresh owned string. Two passes
 /// (size, then fill) since `no_std` has no `Vec` to stage the pieces in.
-fn str_join(sep: Value, it: Value) -> Value {
-    let cnt = as_int(p2w_len(it)) as usize;
+fn str_join(sep: Value, it: Value) -> R<Value> {
+    let cnt = as_int(try_len(it)?) as usize;
     let sl = str_len(sep);
     let mut total = 0usize;
     for i in 0..cnt {
-        let e = p2w_index(it, p2w_int(i as i32));
+        let held = Held(try_index(it, p2w_int(i as i32))?);
+        let e = held.0;
         if !(is_heap(e) && obj_tag(e) == T_STR) {
-            trap("join() needs an iterable of strings");
+            return Err(raise_named(
+                &messages::TYPE_JOIN_ITEM,
+                [
+                    ("index", Fill::Num(i as i32)),
+                    ("type", Fill::Word(type_label(e))),
+                ],
+            ));
         }
         total += str_len(e);
-        p2w_release(e);
     }
     if cnt > 1 {
         total += sl * (cnt - 1);
@@ -1129,6 +1188,7 @@ fn str_join(sep: Value, it: Value) -> Value {
     wr(p, T_STR);
     wr(p + 4, 1);
     live_inc();
+    let out = Held(p as Value);
     wr(p + 8, total as u32);
     let mut pos = 0usize;
     for i in 0..cnt {
@@ -1138,15 +1198,15 @@ fn str_join(sep: Value, it: Value) -> Value {
                 pos += 1;
             }
         }
-        let e = p2w_index(it, p2w_int(i as i32));
+        let held = Held(try_index(it, p2w_int(i as i32))?);
+        let e = held.0;
         let elen = str_len(e);
         for k in 0..elen {
             wr_byte(p + 12 + pos, str_byte(e, k));
             pos += 1;
         }
-        p2w_release(e);
     }
-    p as Value
+    Ok(out.give())
 }
 
 /// Does `sub` (length `sl`) occur in `v` starting at byte offset `pos`?
@@ -1300,56 +1360,88 @@ fn str_zfill(v: Value, w: usize) -> Value {
 /// `x.count(v)` — structural-equality count on a list/tuple, or the
 /// substring count on a string, matching `$py_count`'s dispatch. BORROWS
 /// both.
-fn py_count(recv: Value, v: Value) -> Value {
+fn py_count(recv: Value, v: Value) -> R<Value> {
     if is_heap(recv) && matches!(obj_tag(recv), T_LIST | T_TUPLE) {
         let o = recv as usize;
         let n = coll_len(o);
         let mut cnt = 0i64;
         for i in 0..n {
-            if p2w_eq(list_get(o, i), v) == V_TRUE {
+            if value_eq(list_get(o, i), v)? {
                 cnt += 1;
             }
         }
-        return make_int(cnt);
+        return Ok(make_int(cnt));
     }
-    make_int(str_count_sub(recv, v))
+    Ok(make_int(str_count_sub(recv, v)))
 }
 
 /// `x.index(v)` — first index of an element (list/tuple) or substring
 /// (str); `ValueError` if absent, matching `$py_index_of`'s dispatch.
 /// BORROWS both.
-fn py_index_of(recv: Value, v: Value) -> Value {
+fn py_index_of(recv: Value, v: Value) -> R<Value> {
     if is_heap(recv) && matches!(obj_tag(recv), T_LIST | T_TUPLE) {
         let o = recv as usize;
         let n = coll_len(o);
         for i in 0..n {
-            if p2w_eq(list_get(o, i), v) == V_TRUE {
-                return make_int(i as i64);
+            if value_eq(list_get(o, i), v)? {
+                return Ok(make_int(i as i64));
             }
         }
-        trap(messages::VALUE_NOT_IN_SEQUENCE.text);
+        return Err(raise(&messages::VALUE_NOT_IN_SEQUENCE));
     }
     let idx = str_find_idx(recv, v);
     if idx < 0 {
-        trap(messages::VALUE_NOT_IN_SEQUENCE.text);
+        return Err(raise(&messages::VALUE_NOT_IN_SEQUENCE));
     }
-    make_int(idx)
+    Ok(make_int(idx))
 }
 
 /// `list.sort()` — in-place insertion sort, reusing the same `value_lt`
 /// comparator `sorted()`/`min`/`max` already use (lexicographic for two
 /// strings, else numeric; mixed-type traps there too).
-fn list_sort_inplace(o: usize) {
+fn list_sort_inplace(o: usize) -> R<()> {
+    // Sort a copy, so that comparing two items it can't compare leaves the
+    // list as it was. It also can't see a list that `__lt__` is changing.
+    let copy = Held(coll_new(T_LIST));
     let n = coll_len(o);
-    for i in 1..n {
-        let key = list_get(o, i);
-        let mut j = i;
-        while j > 0 && value_lt(key, list_get(o, j - 1)) {
-            list_set_at(o, j, list_get(o, j - 1));
-            j -= 1;
-        }
-        list_set_at(o, j, key);
+    for i in 0..n {
+        list_push(copy.0 as usize, owned(list_get(o, i)));
     }
+    sort_items(copy.0 as usize, false, |v| v)?;
+    // The same items in another order: each place keeps one reference.
+    for i in 0..n {
+        list_set_at(o, i, list_get(copy.0 as usize, i));
+    }
+    Ok(())
+}
+
+/// Insertion sort, stable, of the list at `o` by `key(item)`. After an error it
+/// still holds each item once, in some order.
+fn sort_items(o: usize, reverse: bool, key: impl Fn(Value) -> Value) -> R<()> {
+    for i in 1..coll_len(o) {
+        let item = list_get(o, i);
+        let mut j = i;
+        let result = loop {
+            if j == 0 {
+                break Ok(());
+            }
+            let prev = list_get(o, j - 1);
+            let moves = if reverse {
+                value_lt(key(prev), key(item))
+            } else {
+                value_lt(key(item), key(prev))
+            };
+            match moves {
+                Ok(true) => list_set_at(o, j, prev),
+                Ok(false) => break Ok(()),
+                Err(e) => break Err(e),
+            }
+            j -= 1;
+        };
+        list_set_at(o, j, item); // back in, error or not
+        result?;
+    }
+    Ok(())
 }
 
 /// `list.reverse()` — in-place swap from both ends inward.
@@ -1373,12 +1465,13 @@ fn list_reverse_inplace(o: usize) {
 /// iterable, via the same generic `p2w_len`/`p2w_index` `join`/`for` use.
 /// Does NOT release `it` itself (the caller does, same as any other
 /// transferred argument) — only consumes its elements.
-fn list_extend_impl(recv: Value, it: Value) {
-    let n = as_int(p2w_len(it)) as usize;
+fn list_extend_impl(recv: Value, it: Value) -> R<()> {
+    let n = as_int(try_len(it)?) as usize;
     for i in 0..n {
-        let e = p2w_index(it, p2w_int(i as i32));
+        let e = try_index(it, p2w_int(i as i32))?;
         list_push(recv as usize, e);
     }
+    Ok(())
 }
 
 /// `list.insert(idx, x)` — insert before `idx`, clamped like Python
@@ -1412,28 +1505,35 @@ fn list_insert_impl(recv: usize, idx: i64, x: Value) {
 /// shared key (via `dict_set`'s own merge rule). `other`'s own pairs are
 /// retained copies (it keeps its originals), matching `$dict_update`
 /// sharing references under GC. BORROWS `other` (the caller releases it).
-fn dict_update_impl(recv: Value, other: Value) {
+fn dict_update_impl(recv: Value, other: Value) -> R<()> {
     if !(is_heap(other) && obj_tag(other) == T_DICT) {
-        trap("update() needs a dict");
+        if is_heap(other) && matches!(obj_tag(other), T_STR | T_LIST | T_SET | T_TUPLE) {
+            return Err(raise(&messages::TYPE_UPDATE_PAIRS));
+        }
+        return Err(raise_type(
+            &messages::TYPE_OBJ_NOT_ITERABLE,
+            type_label(other),
+        ));
     }
     let oo = other as usize;
     for i in 0..coll_len(oo) {
         let k = owned(dict_key(oo, i));
         let v = owned(dict_val(oo, i));
-        dict_set(recv as usize, k, v);
+        dict_set(recv as usize, k, v)?;
     }
+    Ok(())
 }
 
 /// `a | b` for dicts: a new dict with a's pairs, then b's (b wins on a
 /// shared key, which keeps its place from a). Borrows both.
-fn dict_merge(a: usize, b: usize) -> Value {
-    let r = coll_new(T_DICT);
+fn dict_merge(a: usize, b: usize) -> R<Value> {
+    let r = Held(coll_new(T_DICT));
     for o in [a, b] {
         for i in 0..coll_len(o) {
-            dict_set(r as usize, owned(dict_key(o, i)), owned(dict_val(o, i)));
+            dict_set(r.0 as usize, owned(dict_key(o, i)), owned(dict_val(o, i)))?;
         }
     }
-    r
+    Ok(r.give())
 }
 
 /// `dict.clear()` — release every key/value, then empty in place.
@@ -1451,16 +1551,15 @@ fn dict_clear_impl(o: usize) {
 /// (retained once more — the dict keeps one reference, the caller gets
 /// another). `default` is `V_NONE` when the 1-arg form omits it (matching
 /// `dict.get`'s own split between `p2w_method1`/`p2w_method2`).
-fn dict_setdefault_impl(recv: Value, key: Value, default: Value) -> Value {
+fn dict_setdefault_impl(recv: Value, key: Value, default: Value) -> R<Value> {
+    let (key, default) = (Held(key), Held(default));
     let o = recv as usize;
-    if let Some(i) = dict_find(o, key) {
-        p2w_release(key);
-        p2w_release(default);
-        return owned(dict_val(o, i));
+    if let Some(i) = dict_find(o, key.0)? {
+        return Ok(owned(dict_val(o, i)));
     }
-    let ret = owned(default);
-    dict_set(o, key, default);
-    ret
+    let ret = Held(owned(default.0));
+    dict_set(o, key.give(), default.give())?;
+    Ok(ret.give())
 }
 
 /// `dict.keys()`/`.values()`/`.items()` — a fresh list of (retained) keys,
@@ -1489,19 +1588,40 @@ fn dict_view_impl(d: Value, which: u32) -> Value {
 /// 1/0, and parses strings (optional surrounding whitespace, optional sign,
 /// decimal digits — CPython's accepted shape). BORROWS `v`; returns owned.
 /// Mirrors the WAT backend's `$py_int` so both backends agree.
+/// A float toward zero as a whole number, as `int()` gives it. Infinity and
+/// nan have none, and one past 32 bits is an overflow like any other whole
+/// number that is.
+fn float_to_int(x: f64) -> R<i64> {
+    if x.is_nan() {
+        return Err(raise(&messages::INT_FROM_NAN));
+    }
+    if x.is_infinite() {
+        return Err(raise(&messages::INT_FROM_INFINITY));
+    }
+    let n = libm::trunc(x);
+    if n < f64::from(i32::MIN) || n > f64::from(i32::MAX) {
+        return Err(raise(&messages::INT_OVERFLOW));
+    }
+    Ok(n as i64)
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_int_of(v: Value) -> Value {
+    or_zero(try_int_of(v))
+}
+
+fn try_int_of(v: Value) -> R<Value> {
     if is_int(v) {
-        return make_int(as_int(v));
+        return Ok(make_int(as_int(v)));
     }
     if v == V_TRUE {
-        return make_int(1);
+        return Ok(make_int(1));
     }
     if v == V_FALSE {
-        return make_int(0);
+        return Ok(make_int(0));
     }
     if is_float(v) {
-        return make_int(as_f64(v) as i64);
+        return Ok(make_int(float_to_int(as_f64(v))?));
     }
     if is_heap(v) && obj_tag(v) == T_STR {
         let (mut i, mut j) = (0usize, str_len(v));
@@ -1517,13 +1637,13 @@ pub extern "C" fn p2w_int_of(v: Value) -> Value {
             i += 1;
         }
         if i == j {
-            trap_msg(&messages::VALUE_INT_PARSE, str_as_str(v));
+            return Err(raise_text(&messages::VALUE_INT_PARSE, v));
         }
         let mut n: i64 = 0;
         while i < j {
             let b = str_byte(v, i);
             if !b.is_ascii_digit() {
-                trap_msg(&messages::VALUE_INT_PARSE, str_as_str(v));
+                return Err(raise_text(&messages::VALUE_INT_PARSE, v));
             }
             n = n * 10 + (b - b'0') as i64;
             // i32 is the value model's int width; -2^31 is reachable only
@@ -1531,17 +1651,17 @@ pub extern "C" fn p2w_int_of(v: Value) -> Value {
             // accumulate — the SIGNED check below settles the boundary.
             // (The old check alone let int('2147483648') wrap to -2^31.)
             if n > i32::MAX as i64 + 1 {
-                trap(messages::INT_OVERFLOW.text);
+                return Err(raise(&messages::INT_OVERFLOW));
             }
             i += 1;
         }
         let val = if neg { -n } else { n };
         if val > i32::MAX as i64 || val < i32::MIN as i64 {
-            trap(messages::INT_OVERFLOW.text);
+            return Err(raise(&messages::INT_OVERFLOW));
         }
-        return make_int(val);
+        return Ok(make_int(val));
     }
-    trap_msg(&messages::TYPE_EXPECTED_NUMBER, type_label(v))
+    Err(raise_type(&messages::TYPE_EXPECTED_NUMBER, type_label(v)))
 }
 
 // --- floats (heap-boxed f64) -----------------------------------------------
@@ -1602,25 +1722,39 @@ fn file_alloc(handle: i32) -> Value {
 /// with `#[should_panic]` — a panic can't unwind out of an `extern "C"` fn
 /// (it aborts the process instead), the same reason this file's arithmetic
 /// traps are pinned by calling `numeric` directly rather than `p2w_mul`.
-fn open_impl(name: Value, mode: Value) -> Value {
+fn raise_file_text(what: &'static str, v: Value) -> Raised {
+    raise_named(
+        &messages::TYPE_FILE_TEXT,
+        [
+            ("what", Fill::Word(what)),
+            ("type", Fill::Word(type_label(v))),
+        ],
+    )
+}
+
+fn open_impl(name: Value, mode: Value) -> R<Value> {
     if !(is_heap(name) && obj_tag(name) == T_STR) {
-        trap("open() needs a text filename");
+        return Err(raise_file_text("a file's name", name));
     }
     if !(is_heap(mode) && obj_tag(mode) == T_STR) {
-        trap("open()'s mode must be text");
+        return Err(raise_file_text("a file's mode", mode));
     }
     let n = str_as_str(name);
     let m = str_as_str(mode);
     let handle =
         unsafe { p2w_host_file_open(n.as_ptr(), n.len() as i32, m.as_ptr(), m.len() as i32) };
     if handle < 0 {
-        trap_msg(&messages::FILE_NOT_FOUND, n);
+        return Err(raise_text(&messages::FILE_NOT_FOUND, name));
     }
-    file_alloc(handle)
+    Ok(file_alloc(handle))
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_open(name: Value, mode: Value) -> Value {
+    or_zero(try_open(name, mode))
+}
+
+fn try_open(name: Value, mode: Value) -> R<Value> {
     open_impl(name, mode)
 }
 
@@ -1636,14 +1770,22 @@ pub extern "C" fn p2w_open(name: Value, mode: Value) -> Value {
 /// own exc info), but released generically regardless of what's passed.
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_file_exit(recv: Value, a: Value, b: Value, c: Value) -> Value {
+    or_zero(try_file_exit(recv, a, b, c))
+}
+
+fn try_file_exit(recv: Value, a: Value, b: Value, c: Value) -> R<Value> {
+    let _ours = [Held(a), Held(b), Held(c)];
     if !(is_heap(recv) && obj_tag(recv) == T_FILE) {
-        trap("__exit__ needs a file object here (no class in this program defines __exit__)");
+        return Err(raise_named(
+            &messages::ATTR_MISSING,
+            [
+                ("type", Fill::Word(type_label(recv))),
+                ("name", Fill::Word("__exit__")),
+            ],
+        ));
     }
     unsafe { p2w_host_file_close(as_handle(recv)) };
-    p2w_release(a);
-    p2w_release(b);
-    p2w_release(c);
-    V_NONE
+    Ok(V_NONE)
 }
 
 /// Numeric-as-float view: int/bool widen to `f64`, a float yields its value,
@@ -1683,8 +1825,8 @@ pub extern "C" fn p2w_none() -> Value {
 
 /// Numeric binary op, trapping on non-numeric operands (heap types arrive with
 /// the next slice).
-fn numeric<F: Fn(i64, i64) -> i64>(a: Value, b: Value, f: F) -> Value {
-    match (num(a), num(b)) {
+fn numeric<F: Fn(i64, i64) -> i64>(a: Value, b: Value, f: F) -> R<Value> {
+    Ok(match (num(a), num(b)) {
         (Some(x), Some(y)) => {
             // Whole numbers are 32-bit. `make_int` wraps deliberately for
             // internal uses (hashes, indices), but PROGRAM-VISIBLE arithmetic
@@ -1693,12 +1835,12 @@ fn numeric<F: Fn(i64, i64) -> i64>(a: Value, b: Value, f: F) -> Value {
             // behaviour on every target.
             let r = f(x, y);
             if r > i32::MAX as i64 || r < i32::MIN as i64 {
-                trap(messages::INT_OVERFLOW.text);
+                return Err(raise(&messages::INT_OVERFLOW));
             }
             make_int(r)
         }
-        _ => trap_num2(a, b),
-    }
+        _ => return Err(raise_num2(a, b)),
+    })
 }
 
 /// Numeric op with int and float variants: if either operand is a float, both
@@ -1709,23 +1851,27 @@ fn arith<FI: Fn(i64, i64) -> i64, FF: Fn(f64, f64) -> f64>(
     b: Value,
     fi: FI,
     ff: FF,
-) -> Value {
-    if is_float(a) || is_float(b) {
+) -> R<Value> {
+    Ok(if is_float(a) || is_float(b) {
         match (fnum(a), fnum(b)) {
             (Some(x), Some(y)) => float_alloc(ff(x, y)),
-            _ => trap_num2(a, b),
+            _ => return Err(raise_num2(a, b)),
         }
     } else {
-        numeric(a, b, fi)
-    }
+        numeric(a, b, fi)?
+    })
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_add(a: Value, b: Value) -> Value {
+    or_zero(try_add(a, b))
+}
+
+fn try_add(a: Value, b: Value) -> R<Value> {
     demote(a);
     demote(b); // packed -> list (see demote)
     if is_obj(a) || is_obj(b) {
-        return unsafe { p2w_obj_op(OP_ADD, a, b) };
+        return call_obj_op(OP_ADD, a, b);
     }
     // String + string = concatenation; otherwise numeric.
     if is_heap(a) && obj_tag(a) == T_STR && is_heap(b) && obj_tag(b) == T_STR {
@@ -1741,7 +1887,7 @@ pub extern "C" fn p2w_add(a: Value, b: Value) -> Value {
         for i in 0..lb {
             wr_byte(p + 12 + la + i, str_byte(b, i));
         }
-        return p as Value;
+        return Ok(p as Value);
     }
     // List + list = a new concatenated list.
     if is_heap(a) && obj_tag(a) == T_LIST && is_heap(b) && obj_tag(b) == T_LIST {
@@ -1754,15 +1900,19 @@ pub extern "C" fn p2w_add(a: Value, b: Value) -> Value {
         for i in 0..coll_len(b as usize) {
             list_push(ro, owned(list_get(b as usize, i)));
         }
-        return r;
+        return Ok(r);
     }
     arith(a, b, |x, y| x + y, |x, y| x + y)
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_sub(a: Value, b: Value) -> Value {
+    or_zero(try_sub(a, b))
+}
+
+fn try_sub(a: Value, b: Value) -> R<Value> {
     if is_obj(a) || is_obj(b) {
-        return unsafe { p2w_obj_op(OP_SUB, a, b) };
+        return call_obj_op(OP_SUB, a, b);
     }
     if both_sets(a, b) {
         return set_difference(a as usize, b as usize); // set difference `a - b`
@@ -1772,10 +1922,14 @@ pub extern "C" fn p2w_sub(a: Value, b: Value) -> Value {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_mul(a: Value, b: Value) -> Value {
+    or_zero(try_mul(a, b))
+}
+
+fn try_mul(a: Value, b: Value) -> R<Value> {
     demote(a);
     demote(b); // packed -> list (see demote)
     if is_obj(a) || is_obj(b) {
-        return unsafe { p2w_obj_op(OP_MUL, a, b) };
+        return call_obj_op(OP_MUL, a, b);
     }
     // Sequence repetition `seq * int` / `int * seq` (str or list, either order).
     // Both operands are borrowed; we return a fresh owned copy.
@@ -1783,13 +1937,13 @@ pub extern "C" fn p2w_mul(a: Value, b: Value) -> Value {
         && is_heap(b)
         && matches!(obj_tag(b), T_STR | T_LIST)
     {
-        return seq_repeat(b, n);
+        return Ok(seq_repeat(b, n));
     }
     if let Some(n) = num(b)
         && is_heap(a)
         && matches!(obj_tag(a), T_STR | T_LIST)
     {
-        return seq_repeat(a, n);
+        return Ok(seq_repeat(a, n));
     }
     arith(a, b, |x, y| x * y, |x, y| x * y)
 }
@@ -1806,7 +1960,7 @@ fn seq_repeat(seq: Value, n: i64) -> Value {
             let total = len * n;
             let p = alloc(12 + total);
             if p == 0 {
-                trap("out of memory");
+                stop("out of memory");
             }
             wr(p, T_STR);
             wr(p + 4, 1);
@@ -1843,84 +1997,136 @@ fn seq_repeat(seq: Value, n: i64) -> Value {
 /// only in that our whole numbers are 32-bit; the failure is loud either way.
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_overflow() -> ! {
-    trap(messages::INT_OVERFLOW.text)
+    stop(messages::INT_OVERFLOW.text)
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn p2w_zero_div() -> ! {
-    trap(messages::ZERO_DIVISION.text)
+pub extern "C" fn p2w_zero_div() {
+    let _ = raise(&messages::ZERO_DIVISION);
 }
 
 /// `raise Class(message)`: stop with `Class: message`, or just `Class` when
 /// the message is empty, the last line of CPython's traceback for an
 /// uncaught raise. Both are strings: the compiler passes the class name, and
-/// the message is already str() of the argument (repr() for KeyError). With
-/// no `try` yet, a raise always ends the program.
+/// the message is already str() of the argument (repr() for KeyError).
 #[unsafe(no_mangle)]
-pub extern "C" fn p2w_raise(class: Value, message: Value) -> ! {
-    let (c, m) = (str_as_str(class), str_as_str(message));
-    if m.is_empty() {
-        trap_fmt(format_args!("{c}"))
+pub extern "C" fn p2w_raise(class: Value, message: Value) {
+    let msg = if str_len(message) == 0 {
+        &messages::RAISED_BARE
     } else {
-        trap_fmt(format_args!("{c}: {m}"))
-    }
+        &messages::RAISED
+    };
+    let _ = raise_named(
+        msg,
+        [("class", Fill::Text(class)), ("text", Fill::Text(message))],
+    );
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_div(a: Value, b: Value) -> Value {
+    or_zero(try_div(a, b))
+}
+
+fn try_div(a: Value, b: Value) -> R<Value> {
     if is_obj(a) || is_obj(b) {
-        return unsafe { p2w_obj_op(OP_TRUEDIV, a, b) };
+        return call_obj_op(OP_TRUEDIV, a, b);
     }
-    match (fnum(a), fnum(b)) {
+    Ok(match (fnum(a), fnum(b)) {
         (Some(x), Some(y)) => {
             if y == 0.0 {
-                trap(messages::ZERO_DIVISION.text);
+                return Err(raise(&messages::ZERO_DIVISION));
             }
             float_alloc(x / y)
         }
-        _ => trap_num2(a, b),
+        _ => return Err(raise_num2(a, b)),
+    })
+}
+
+/// `x` to the power `y`, or CPython's error: `no_answer` for a negative number
+/// to a fractional power, `pole` for zero to a negative one. (`**` and
+/// `math.pow` name those differently.)
+fn checked_pow(
+    x: f64,
+    y: f64,
+    no_answer: &'static messages::Msg,
+    pole: &'static messages::Msg,
+) -> R<f64> {
+    let r = crmath::cr_pow(x, y);
+    if r.is_nan() && !x.is_nan() && !y.is_nan() {
+        return Err(raise(no_answer));
     }
+    if r.is_infinite() && x.is_finite() && y.is_finite() {
+        return Err(raise(if x == 0.0 {
+            pole
+        } else {
+            &messages::MATH_RANGE
+        }));
+    }
+    Ok(r)
 }
 
 /// Power (`**`): `int ** non-negative int` stays an exact int; everything else
 /// (float operand, or negative exponent like `2 ** -1 == 0.5`) is float.
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_pow(a: Value, b: Value) -> Value {
+    or_zero(try_pow(a, b))
+}
+
+fn try_pow(a: Value, b: Value) -> R<Value> {
     if is_obj(a) || is_obj(b) {
-        return unsafe { p2w_obj_op(OP_POW, a, b) };
+        return call_obj_op(OP_POW, a, b);
     }
     if !is_float(a)
         && !is_float(b)
         && let (Some(base), Some(exp)) = (num(a), num(b))
         && exp >= 0
     {
+        // 0, 1 and -1 never grow, so they need no loop; any other base
+        // overflows within 31 steps.
+        let steps = if (-1..=1).contains(&base) && exp > 2 {
+            2 - (exp & 1)
+        } else {
+            exp
+        };
         let mut acc: i64 = 1;
-        for _ in 0..exp {
+        for _ in 0..steps {
             acc *= base;
+            if i32::try_from(acc).is_err() {
+                p2w_overflow();
+            }
         }
-        return make_int(acc);
+        return Ok(make_int(acc));
     }
-    match (fnum(a), fnum(b)) {
-        (Some(x), Some(y)) => float_alloc(crmath::cr_pow(x, y)),
-        _ => trap_num2(a, b),
-    }
+    Ok(match (fnum(a), fnum(b)) {
+        (Some(x), Some(y)) => float_alloc(checked_pow(
+            x,
+            y,
+            &messages::POW_COMPLEX,
+            &messages::ZERO_DIVISION,
+        )?),
+        _ => return Err(raise_num2(a, b)),
+    })
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_floordiv(a: Value, b: Value) -> Value {
+    or_zero(try_floordiv(a, b))
+}
+
+fn try_floordiv(a: Value, b: Value) -> R<Value> {
     if is_float(a) || is_float(b) {
-        return match (fnum(a), fnum(b)) {
+        return Ok(match (fnum(a), fnum(b)) {
             (Some(x), Some(y)) => {
                 if y == 0.0 {
-                    trap(messages::ZERO_DIVISION.text);
+                    return Err(raise(&messages::ZERO_DIVISION));
                 }
                 float_alloc(libm::floor(x / y))
             }
-            _ => trap_num2(a, b),
-        };
+            _ => return Err(raise_num2(a, b)),
+        });
     }
-    match (num(a), num(b)) {
-        (Some(_), Some(0)) => trap(messages::ZERO_DIVISION.text),
+    Ok(match (num(a), num(b)) {
+        (Some(_), Some(0)) => return Err(raise(&messages::ZERO_DIVISION)),
         (Some(x), Some(y)) => {
             // -2147483648 // -1 is the one quotient past the 32-bit range;
             // make_int would wrap it back to -2147483648.
@@ -1930,8 +2136,8 @@ pub extern "C" fn p2w_floordiv(a: Value, b: Value) -> Value {
             }
             make_int(q)
         }
-        _ => trap_num2(a, b),
-    }
+        _ => return Err(raise_num2(a, b)),
+    })
 }
 
 /// Python's `//` on ints: the quotient rounded DOWN (toward minus
@@ -1959,37 +2165,45 @@ fn floor_mod(x: i64, y: i64) -> i64 {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_mod(a: Value, b: Value) -> Value {
+    or_zero(try_mod(a, b))
+}
+
+fn try_mod(a: Value, b: Value) -> R<Value> {
     if is_float(a) || is_float(b) {
-        return match (fnum(a), fnum(b)) {
+        return Ok(match (fnum(a), fnum(b)) {
             (Some(x), Some(y)) => {
                 if y == 0.0 {
-                    trap(messages::ZERO_DIVISION.text);
+                    return Err(raise(&messages::ZERO_DIVISION));
                 }
                 // Python's `%` takes the divisor's sign: a - floor(a/b)*b.
                 float_alloc(x - libm::floor(x / y) * y)
             }
-            _ => trap_num2(a, b),
-        };
+            _ => return Err(raise_num2(a, b)),
+        });
     }
-    match (num(a), num(b)) {
-        (Some(_), Some(0)) => trap(messages::ZERO_DIVISION.text),
+    Ok(match (num(a), num(b)) {
+        (Some(_), Some(0)) => return Err(raise(&messages::ZERO_DIVISION)),
         (Some(x), Some(y)) => make_int(floor_mod(x, y)),
-        _ => trap_num2(a, b),
-    }
+        _ => return Err(raise_num2(a, b)),
+    })
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_neg(a: Value) -> Value {
+    or_zero(try_neg(a))
+}
+
+fn try_neg(a: Value) -> R<Value> {
     if is_obj(a) {
-        return unsafe { p2w_obj_op(OP_NEG, a, V_NONE) };
+        return call_obj_op(OP_NEG, a, V_NONE);
     }
     if is_float(a) {
-        return float_alloc(-as_f64(a));
+        return Ok(float_alloc(-as_f64(a)));
     }
-    match num(a) {
+    Ok(match num(a) {
         Some(x) => make_int(-x),
-        None => trap_msg(&messages::TYPE_EXPECTED_NUMBER, type_label(a)),
-    }
+        None => return Err(raise_type(&messages::TYPE_EXPECTED_NUMBER, type_label(a))),
+    })
 }
 
 fn compare<FI: Fn(i64, i64) -> bool, FF: Fn(f64, f64) -> bool>(
@@ -1997,137 +2211,207 @@ fn compare<FI: Fn(i64, i64) -> bool, FF: Fn(f64, f64) -> bool>(
     b: Value,
     fi: FI,
     ff: FF,
-) -> Value {
+) -> R<Value> {
     if is_float(a) || is_float(b) {
-        return match (fnum(a), fnum(b)) {
+        return Ok(match (fnum(a), fnum(b)) {
             (Some(x), Some(y)) => make_bool(ff(x, y)),
-            _ => trap_num2(a, b),
-        };
+            _ => return Err(raise_num2(a, b)),
+        });
     }
-    match (num(a), num(b)) {
+    Ok(match (num(a), num(b)) {
         (Some(x), Some(y)) => make_bool(fi(x, y)),
-        _ => trap_num2(a, b),
-    }
+        _ => return Err(raise_num2(a, b)),
+    })
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_lt(a: Value, b: Value) -> Value {
+    or_zero(try_lt(a, b))
+}
+
+fn try_lt(a: Value, b: Value) -> R<Value> {
     if is_obj(a) || is_obj(b) {
-        return unsafe { p2w_obj_op(OP_LT, a, b) };
+        return call_obj_op(OP_LT, a, b);
+    }
+    if same_seq(a, b) {
+        return Ok(make_bool(seq_cmp(a, b, 2)?));
+    }
+    if both_sets(a, b) {
+        let (x, y) = (a as usize, b as usize);
+        return Ok(make_bool(set_subset(x, y)? && coll_len(x) < coll_len(y)));
     }
     if both_strs(a, b) {
-        return make_bool(str_lt(a, b));
+        return Ok(make_bool(str_lt(a, b)));
     }
     compare(a, b, |x, y| x < y, |x, y| x < y)
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_le(a: Value, b: Value) -> Value {
+    or_zero(try_le(a, b))
+}
+
+fn try_le(a: Value, b: Value) -> R<Value> {
     if is_obj(a) || is_obj(b) {
-        return unsafe { p2w_obj_op(OP_LE, a, b) };
+        return call_obj_op(OP_LE, a, b);
+    }
+    if same_seq(a, b) {
+        return Ok(make_bool(seq_cmp(a, b, 3)?));
+    }
+    if both_sets(a, b) {
+        let (x, y) = (a as usize, b as usize);
+        return Ok(make_bool(set_subset(x, y)?));
     }
     if both_strs(a, b) {
-        return make_bool(!str_lt(b, a));
+        return Ok(make_bool(!str_lt(b, a)));
     }
     compare(a, b, |x, y| x <= y, |x, y| x <= y)
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_gt(a: Value, b: Value) -> Value {
+    or_zero(try_gt(a, b))
+}
+
+fn try_gt(a: Value, b: Value) -> R<Value> {
     if is_obj(a) || is_obj(b) {
-        return unsafe { p2w_obj_op(OP_GT, a, b) };
+        return call_obj_op(OP_GT, a, b);
+    }
+    if same_seq(a, b) {
+        return Ok(make_bool(seq_cmp(a, b, 4)?));
+    }
+    if both_sets(a, b) {
+        let (x, y) = (a as usize, b as usize);
+        return Ok(make_bool(set_subset(y, x)? && coll_len(y) < coll_len(x)));
     }
     if both_strs(a, b) {
-        return make_bool(str_lt(b, a));
+        return Ok(make_bool(str_lt(b, a)));
     }
     compare(a, b, |x, y| x > y, |x, y| x > y)
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_ge(a: Value, b: Value) -> Value {
+    or_zero(try_ge(a, b))
+}
+
+fn try_ge(a: Value, b: Value) -> R<Value> {
     if is_obj(a) || is_obj(b) {
-        return unsafe { p2w_obj_op(OP_GE, a, b) };
+        return call_obj_op(OP_GE, a, b);
+    }
+    if same_seq(a, b) {
+        return Ok(make_bool(seq_cmp(a, b, 5)?));
+    }
+    if both_sets(a, b) {
+        let (x, y) = (a as usize, b as usize);
+        return Ok(make_bool(set_subset(y, x)?));
     }
     if both_strs(a, b) {
-        return make_bool(!str_lt(a, b));
+        return Ok(make_bool(!str_lt(a, b)));
     }
     compare(a, b, |x, y| x >= y, |x, y| x >= y)
 }
 
 /// `a == b` as a value: an instance's __eq__ answers with whatever it
-/// returns (NumPy's is an array), as in CPython. `in` and dict keys only
-/// need its truth (`value_eq`).
+/// returns (NumPy's is an array), as in CPython. `in`, dict keys and the
+/// items of two containers being compared only need its truth, and skip
+/// the question for the very same object (`value_eq`).
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_eq(a: Value, b: Value) -> Value {
+    or_zero(try_eq(a, b))
+}
+
+fn try_eq(a: Value, b: Value) -> R<Value> {
     if is_obj(a) || is_obj(b) {
-        return unsafe { p2w_obj_op(OP_EQ, a, b) };
+        return call_obj_op(OP_EQ, a, b);
     }
-    make_bool(value_eq(a, b))
+    Ok(make_bool(value_eq(a, b)?))
 }
 /// `a != b`: __ne__ (direct, then reflected), else `not (a == b)` — the
 /// generated dispatch's fallback, CPython's default.
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_ne(a: Value, b: Value) -> Value {
-    if is_obj(a) || is_obj(b) {
-        return unsafe { p2w_obj_op(OP_NE, a, b) };
-    }
-    make_bool(!value_eq(a, b))
+    or_zero(try_ne(a, b))
 }
 
-fn value_eq(a: Value, b: Value) -> bool {
+fn try_ne(a: Value, b: Value) -> R<Value> {
+    if is_obj(a) || is_obj(b) {
+        return call_obj_op(OP_NE, a, b);
+    }
+    Ok(make_bool(!value_eq(a, b)?))
+}
+
+fn value_eq(a: Value, b: Value) -> R<bool> {
     demote(a);
     demote(b); // packed -> list (see demote)
     // Instances dispatch through the generated __eq__ logic (direct, then
-    // reflected, then identity) — this single hook covers `==`, `!=`, `in`,
-    // and dict-key lookups at once. The generated identity fallback compares
+    // reflected, then identity) — this single hook covers `in`, dict-key
+    // lookups and items inside `==` at once (`==` on two instances
+    // themselves never comes here: see try_eq). The generated identity fallback compares
     // raw values (never calls back here), so this can't recurse.
     if is_obj(a) || is_obj(b) {
-        let r = unsafe { p2w_obj_op(OP_EQ, a, b) };
+        if a == b {
+            return Ok(true); // the very same object: CPython doesn't ask
+        }
+        let r = call_obj_op(OP_EQ, a, b)?;
         let t = p2w_truthy(r);
         p2w_release(r);
-        return t;
+        return Ok(t);
     }
     if (is_float(a) || is_float(b))
         && let (Some(x), Some(y)) = (fnum(a), fnum(b))
     {
-        return x == y; // numeric cross-type: 1 == 1.0
+        return Ok(x == y); // numeric cross-type: 1 == 1.0
     }
     if let (Some(x), Some(y)) = (num(a), num(b)) {
-        return x == y; // int/bool compare numerically (True == 1)
+        return Ok(x == y); // int/bool compare numerically (True == 1)
     }
     if is_heap(a) && is_heap(b) && obj_tag(a) == obj_tag(b) {
         let (oa, ob) = (a as usize, b as usize);
         match obj_tag(a) {
             T_STR => {
                 let n = coll_len(oa);
-                return n == coll_len(ob) && (0..n).all(|i| str_byte(a, i) == str_byte(b, i));
+                return Ok(n == coll_len(ob) && (0..n).all(|i| str_byte(a, i) == str_byte(b, i)));
             }
             // Tuples compare elementwise like lists; the tag guard above already
             // makes a tuple != a list with the same elements.
             T_LIST | T_TUPLE => {
                 let n = coll_len(oa);
-                return n == coll_len(ob)
-                    && (0..n).all(|i| value_eq(list_get(oa, i), list_get(ob, i)));
+                return Ok(
+                    n == coll_len(ob) && all(n, |i| value_eq(list_get(oa, i), list_get(ob, i)))?
+                );
             }
             T_DICT => {
                 let n = coll_len(oa);
                 if n != coll_len(ob) {
-                    return false;
+                    return Ok(false);
                 }
-                return (0..n).all(|i| {
-                    let k = dict_key(oa, i);
-                    match dict_find(ob, k) {
-                        Some(j) => value_eq(dict_val(oa, i), dict_val(ob, j)),
-                        None => false,
-                    }
+                return all(n, |i| match dict_find(ob, dict_key(oa, i))? {
+                    Some(j) => value_eq(dict_val(oa, i), dict_val(ob, j)),
+                    None => Ok(false),
                 });
             }
             T_SET => {
                 // Order-independent: same size and every element of `a` is in `b`.
                 let n = coll_len(oa);
-                return n == coll_len(ob) && (0..n).all(|i| coll_contains(ob, list_get(oa, i)));
+                return Ok(n == coll_len(ob) && all(n, |i| coll_contains(ob, list_get(oa, i)))?);
             }
             _ => {}
         }
     }
-    a == b // None == None; identical specials/heap identity
+    Ok(a == b) // None == None; identical specials/heap identity
+}
+
+/// The first `i` below `n` that `test` accepts. An error in it ends the search.
+fn find_first(n: usize, mut test: impl FnMut(usize) -> R<bool>) -> R<Option<usize>> {
+    for i in 0..n {
+        if test(i)? {
+            return Ok(Some(i));
+        }
+    }
+    Ok(None)
+}
+
+/// Does `test` accept every `i` below `n`?
+fn all(n: usize, mut test: impl FnMut(usize) -> R<bool>) -> R<bool> {
+    Ok(find_first(n, |i| Ok(!test(i)?))?.is_none())
 }
 
 #[unsafe(no_mangle)]
@@ -2139,8 +2423,8 @@ pub extern "C" fn p2w_truthy(v: Value) -> bool {
     if is_float(v) {
         return as_f64(v) != 0.0; // 0.0 and -0.0 are falsy
     }
-    if is_heap(v) && matches!(obj_tag(v), T_STR | T_LIST | T_DICT | T_TUPLE) {
-        return coll_len(v as usize) != 0; // empty string/list/dict/tuple is falsy
+    if is_heap(v) && matches!(obj_tag(v), T_STR | T_LIST | T_DICT | T_TUPLE | T_SET) {
+        return coll_len(v as usize) != 0; // empty string/list/dict/tuple/set is falsy
     }
     v != V_NONE // None is falsy; other heap values are truthy
 }
@@ -2201,7 +2485,7 @@ fn free_object(o: usize) {
     // A container owns one reference to each child, so releasing it releases the
     // children (ownership model: insert transfers the value's ref in; free
     // releases it). This is the cascading free the RTOS note wants to bound.
-    match rd(o) {
+    match rd(o) & TAG_KIND {
         T_LIST | T_SET | T_TUPLE => {
             for i in 0..coll_len(o) {
                 p2w_release(list_get(o, i));
@@ -2323,7 +2607,7 @@ fn set_len(o: usize, n: usize) {
 fn coll_new(tag: u32) -> Value {
     let o = alloc(20);
     if o == 0 {
-        trap("out of memory");
+        stop("out of memory");
     }
     wr(o, tag);
     wr(o + 4, 1); // refcount
@@ -2347,7 +2631,7 @@ fn ensure_cap(o: usize, need: usize, used: usize, slot_bytes: usize) {
     }
     let new_data = alloc(new_cap * slot_bytes);
     if new_data == 0 {
-        trap("out of memory");
+        stop("out of memory");
     }
     let old_data = coll_data(o);
     for i in 0..(used * slot_bytes / 4) {
@@ -2379,23 +2663,68 @@ fn dict_key(o: usize, i: usize) -> Value {
 fn dict_val(o: usize, i: usize) -> Value {
     rd(coll_data(o) + i * 8 + 4) as Value
 }
-fn dict_find(o: usize, key: Value) -> Option<usize> {
-    (0..coll_len(o)).find(|&i| value_eq(dict_key(o, i), key))
+/// A dict key or set member can't be something that changes: a list, dict or
+/// set, or a tuple holding one. Looking for one is the same TypeError, except
+/// a set in a set (`finding_in_set`), which CPython allows. An instance is
+/// asked for its `__hash__` when its class has one: a class with `__eq__` and
+/// no `__hash__` of its own was given one that raises (src/hashing.rs).
+fn must_hash(v: Value, finding_in_set: bool) -> R<()> {
+    if !is_heap(v) {
+        return Ok(());
+    }
+    match obj_tag(v) {
+        T_OBJECT => {
+            let _hash = Held(call_obj_op(OP_HASH, v, V_NONE)?);
+        }
+        T_SET if finding_in_set || is_frozen(v) => {}
+        T_LIST | T_DICT | T_SET | T_IARRAY | T_FARRAY => {
+            return Err(raise_type(&messages::TYPE_UNHASHABLE, type_label(v)));
+        }
+        T_TUPLE => {
+            for i in 0..coll_len(v as usize) {
+                must_hash(list_get(v as usize, i), false)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
 }
-fn dict_set(o: usize, key: Value, val: Value) {
+
+fn dict_find(o: usize, key: Value) -> R<Option<usize>> {
+    must_hash(key, false)?;
+    find_first(coll_len(o), |i| value_eq(dict_key(o, i), key))
+}
+/// Remove pair `i`, handing its value to the caller.
+fn dict_take(o: usize, i: usize) -> Value {
+    p2w_release(dict_key(o, i)); // drop the stored key
+    let v = dict_val(o, i);
+    let len = coll_len(o);
+    // shift the tail pairs (8 bytes each) down by one, then shrink.
+    for j in i..(len - 1) {
+        let src = coll_data(o) + (j + 1) * 8;
+        let dst = coll_data(o) + j * 8;
+        wr(dst, rd(src));
+        wr(dst + 4, rd(src + 4));
+    }
+    set_len(o, len - 1);
+    v
+}
+
+fn dict_set(o: usize, key: Value, val: Value) -> R<()> {
     // Ownership: the new key/value arrive owned (transferred in). On update we
     // keep the existing key, so release the old value and the redundant new key.
-    if let Some(i) = dict_find(o, key) {
+    let (key, val) = (Held(key), Held(val));
+    if let Some(i) = dict_find(o, key.0)? {
         p2w_release(dict_val(o, i));
-        wr(coll_data(o) + i * 8 + 4, val as u32);
-        p2w_release(key);
-        return;
+        wr(coll_data(o) + i * 8 + 4, val.give() as u32);
+        return Ok(());
     }
     let len = coll_len(o);
     ensure_cap(o, len + 1, len, 8); // 8 bytes/pair
-    wr(coll_data(o) + len * 8, key as u32);
-    wr(coll_data(o) + len * 8 + 4, val as u32);
+    wr(coll_data(o) + len * 8, key.give() as u32);
+    wr(coll_data(o) + len * 8 + 4, val.give() as u32);
     set_len(o, len + 1);
+    Ok(())
 }
 
 /// Normalize an index (negative-from-end) and bounds-check, or trap. `seq`
@@ -2403,25 +2732,34 @@ fn dict_set(o: usize, key: Value, val: Value) {
 /// WASM raiser's split.
 /// A list or tuple index must be a whole number: `a[0, 1]` on a list of
 /// lists is one tuple index, and CPython says so in these words.
-fn index_must_be_int(target: Value, index: Value) {
+fn index_must_be_int(target: Value, index: Value) -> R<()> {
     if num(index).is_none() {
-        trap_named(
+        return Err(raise_named(
             &messages::TYPE_INDEX_NOT_INT,
-            &[("seq", type_label(target)), ("type", type_label(index))],
-        );
+            [
+                ("seq", Fill::Word(type_label(target))),
+                ("type", Fill::Word(type_label(index))),
+            ],
+        ));
     }
+    Ok(())
 }
 
-fn norm_index(index: Value, n: i64, seq: &str) -> i64 {
+fn norm_index(index: Value, n: i64, seq: &'static str) -> R<i64> {
     let i = match num(index) {
         Some(i) => i,
-        None => trap_msg(&messages::TYPE_EXPECTED_NUMBER, type_label(index)),
+        None => {
+            return Err(raise_type(
+                &messages::TYPE_EXPECTED_NUMBER,
+                type_label(index),
+            ));
+        }
     };
     let r = if i < 0 { i + n } else { i };
     if r < 0 || r >= n {
-        trap_msg(&messages::INDEX_OUT_OF_RANGE, seq);
+        return Err(raise_type(&messages::INDEX_OUT_OF_RANGE, seq));
     }
-    r
+    Ok(r)
 }
 
 /// `a, b = v` — the element count must match the targets exactly (CPython's
@@ -2429,29 +2767,38 @@ fn norm_index(index: Value, n: i64, seq: &str) -> i64 {
 /// before any target is bound, so a mismatch never half-assigns.
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_unpack_check(v: Value, n: i32) {
+    let _ = try_unpack_check(v, n);
+}
+
+fn try_unpack_check(v: Value, n: i32) -> R<()> {
     demote(v); // packed -> list (see demote)
     if !(is_heap(v) && matches!(obj_tag(v), T_STR | T_LIST | T_DICT | T_SET | T_TUPLE)) {
-        trap_msg(&messages::TYPE_NO_LEN, type_label(v));
+        return Err(raise_type(&messages::TYPE_NO_LEN, type_label(v)));
     }
     if container_len(v) != n as usize {
-        trap(messages::VALUE_UNPACK_COUNT.text);
+        return Err(raise(&messages::VALUE_UNPACK_COUNT));
     }
+    Ok(())
 }
 
 /// `len(v)` for any collection (string/list/dict all store len at +8).
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_len(v: Value) -> Value {
+    or_zero(try_len(v))
+}
+
+fn try_len(v: Value) -> R<Value> {
     if is_obj(v) {
-        let r = unsafe { p2w_obj_op(OP_LEN, v, V_NONE) };
-        if num(r).is_none() {
-            trap("__len__ must return an int");
+        let r = Held(call_obj_op(OP_LEN, v, V_NONE)?);
+        if num(r.0).is_none() {
+            return Err(raise_type(&messages::TYPE_NOT_AN_INTEGER, type_label(r.0)));
         }
-        return r;
+        return Ok(r.give());
     }
     // len(str) is CODE POINTS (CPython's meaning) — the byte length stays
     // internal. Everything else reports its stored element count.
     if is_heap(v) && obj_tag(v) == T_STR {
-        return make_int(str_cp_len(v) as i64);
+        return Ok(make_int(str_cp_len(v) as i64));
     }
     if is_heap(v)
         && matches!(
@@ -2459,75 +2806,102 @@ pub extern "C" fn p2w_len(v: Value) -> Value {
             T_LIST | T_DICT | T_IARRAY | T_FARRAY | T_SET | T_TUPLE
         )
     {
-        return make_int(coll_len(v as usize) as i64);
+        return Ok(make_int(coll_len(v as usize) as i64));
     }
-    trap_msg(&messages::TYPE_NO_LEN, type_label(v))
+    Err(raise_type(&messages::TYPE_NO_LEN, type_label(v)))
 }
 
 /// `target[index]` — string char, list element, or dict value.
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_index(target: Value, index: Value) -> Value {
+    or_zero(try_index(target, index))
+}
+
+fn try_index(target: Value, index: Value) -> R<Value> {
     if is_obj(target) {
-        return unsafe { p2w_obj_op(OP_GETITEM, target, index) };
+        return call_obj_op(OP_GETITEM, target, index);
     }
     if !is_heap(target) {
-        trap_msg(&messages::TYPE_NOT_SUBSCRIPTABLE, type_label(target));
+        return Err(raise_type(
+            &messages::TYPE_NOT_SUBSCRIPTABLE,
+            type_label(target),
+        ));
     }
     let o = target as usize;
-    match obj_tag(target) {
+    Ok(match obj_tag(target) {
         T_STR => {
             // Index by CODE POINT, like CPython — a byte index handed back
             // broken pieces of any multi-byte character ('héllo'[1] was
             // the first byte of é, mojibake).
-            let i = norm_index(index, str_cp_len(target) as i64, "string");
+            let i = norm_index(index, str_cp_len(target) as i64, "string")?;
             str_cp_at(target, i as usize)
         }
         T_LIST | T_TUPLE => {
-            index_must_be_int(target, index);
-            let i = norm_index(index, coll_len(o) as i64, "list");
+            index_must_be_int(target, index)?;
+            let i = norm_index(index, coll_len(o) as i64, "list")?;
             owned(list_get(o, i as usize)) // hand the caller an owned ref
         }
         // Packed arrays (list[int]/list[float]) hold RAW scalars — box the
         // element into a value on read, mirroring the list arm.
         T_IARRAY => {
-            let i = norm_index(index, coll_len(o) as i64, "list");
+            let i = norm_index(index, coll_len(o) as i64, "list")?;
             make_int(list_get(o, i as usize) as i32 as i64)
         }
         T_FARRAY => {
-            let i = norm_index(index, coll_len(o) as i64, "list");
+            let i = norm_index(index, coll_len(o) as i64, "list")?;
             float_alloc(farray_get(o, i as usize))
         }
-        T_DICT => match dict_find(o, index) {
+        T_DICT => match dict_find(o, index)? {
             Some(i) => owned(dict_val(o, i)),
-            None => trap_key(index),
+            None => return Err(raise_key(index)),
         },
-        _ => trap_msg(&messages::TYPE_NOT_SUBSCRIPTABLE, type_label(target)),
-    }
+        _ => {
+            return Err(raise_type(
+                &messages::TYPE_NOT_SUBSCRIPTABLE,
+                type_label(target),
+            ));
+        }
+    })
 }
 
 /// `target[index] = value` — list element or dict entry.
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_setindex(target: Value, index: Value, value: Value) {
+    let _ = try_setindex(target, index, value);
+}
+
+fn try_setindex(target: Value, index: Value, value: Value) -> R<()> {
     demote(target); // packed -> list (see demote)
     // An instance: its class's __setitem__ (key and value pass to it).
-    if is_obj(target) && unsafe { p2w_obj_setitem(target, index, value) } != 0 {
-        return;
+    if is_obj(target) && call_obj_setitem(target, index, value)? != 0 {
+        return Ok(());
     }
+    // The index and the value are ours from here.
+    let (held_index, value) = (Held(index), Held(value));
     if !is_heap(target) {
-        trap_msg(&messages::TYPE_NO_ITEM_ASSIGN, type_label(target));
+        return Err(raise_type(
+            &messages::TYPE_NO_ITEM_ASSIGN,
+            type_label(target),
+        ));
     }
     let o = target as usize;
     match obj_tag(target) {
         T_LIST => {
-            index_must_be_int(target, index);
-            let i = norm_index(index, coll_len(o) as i64, "list");
+            index_must_be_int(target, index)?;
+            let i = norm_index(index, coll_len(o) as i64, "list")?;
             p2w_release(list_get(o, i as usize)); // release the replaced element
-            list_set_at(o, i as usize, value); // new value transferred in
+            list_set_at(o, i as usize, value.give()); // new value transferred in
         }
-        T_DICT => dict_set(o, index, value),
-        T_TUPLE => trap_msg(&messages::TYPE_NO_ITEM_ASSIGN, "tuple"),
-        _ => trap_msg(&messages::TYPE_NO_ITEM_ASSIGN, type_label(target)),
+        T_DICT => dict_set(o, held_index.give(), value.give())?,
+        T_TUPLE => return Err(raise_type(&messages::TYPE_NO_ITEM_ASSIGN, "tuple")),
+        _ => {
+            return Err(raise_type(
+                &messages::TYPE_NO_ITEM_ASSIGN,
+                type_label(target),
+            ));
+        }
     }
+    Ok(())
 }
 
 #[unsafe(no_mangle)]
@@ -2545,43 +2919,85 @@ pub extern "C" fn p2w_tuple_new() -> Value {
 /// arrive owned from `element_at`, so no extra retain.
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_list_of(iterable: Value) -> Value {
-    seq_of(iterable, T_LIST, "list() needs an iterable")
+    or_zero(try_list_of(iterable))
+}
+
+fn try_list_of(iterable: Value) -> R<Value> {
+    seq_of(iterable, T_LIST)
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_tuple_of(iterable: Value) -> Value {
-    seq_of(iterable, T_TUPLE, "tuple() needs an iterable")
+    or_zero(try_tuple_of(iterable))
 }
 
-fn seq_of(iterable: Value, tag: u32, err: &str) -> Value {
+fn try_tuple_of(iterable: Value) -> R<Value> {
+    seq_of(iterable, T_TUPLE)
+}
+
+fn seq_of(iterable: Value, tag: u32) -> R<Value> {
     demote(iterable); // packed -> list (see demote)
     if !(is_heap(iterable)
         && matches!(obj_tag(iterable), T_STR | T_LIST | T_DICT | T_SET | T_TUPLE))
     {
-        trap(err);
+        return Err(raise_type(
+            &messages::TYPE_OBJ_NOT_ITERABLE,
+            type_label(iterable),
+        ));
     }
-    let r = coll_new(tag);
+    let r = Held(coll_new(tag));
     for i in 0..container_len(iterable) {
-        list_push(r as usize, element_at(iterable, i));
+        list_push(r.0 as usize, element_at(iterable, i)?);
     }
-    r
+    Ok(r.give())
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_list_append(list: Value, v: Value) -> Value {
-    demote(list); // packed -> list (see demote)
-    if !(is_heap(list) && obj_tag(list) == T_LIST) {
-        trap_msg(&messages::ATTR_NO_APPEND, type_label(list));
-    }
-    list_push(list as usize, v);
-    V_NONE
+    or_zero(try_list_append(list, v))
 }
 
-/// The generated method dispatchers' dead-end: a receiver with no matching
-/// method at this arity (and no container fallback). A friendly trap.
+fn try_list_append(list: Value, v: Value) -> R<Value> {
+    demote(list); // packed -> list (see demote)
+    let v = Held(v);
+    if !(is_heap(list) && obj_tag(list) == T_LIST) {
+        return Err(raise_type(&messages::ATTR_NO_APPEND, type_label(list)));
+    }
+    list_push(list as usize, v.give());
+    Ok(V_NONE)
+}
+
+/// No method `name` on this value: the end of every method lookup.
+///
+/// # Safety
+/// `name` must point to `name_len` valid bytes.
 #[unsafe(no_mangle)]
-pub extern "C" fn p2w_no_such_method() -> Value {
-    trap("this value has no method with that name (or the argument count is wrong)");
+pub unsafe extern "C" fn p2w_no_such_method(recv: Value, name: *const u8, name_len: i32) -> Value {
+    or_zero(unsafe { try_no_such_method(recv, name, name_len) })
+}
+
+unsafe fn try_no_such_method(recv: Value, name: *const u8, name_len: i32) -> R<Value> {
+    let name = unsafe { core::slice::from_raw_parts(name, name_len as usize) };
+    Err(raise_named(
+        &messages::ATTR_MISSING,
+        [
+            ("type", Fill::Word(type_label(recv))),
+            (
+                "name",
+                Fill::Word(core::str::from_utf8(name).unwrap_or("?")),
+            ),
+        ],
+    ))
+}
+
+/// The object's class has the method, but not for this many arguments.
+#[unsafe(no_mangle)]
+pub extern "C" fn p2w_method_arity() -> Value {
+    or_zero(try_method_arity())
+}
+
+fn try_method_arity() -> R<Value> {
+    Err(raise(&messages::TYPE_METHOD_ARITY))
 }
 
 /// The generated operator-dunder dispatcher's dead-end: an operator applied
@@ -2591,35 +3007,55 @@ pub extern "C" fn p2w_no_such_method() -> Value {
 /// no built-in type defines `@`.
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_matmul(a: Value, b: Value) -> Value {
+    or_zero(try_matmul(a, b))
+}
+
+fn try_matmul(a: Value, b: Value) -> R<Value> {
     if is_obj(a) || is_obj(b) {
-        return unsafe { p2w_obj_op(OP_MATMUL, a, b) };
+        return call_obj_op(OP_MATMUL, a, b);
     }
-    p2w_matmul_unsupported(a, b)
+    try_matmul_unsupported(a, b)
 }
 
 /// CPython's TypeError for an `@` neither operand supports.
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_matmul_unsupported(a: Value, b: Value) -> Value {
-    trap_named(
-        &messages::TYPE_UNSUPPORTED_OPERAND,
-        &[
-            ("op", "@"),
-            ("left", type_label(a)),
-            ("right", type_label(b)),
+    or_zero(try_matmul_unsupported(a, b))
+}
+
+fn try_matmul_unsupported(a: Value, b: Value) -> R<Value> {
+    Err(raise_matmul(a, b))
+}
+
+fn raise_matmul(a: Value, b: Value) -> Raised {
+    raise_error(Error {
+        msg: &messages::TYPE_UNSUPPORTED_OPERAND,
+        fills: [
+            ("op", Fill::Word("@")),
+            ("left", Fill::Word(type_label(a))),
+            ("right", Fill::Word(type_label(b))),
         ],
-    )
+    })
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_unsupported_numeric(a: Value, b: Value) -> Value {
+    or_zero(try_unsupported_numeric(a, b))
+}
+
+fn try_unsupported_numeric(a: Value, b: Value) -> R<Value> {
     // An arithmetic operator neither operand's class handles: blame the
     // first operand that isn't a number, as the WASM helpers do.
-    trap_num2(a, b)
+    Err(raise_num2(a, b))
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_unsupported_operand() -> Value {
-    trap("these two values can't be combined with this operator");
+    or_zero(try_unsupported_operand())
+}
+
+fn try_unsupported_operand() -> R<Value> {
+    Err(raise(&messages::TYPE_OPERANDS))
 }
 
 /// Whether `v` is a class instance — operator sites hand those to the
@@ -2645,6 +3081,7 @@ const OP_NEG: i32 = 11;
 const OP_MATMUL: i32 = 12;
 const OP_NE: i32 = 13;
 const OP_POW: i32 = 14;
+const OP_HASH: i32 = 15;
 
 /// A fresh instance of class `class_id` with `slots` value slots and
 /// `floats` float fields, all unset. Layout:
@@ -2689,31 +3126,31 @@ fn wr_f64(off: usize, x: f64) {
 }
 
 /// `obj`'s value-slot count and float-field count; traps on a non-object.
-fn obj_counts(obj: Value) -> (usize, usize) {
+fn obj_counts(obj: Value) -> R<(usize, usize)> {
     if !(is_heap(obj) && obj_tag(obj) == T_OBJECT) {
-        trap_msg(&messages::ATTR_NOT_OBJECT, type_label(obj));
+        return Err(raise_type(&messages::ATTR_NOT_OBJECT, type_label(obj)));
     }
     let w = rd(obj as usize + 12);
-    ((w & 0xffff) as usize, (w >> 16) as usize)
+    Ok(((w & 0xffff) as usize, (w >> 16) as usize))
 }
 
 /// The address of `obj`'s slot `idx`, trapping on a non-object or an index
 /// past its slots (a compiler bug, never a student's).
-fn slot_addr(obj: Value, idx: i32) -> usize {
-    let (n, _) = obj_counts(obj);
+fn slot_addr(obj: Value, idx: i32) -> R<usize> {
+    let (n, _) = obj_counts(obj)?;
     if idx < 0 || idx as usize >= n {
-        trap_msg(&messages::ATTR_SLOT_RANGE, "");
+        return Err(raise_type(&messages::ATTR_SLOT_RANGE, ""));
     }
-    obj as usize + 16 + 4 * idx as usize
+    Ok(obj as usize + 16 + 4 * idx as usize)
 }
 
 /// The address of `obj`'s float field `f`, past its value slots.
-fn fslot_addr(obj: Value, f: i32) -> usize {
-    let (n, nf) = obj_counts(obj);
+fn fslot_addr(obj: Value, f: i32) -> R<usize> {
+    let (n, nf) = obj_counts(obj)?;
     if f < 0 || f as usize >= nf {
-        trap_msg(&messages::ATTR_SLOT_RANGE, "");
+        return Err(raise_type(&messages::ATTR_SLOT_RANGE, ""));
     }
-    obj as usize + 16 + 4 * n + 8 * f as usize
+    Ok(obj as usize + 16 + 4 * n + 8 * f as usize)
 }
 
 /// `self.x` where `x` is a float field whose index the compiler knows: the
@@ -2721,36 +3158,54 @@ fn fslot_addr(obj: Value, f: i32) -> usize {
 /// CPython's AttributeError.
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_fslot_get(obj: Value, f: i32) -> f64 {
-    let x = rd_f64(fslot_addr(obj, f));
+    try_fslot_get(obj, f).unwrap_or(0.0)
+}
+
+fn try_fslot_get(obj: Value, f: i32) -> R<f64> {
+    let x = rd_f64(fslot_addr(obj, f)?);
     if x.to_bits() == UNSET_F64 {
-        trap_msg(&messages::ATTR_NOT_FOUND, "");
+        return Err(raise_type(&messages::ATTR_NOT_FOUND, ""));
     }
-    x
+    Ok(x)
 }
 
 /// `self.x = value` for a float field whose index the compiler knows.
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_fslot_set(obj: Value, f: i32, x: f64) {
-    wr_f64(fslot_addr(obj, f), x);
+    let _ = try_fslot_set(obj, f, x);
+}
+
+fn try_fslot_set(obj: Value, f: i32, x: f64) -> R<()> {
+    wr_f64(fslot_addr(obj, f)?, x);
+    Ok(())
 }
 
 /// `obj.x` for a float field when the object's class isn't known at compile
 /// time: the raw float. An object without that field is an AttributeError.
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_getattr_f(obj: Value, attr_id: i32) -> f64 {
-    match slot_of(obj, attr_id) {
-        idx if idx <= -2 => p2w_fslot_get(obj, -(idx + 2)),
-        _ => trap_msg(&messages::ATTR_NOT_FOUND, ""),
-    }
+    try_getattr_f(obj, attr_id).unwrap_or(0.0)
+}
+
+fn try_getattr_f(obj: Value, attr_id: i32) -> R<f64> {
+    Ok(match slot_of(obj, attr_id)? {
+        idx if idx <= -2 => try_fslot_get(obj, -(idx + 2))?,
+        _ => return Err(raise_type(&messages::ATTR_NOT_FOUND, "")),
+    })
 }
 
 /// `obj.x = value` for a float field when the object's class isn't known.
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_setattr_f(obj: Value, attr_id: i32, x: f64) {
-    match slot_of(obj, attr_id) {
-        idx if idx <= -2 => p2w_fslot_set(obj, -(idx + 2), x),
-        _ => trap_msg(&messages::ATTR_NO_SLOT, ""),
+    let _ = try_setattr_f(obj, attr_id, x);
+}
+
+fn try_setattr_f(obj: Value, attr_id: i32, x: f64) -> R<()> {
+    match slot_of(obj, attr_id)? {
+        idx if idx <= -2 => try_fslot_set(obj, -(idx + 2), x)?,
+        _ => return Err(raise_type(&messages::ATTR_NO_SLOT, "")),
     }
+    Ok(())
 }
 
 /// `self.x` where the compiler knows x's slot: the value, owned (+1), or 0
@@ -2759,37 +3214,48 @@ pub extern "C" fn p2w_setattr_f(obj: Value, attr_id: i32, x: f64) {
 /// variable, so the caller falls back to `p2w_getattr`, which knows.
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_slot_peek(obj: Value, idx: i32) -> Value {
-    let v = rd(slot_addr(obj, idx)) as Value;
-    if v == 0 { 0 } else { owned(v) }
+    or_zero(try_slot_peek(obj, idx))
+}
+
+fn try_slot_peek(obj: Value, idx: i32) -> R<Value> {
+    let v = rd(slot_addr(obj, idx)?) as Value;
+    Ok(if v == 0 { 0 } else { owned(v) })
 }
 
 /// `self.x = value` where the compiler knows x's slot. BORROWS `obj`,
 /// TRANSFERS `value` in, and releases the value it replaces.
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_slot_set(obj: Value, idx: i32, value: Value) {
-    let a = slot_addr(obj, idx);
+    let _ = try_slot_set(obj, idx, value);
+}
+
+fn try_slot_set(obj: Value, idx: i32, value: Value) -> R<()> {
+    let value = Held(value);
+    let a = slot_addr(obj, idx)?;
     let old = rd(a) as Value;
-    wr(a, value as u32);
+    wr(a, value.give() as u32);
     p2w_release(old);
+    Ok(())
 }
 
 /// Where attribute `attr_id` lives in `obj`'s class: a value slot `k >= 0`,
 /// float field `f` encoded as `-(f + 2)`, or -1 for none. The table is
 /// generated per module (`p2w_slot_of`).
-fn slot_of(obj: Value, attr_id: i32) -> i32 {
+fn slot_of(obj: Value, attr_id: i32) -> R<i32> {
     if !(is_heap(obj) && obj_tag(obj) == T_OBJECT) {
-        trap_msg(&messages::ATTR_NOT_OBJECT, type_label(obj));
+        return Err(raise_type(&messages::ATTR_NOT_OBJECT, type_label(obj)));
     }
     if attr_id < 0 {
-        return -1;
+        return Ok(-1);
     }
-    unsafe { p2w_slot_of(rd(obj as usize + 8) as i32, attr_id) }
+    Ok(unsafe { p2w_slot_of(rd(obj as usize + 8) as i32, attr_id) })
 }
 
 /// `isinstance(v, <built-in type>)`, 1 or 0. `kind` is the 1-based position in
 /// the compiler's `builtins::ISINSTANCE_BUILTINS`: 1 int, 2 float, 3 str,
-/// 4 bool, 5 list, 6 tuple, 7 set, 8 dict. As in CPython, a bool is an int,
-/// and a typed list (packed int/float array) is a list.
+/// 4 bool, 5 list, 6 tuple, 7 set, 8 dict, 9 frozenset. As in CPython, a bool
+/// is an int, a typed list (packed int/float array) is a list, and a
+/// frozenset is not a set.
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_isinstance_builtin(v: Value, kind: i32) -> i32 {
     let is_bool = v == V_TRUE || v == V_FALSE;
@@ -2801,8 +3267,9 @@ pub extern "C" fn p2w_isinstance_builtin(v: Value, kind: i32) -> i32 {
         4 => is_bool,
         5 => matches!(tag, T_LIST | T_IARRAY | T_FARRAY),
         6 => tag == T_TUPLE,
-        7 => tag == T_SET,
+        7 => tag == T_SET && !is_frozen(v),
         8 => tag == T_DICT,
+        9 => is_frozen(v),
         _ => false,
     };
     yes as i32
@@ -2828,21 +3295,25 @@ pub extern "C" fn p2w_class_id(v: Value) -> i32 {
 /// that fallback.
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_getattr(obj: Value, attr_id: i32, name: Value) -> Value {
-    let idx = slot_of(obj, attr_id);
+    or_zero(try_getattr(obj, attr_id, name))
+}
+
+fn try_getattr(obj: Value, attr_id: i32, name: Value) -> R<Value> {
+    let idx = slot_of(obj, attr_id)?;
     if idx >= 0 {
-        let v = rd(slot_addr(obj, idx)) as Value;
+        let v = rd(slot_addr(obj, idx)?) as Value;
         if v != 0 {
-            return owned(v);
+            return Ok(owned(v));
         }
     } else if idx <= -2 {
         // A float field read where a boxed value is wanted (the compiler
         // reads these raw; this keeps the generic entry complete).
-        let x = rd_f64(fslot_addr(obj, -(idx + 2)));
+        let x = rd_f64(fslot_addr(obj, -(idx + 2))?);
         if x.to_bits() != UNSET_F64 {
-            return float_alloc(x);
+            return Ok(float_alloc(x));
         }
     }
-    unsafe { p2w_classvar(obj, name) }
+    call_classvar(obj, name)
 }
 
 /// Byte-compare a heap string value against a literal (for the generated
@@ -2875,7 +3346,7 @@ pub unsafe extern "C" fn p2w_str_eq_lit(v: Value, p: *const u8, len: i32) -> boo
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_str_ptr(v: Value) -> i32 {
     if !(is_heap(v) && obj_tag(v) == T_STR) {
-        trap("p2w_str_ptr on a non-string");
+        stop("p2w_str_ptr on a non-string");
     }
     // Values are HEAP-relative offsets; the canonical ABI wants the ABSOLUTE
     // linear-memory address of the bytes.
@@ -2886,7 +3357,7 @@ pub extern "C" fn p2w_str_ptr(v: Value) -> i32 {
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_str_len(v: Value) -> i32 {
     if !(is_heap(v) && obj_tag(v) == T_STR) {
-        trap("p2w_str_len on a non-string");
+        stop("p2w_str_len on a non-string");
     }
     str_len(v) as i32
 }
@@ -2894,12 +3365,20 @@ pub extern "C" fn p2w_str_len(v: Value) -> i32 {
 /// The generated class-namespace lookup's dead ends.
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_no_such_attribute() -> Value {
-    trap_msg(&messages::ATTR_NOT_FOUND, "");
+    or_zero(try_no_such_attribute())
+}
+
+fn try_no_such_attribute() -> R<Value> {
+    Err(raise_type(&messages::ATTR_NOT_FOUND, ""))
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn p2w_method_not_value() -> Value {
-    trap("a method isn't a value yet — call it: obj.method(...)");
+pub extern "C" fn p2w_method_not_value(name: Value) -> Value {
+    or_zero(try_method_not_value(name))
+}
+
+fn try_method_not_value(name: Value) -> R<Value> {
+    Err(raise_text(&messages::TYPE_METHOD_AS_VALUE, name))
 }
 
 /// `obj.attr = value` when the object's class isn't known at compile time.
@@ -2908,18 +3387,23 @@ pub extern "C" fn p2w_method_not_value() -> Value {
 /// compiler has already refused every assignment it could see was wrong.
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_setattr(obj: Value, attr_id: i32, value: Value) {
-    let idx = slot_of(obj, attr_id);
+    let _ = try_setattr(obj, attr_id, value);
+}
+
+fn try_setattr(obj: Value, attr_id: i32, value: Value) -> R<()> {
+    let held = Held(value); // the value is ours
+    let idx = slot_of(obj, attr_id)?;
     if idx <= -2 {
         // A float field given a boxed number (the compiler passes these
         // raw; this keeps the generic entry complete).
-        let x = p2w_unbox_float(value);
-        p2w_release(value);
-        return p2w_fslot_set(obj, -(idx + 2), x);
+        let x = try_unbox_float(value)?;
+        return try_fslot_set(obj, -(idx + 2), x);
     }
     if idx < 0 {
-        trap_msg(&messages::ATTR_NO_SLOT, "");
+        return Err(raise_type(&messages::ATTR_NO_SLOT, ""));
     }
-    p2w_slot_set(obj, idx, value);
+    try_slot_set(obj, idx, held.give())?;
+    Ok(())
 }
 
 #[unsafe(no_mangle)]
@@ -2996,15 +3480,20 @@ fn is_boxed_list(arr: Value) -> bool {
 /// annotation is not checked at run time in CPython, so an alias can have
 /// put anything there; native code needs an int, so anything else stops
 /// with the element's type.
-fn boxed_int(arr: Value, i: usize) -> i32 {
+fn boxed_int(arr: Value, i: usize) -> R<i32> {
     let v = list_get(arr as usize, i);
-    match num(v) {
+    Ok(match num(v) {
         Some(n) => n as i32,
-        None => trap_named(
-            &messages::TYPE_PACKED_ELEMENT,
-            &[("ann", "list[int]"), ("type", type_label(v))],
-        ),
-    }
+        None => {
+            return Err(raise_named(
+                &messages::TYPE_PACKED_ELEMENT,
+                [
+                    ("ann", Fill::Word("list[int]")),
+                    ("type", Fill::Word(type_label(v))),
+                ],
+            ));
+        }
+    })
 }
 
 /// Append a raw int element.
@@ -3015,7 +3504,7 @@ pub extern "C" fn p2w_iarray_push(arr: Value, x: i32) {
         return;
     }
     if !(is_heap(arr) && obj_tag(arr) == T_IARRAY) {
-        trap("expected an int array");
+        stop("expected an int array");
     }
     list_push(arr as usize, x as Value);
 }
@@ -3023,33 +3512,42 @@ pub extern "C" fn p2w_iarray_push(arr: Value, x: i32) {
 /// Bounds-checked read of a raw int element (supports Python negative indices).
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_iarray_get(arr: Value, idx: i32) -> i32 {
+    try_iarray_get(arr, idx).unwrap_or(0)
+}
+
+fn try_iarray_get(arr: Value, idx: i32) -> R<i32> {
     let o = arr as usize;
     if is_boxed_list(arr) {
-        return boxed_int(arr, checked_index(o, idx, T_LIST));
+        return boxed_int(arr, checked_index(o, idx, T_LIST)?);
     }
-    let i = checked_index(o, idx, T_IARRAY);
-    list_get(o, i) as i32
+    let i = checked_index(o, idx, T_IARRAY)?;
+    Ok(list_get(o, i) as i32)
 }
 
 /// Bounds-checked write of a raw int element.
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_iarray_set(arr: Value, idx: i32, x: i32) {
+    let _ = try_iarray_set(arr, idx, x);
+}
+
+fn try_iarray_set(arr: Value, idx: i32, x: i32) -> R<()> {
     let o = arr as usize;
     if is_boxed_list(arr) {
-        let i = checked_index(o, idx, T_LIST);
+        let i = checked_index(o, idx, T_LIST)?;
         p2w_release(list_get(o, i));
         list_set_at(o, i, make_int(x as i64));
-        return;
+        return Ok(());
     }
-    let i = checked_index(o, idx, T_IARRAY);
+    let i = checked_index(o, idx, T_IARRAY)?;
     list_set_at(o, i, x as Value);
+    Ok(())
 }
 
 /// Normalize + bounds-check a raw index against a collection of the given tag
 /// (traps on a wrong type or out-of-range index).
-fn checked_index(o: usize, idx: i32, tag: u32) -> usize {
+fn checked_index(o: usize, idx: i32, tag: u32) -> R<usize> {
     if !(is_heap(o as Value) && obj_tag(o as Value) == tag) {
-        trap("expected an array");
+        stop("expected an array");
     }
     let n = coll_len(o) as i64;
     let i = if (idx as i64) < 0 {
@@ -3058,9 +3556,9 @@ fn checked_index(o: usize, idx: i32, tag: u32) -> usize {
         idx as i64
     };
     if i < 0 || i >= n {
-        trap_msg(&messages::INDEX_OUT_OF_RANGE, "list");
+        return Err(raise_type(&messages::INDEX_OUT_OF_RANGE, "list"));
     }
-    i as usize
+    Ok(i as usize)
 }
 
 // --- packed float arrays (list[float]) -------------------------------------
@@ -3091,44 +3589,58 @@ pub extern "C" fn p2w_farray_push(arr: Value, x: f64) {
         return;
     }
     if !(is_heap(arr) && obj_tag(arr) == T_FARRAY) {
-        trap("expected a float array");
+        stop("expected a float array");
     }
     farray_push(arr as usize, x);
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_farray_get(arr: Value, idx: i32) -> f64 {
+    try_farray_get(arr, idx).unwrap_or(0.0)
+}
+
+fn try_farray_get(arr: Value, idx: i32) -> R<f64> {
     let o = arr as usize;
     if is_boxed_list(arr) {
         // As a packed list[float] already does, an int element reads as
         // its float value.
-        let v = list_get(o, checked_index(o, idx, T_LIST));
+        let v = list_get(o, checked_index(o, idx, T_LIST)?);
         if is_float(v) {
-            return as_f64(v);
+            return Ok(as_f64(v));
         }
-        return match num(v) {
+        return Ok(match num(v) {
             Some(n) => n as f64,
-            None => trap_named(
-                &messages::TYPE_PACKED_ELEMENT,
-                &[("ann", "list[float]"), ("type", type_label(v))],
-            ),
-        };
+            None => {
+                return Err(raise_named(
+                    &messages::TYPE_PACKED_ELEMENT,
+                    [
+                        ("ann", Fill::Word("list[float]")),
+                        ("type", Fill::Word(type_label(v))),
+                    ],
+                ));
+            }
+        });
     }
-    let i = checked_index(o, idx, T_FARRAY);
-    farray_get(o, i)
+    let i = checked_index(o, idx, T_FARRAY)?;
+    Ok(farray_get(o, i))
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_farray_set(arr: Value, idx: i32, x: f64) {
+    let _ = try_farray_set(arr, idx, x);
+}
+
+fn try_farray_set(arr: Value, idx: i32, x: f64) -> R<()> {
     let o = arr as usize;
     if is_boxed_list(arr) {
-        let i = checked_index(o, idx, T_LIST);
+        let i = checked_index(o, idx, T_LIST)?;
         p2w_release(list_get(o, i));
         list_set_at(o, i, float_alloc(x));
-        return;
+        return Ok(());
     }
-    let i = checked_index(o, idx, T_FARRAY);
+    let i = checked_index(o, idx, T_FARRAY)?;
     farray_set_at(o, i, x);
+    Ok(())
 }
 
 // --- sets ------------------------------------------------------------------
@@ -3137,8 +3649,8 @@ pub extern "C" fn p2w_farray_set(arr: Value, idx: i32, x: f64) {
 // program builds. Set equality (in value_eq) is order-independent.
 
 /// Whether the set/list at offset `o` already contains an element equal to `v`.
-fn coll_contains(o: usize, v: Value) -> bool {
-    (0..coll_len(o)).any(|i| value_eq(list_get(o, i), v))
+fn coll_contains(o: usize, v: Value) -> R<bool> {
+    Ok(find_first(coll_len(o), |i| value_eq(list_get(o, i), v))?.is_some())
 }
 
 #[unsafe(no_mangle)]
@@ -3150,76 +3662,185 @@ pub extern "C" fn p2w_set_new() -> Value {
 /// Borrows the iterable; the set takes its own (retained) refs.
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_set_of(iterable: Value) -> Value {
+    or_zero(try_set_of(iterable))
+}
+
+fn try_set_of(iterable: Value) -> R<Value> {
     demote(iterable); // packed -> list (see demote)
     if !(is_heap(iterable)
         && matches!(obj_tag(iterable), T_STR | T_LIST | T_DICT | T_SET | T_TUPLE))
     {
-        trap_msg(&messages::TYPE_NO_LEN, type_label(iterable));
+        return Err(raise_type(&messages::TYPE_NO_LEN, type_label(iterable)));
     }
-    let r = p2w_set_new();
+    let r = Held(p2w_set_new());
     for i in 0..container_len(iterable) {
         // element_at returns an owned element; set_add transfers it (or releases
         // it as a duplicate).
-        p2w_set_add(r, element_at(iterable, i));
+        try_set_add(r.0, element_at(iterable, i)?)?;
     }
-    r
+    Ok(r.give())
 }
 
 /// `abs(x)` — |int| or |float|, matching the WAT `$py_abs`.
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_abs(v: Value) -> Value {
+    or_zero(try_abs(v))
+}
+
+fn try_abs(v: Value) -> R<Value> {
     if is_float(v) {
-        return float_alloc(libm::fabs(as_f64(v)));
+        return Ok(float_alloc(libm::fabs(as_f64(v))));
     }
-    match num(v) {
+    Ok(match num(v) {
         Some(n) => make_int(if n < 0 { -n } else { n }),
-        None => trap("abs() needs a number"),
-    }
+        None => return Err(raise_type(&messages::TYPE_EXPECTED_NUMBER, type_label(v))),
+    })
 }
 
 /// `round(x)` — nearest integer, ties to even (CPython's rule; `rint` == the
 /// WAT `f64.nearest`). `round(x, n)` rounds to n decimals and stays a float.
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_round1(v: Value) -> Value {
-    match fnum(v) {
-        Some(x) => make_int(libm::rint(x) as i64),
-        None => trap("round() needs a number"),
-    }
+    or_zero(try_round1(v))
+}
+
+fn try_round1(v: Value) -> R<Value> {
+    Ok(match fnum(v) {
+        Some(x) => make_int(float_to_int(libm::rint(x))?),
+        None => return Err(raise_type(&messages::TYPE_EXPECTED_NUMBER, type_label(v))),
+    })
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_round2(v: Value, ndigits: Value) -> Value {
-    let x = match fnum(v) {
-        Some(x) => x,
-        None => trap("round() needs a number"),
-    };
-    let n = num(ndigits).unwrap_or(0);
-    match decimal::round(x, n) {
-        Ok(r) => float_alloc(r),
-        Err(()) => trap(messages::ROUND_OVERFLOW.text),
-    }
+    or_zero(try_round2(v, ndigits))
 }
 
-/// `sum(iterable)` — numeric sum starting from 0 (int unless a float appears),
-/// via `p2w_add`. Both the accumulator and each element are released each step
-/// (leak-free; oracle-gated).
+fn try_round2(v: Value, ndigits: Value) -> R<Value> {
+    let x = match fnum(v) {
+        Some(x) => x,
+        None => return Err(raise_type(&messages::TYPE_EXPECTED_NUMBER, type_label(v))),
+    };
+    let n = num(ndigits).unwrap_or(0);
+    Ok(match decimal::round(x, n) {
+        Ok(r) => float_alloc(r),
+        Err(()) => return Err(raise(&messages::ROUND_OVERFLOW)),
+    })
+}
+
+/// `sum(iterable)`: the items added up, starting from 0.
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_sum(iterable: Value) -> Value {
+    or_zero(try_sum(iterable, make_int(0)))
+}
+
+/// `sum(iterable, start)`. `start` stays the caller's.
+#[unsafe(no_mangle)]
+pub extern "C" fn p2w_sum_from(iterable: Value, start: Value) -> Value {
+    or_zero(try_sum(iterable, start))
+}
+
+/// Adding floats one after another loses a little at each step, and the
+/// little bits add up: ten 0.1s come to 0.9999999999999999. CPython (3.12 on)
+/// keeps what each step lost in a second number and adds it back at the end,
+/// and so does this, step for step, so the last digit agrees.
+///
+/// Only a float added to a float is tracked. An int is added plainly, as
+/// CPython does it, and what was lost so far is kept for the end.
+fn try_sum(iterable: Value, start: Value) -> R<Value> {
     demote(iterable); // packed -> list (see demote)
     if !(is_heap(iterable)
         && matches!(obj_tag(iterable), T_STR | T_LIST | T_DICT | T_SET | T_TUPLE))
     {
-        trap_msg(&messages::TYPE_NO_LEN, type_label(iterable));
+        return Err(raise_type(&messages::TYPE_NO_LEN, type_label(iterable)));
     }
-    let mut acc = make_int(0);
+    if fnum(start).is_none() {
+        return Err(raise_type(
+            &messages::TYPE_EXPECTED_NUMBER,
+            type_label(start),
+        ));
+    }
+    p2w_retain(start);
+    let mut acc = Held(start);
+    let mut lost = 0.0f64;
     for i in 0..container_len(iterable) {
-        let el = element_at(iterable, i);
-        let next = p2w_add(acc, el);
-        p2w_release(acc);
-        p2w_release(el);
-        acc = next;
+        let el = Held(element_at(iterable, i)?);
+        if is_float(acc.0) && is_float(el.0) {
+            let (total, x) = (as_f64(acc.0), as_f64(el.0));
+            let (next, more) = sum_step(total, x);
+            lost += more;
+            acc = Held(float_alloc(next));
+            continue;
+        }
+        if is_float(acc.0) && num(el.0).is_none() {
+            // Not a number: `+` will say so, or an object's own method will
+            // answer. Either way it starts from the corrected total.
+            acc = Held(float_alloc(sum_end(as_f64(acc.0), lost)));
+            lost = 0.0;
+        }
+        acc = Held(try_add(acc.0, el.0)?);
     }
-    acc
+    if is_float(acc.0) && lost != 0.0 {
+        acc = Held(float_alloc(sum_end(as_f64(acc.0), lost)));
+    }
+    Ok(acc.give())
+}
+
+/// One step of a float sum: the new total, and what rounding dropped from it.
+/// The larger of the two numbers is the one whose low digits survive, so the
+/// loss is worked out from that side.
+fn sum_step(total: f64, x: f64) -> (f64, f64) {
+    let next = total + x;
+    let lost = if total.abs() >= x.abs() {
+        (total - next) + x
+    } else {
+        (x - next) + total
+    };
+    (next, lost)
+}
+
+/// The total with what was lost put back. Once the total has reached
+/// infinity the loss is not a number, and is left out.
+fn sum_end(total: f64, lost: f64) -> f64 {
+    if lost != 0.0 && lost.is_finite() {
+        total + lost
+    } else {
+        total
+    }
+}
+
+/// Two lists, or two tuples: `<` `<=` `>` `>=` order them item by item.
+fn same_seq(a: Value, b: Value) -> bool {
+    demote(a);
+    demote(b); // packed -> list (see demote)
+    is_heap(a) && is_heap(b) && obj_tag(a) == obj_tag(b) && matches!(obj_tag(a), T_LIST | T_TUPLE)
+}
+
+/// `a OP b` for two lists or two tuples, `op` 2 `<`, 3 `<=`, 4 `>`, 5 `>=`:
+/// the first pair of items that isn't equal decides, by the same operator
+/// (so it may be an instance's own, or fail as that operator does); if one
+/// runs out first, the lengths decide. BORROWS both.
+fn seq_cmp(a: Value, b: Value, op: i32) -> R<bool> {
+    let (oa, ob) = (a as usize, b as usize);
+    let (na, nb) = (coll_len(oa), coll_len(ob));
+    for i in 0..na.min(nb) {
+        let (x, y) = (list_get(oa, i), list_get(ob, i));
+        if !value_eq(x, y)? {
+            let answer = Held(match op {
+                2 => try_lt(x, y)?,
+                3 => try_le(x, y)?,
+                4 => try_gt(x, y)?,
+                _ => try_ge(x, y)?,
+            });
+            return Ok(p2w_truthy(answer.0));
+        }
+    }
+    Ok(match op {
+        2 => na < nb,
+        3 => na <= nb,
+        4 => na > nb,
+        _ => na >= nb,
+    })
 }
 
 fn both_strs(a: Value, b: Value) -> bool {
@@ -3228,14 +3849,17 @@ fn both_strs(a: Value, b: Value) -> bool {
 
 /// `a < b` for `min`/`max` and native `sorted`: lexicographic for two
 /// strings, else numeric — the same ordering as the WAT `$sort_lt`.
-fn value_lt(a: Value, b: Value) -> bool {
+fn value_lt(a: Value, b: Value) -> R<bool> {
     if both_strs(a, b) {
-        return str_lt(a, b);
+        return Ok(str_lt(a, b));
     }
-    match (fnum(a), fnum(b)) {
+    if same_seq(a, b) {
+        return seq_cmp(a, b, 2);
+    }
+    Ok(match (fnum(a), fnum(b)) {
         (Some(x), Some(y)) => x < y,
-        _ => trap_num2(a, b),
-    }
+        _ => return Err(raise_num2(a, b)),
+    })
 }
 
 /// `min(iterable)` / `max(iterable)` — the winning ORIGINAL element (so
@@ -3243,41 +3867,46 @@ fn value_lt(a: Value, b: Value) -> bool {
 /// returned owned; losers are released as we go.
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_min(iterable: Value) -> Value {
+    or_zero(try_min(iterable))
+}
+
+fn try_min(iterable: Value) -> R<Value> {
     min_max(iterable, true)
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_max(iterable: Value) -> Value {
+    or_zero(try_max(iterable))
+}
+
+fn try_max(iterable: Value) -> R<Value> {
     min_max(iterable, false)
 }
 
-fn min_max(iterable: Value, want_min: bool) -> Value {
+fn min_max(iterable: Value, want_min: bool) -> R<Value> {
     demote(iterable); // packed -> list (see demote)
     if !(is_heap(iterable)
         && matches!(obj_tag(iterable), T_STR | T_LIST | T_DICT | T_SET | T_TUPLE))
     {
-        trap_msg(&messages::TYPE_NO_LEN, type_label(iterable));
+        return Err(raise_type(&messages::TYPE_NO_LEN, type_label(iterable)));
     }
     let n = container_len(iterable);
     if n == 0 {
-        trap(messages::VALUE_EMPTY_SEQUENCE.text);
+        return Err(raise(&messages::VALUE_EMPTY_SEQUENCE));
     }
-    let mut acc = element_at(iterable, 0);
+    let mut acc = Held(element_at(iterable, 0)?);
     for i in 1..n {
-        let el = element_at(iterable, i);
+        let el = Held(element_at(iterable, i)?);
         let take = if want_min {
-            value_lt(el, acc)
+            value_lt(el.0, acc.0)?
         } else {
-            value_lt(acc, el)
+            value_lt(acc.0, el.0)?
         };
         if take {
-            p2w_release(acc);
             acc = el;
-        } else {
-            p2w_release(el);
         }
     }
-    acc
+    Ok(acc.give())
 }
 
 /// `float(x)` — int/bool widen, float copies, a numeric string is parsed by
@@ -3285,36 +3914,44 @@ fn min_max(iterable: Value, want_min: bool) -> Value {
 /// the differential oracle agrees bit-for-bit). Borrows `v`.
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_float_of(v: Value) -> Value {
+    or_zero(try_float_of(v))
+}
+
+fn try_float_of(v: Value) -> R<Value> {
     if is_float(v) {
-        return float_alloc(as_f64(v));
+        return Ok(float_alloc(as_f64(v)));
     }
     if is_int(v) {
-        return float_alloc(as_int(v) as f64);
+        return Ok(float_alloc(as_int(v) as f64));
     }
     if v == V_TRUE {
-        return float_alloc(1.0);
+        return Ok(float_alloc(1.0));
     }
     if v == V_FALSE {
-        return float_alloc(0.0);
+        return Ok(float_alloc(0.0));
     }
     if is_heap(v) && obj_tag(v) == T_STR {
         match parse_float_str(v) {
-            Some(x) => return float_alloc(x),
-            None => trap_msg(&messages::VALUE_FLOAT_PARSE, str_as_str(v)),
+            Some(x) => return Ok(float_alloc(x)),
+            None => return Err(raise_text(&messages::VALUE_FLOAT_PARSE, v)),
         }
     }
     // An instance converts through its class's __float__ (CPython: the
     // result must be a float, else TypeError).
     if is_heap(v) && obj_tag(v) == T_OBJECT {
-        let r = unsafe { p2w_obj_float(v) };
+        let held = Held(call_obj_float(v)?);
+        let r = held.0;
         if r != 0 {
             if is_float(r) {
-                return r;
+                return Ok(held.give());
             }
-            trap_msg(&messages::TYPE_FLOAT_RETURNED_NON_FLOAT, type_label(r));
+            return Err(raise_type(
+                &messages::TYPE_FLOAT_RETURNED_NON_FLOAT,
+                type_label(r),
+            ));
         }
     }
-    trap_msg(&messages::TYPE_EXPECTED_NUMBER, type_label(v))
+    Err(raise_type(&messages::TYPE_EXPECTED_NUMBER, type_label(v)))
 }
 
 /// Parse a decimal float from a string value using `core`'s correctly-rounded
@@ -3382,37 +4019,48 @@ pub extern "C" fn p2w_range_list(start: i32, end: i32, step: i32) -> Value {
 /// `enumerate(iterable, start)` — a list of `(index, element)` tuples.
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_enumerate(iterable: Value, start: i32) -> Value {
+    or_zero(try_enumerate(iterable, start))
+}
+
+fn try_enumerate(iterable: Value, start: i32) -> R<Value> {
     demote(iterable); // packed -> list (see demote)
     if !(is_heap(iterable)
         && matches!(obj_tag(iterable), T_STR | T_LIST | T_DICT | T_SET | T_TUPLE))
     {
-        trap_msg(&messages::TYPE_NO_LEN, type_label(iterable));
+        return Err(raise_type(&messages::TYPE_NO_LEN, type_label(iterable)));
     }
-    let out = coll_new(T_LIST);
+    let out = Held(coll_new(T_LIST));
     for i in 0..container_len(iterable) {
+        let item = element_at(iterable, i)?;
         let idx = make_int(start as i64 + i as i64);
-        list_push(out as usize, pair(idx, element_at(iterable, i)));
+        list_push(out.0 as usize, pair(idx, item));
     }
-    out
+    Ok(out.give())
 }
 
 /// `zip(a, b)` — a list of `(a_i, b_i)` tuples, truncated to the shorter input.
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_zip2(a: Value, b: Value) -> Value {
+    or_zero(try_zip2(a, b))
+}
+
+fn try_zip2(a: Value, b: Value) -> R<Value> {
     demote(a);
     demote(b); // packed -> list (see demote)
     for v in [a, b] {
         if !(is_heap(v) && matches!(obj_tag(v), T_STR | T_LIST | T_DICT | T_SET | T_TUPLE)) {
-            trap_msg(&messages::TYPE_NO_LEN, type_label(v));
+            return Err(raise_type(&messages::TYPE_NO_LEN, type_label(v)));
         }
     }
     let (la, lb) = (container_len(a), container_len(b));
     let n = if la < lb { la } else { lb };
-    let out = coll_new(T_LIST);
+    let out = Held(coll_new(T_LIST));
     for i in 0..n {
-        list_push(out as usize, pair(element_at(a, i), element_at(b, i)));
+        let x = Held(element_at(a, i)?);
+        let y = element_at(b, i)?;
+        list_push(out.0 as usize, pair(x.give(), y));
     }
-    out
+    Ok(out.give())
 }
 
 /// `sorted(iterable, reverse)` — a new list, stable insertion sort using
@@ -3420,40 +4068,25 @@ pub extern "C" fn p2w_zip2(a: Value, b: Value) -> Value {
 /// `$py_sorted`. Elements are owned copies; `reverse` is borrowed.
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_sorted(iterable: Value, reverse: Value) -> Value {
+    or_zero(try_sorted(iterable, reverse))
+}
+
+fn try_sorted(iterable: Value, reverse: Value) -> R<Value> {
     demote(iterable); // packed -> list (see demote)
     if !(is_heap(iterable)
         && matches!(obj_tag(iterable), T_STR | T_LIST | T_DICT | T_SET | T_TUPLE))
     {
-        trap_msg(&messages::TYPE_NO_LEN, type_label(iterable));
+        return Err(raise_type(&messages::TYPE_NO_LEN, type_label(iterable)));
     }
     let rev = p2w_truthy(reverse);
-    let out = coll_new(T_LIST);
-    let o = out as usize;
+    let out = Held(coll_new(T_LIST));
+    let o = out.0 as usize;
     let n = container_len(iterable);
     for i in 0..n {
-        list_push(o, element_at(iterable, i));
+        list_push(o, element_at(iterable, i)?);
     }
-    // Insertion sort in place. Ascending shifts while key < prev; reverse swaps
-    // the operands (descending). Stable in both directions.
-    for i in 1..n {
-        let key = list_get(o, i);
-        let mut j = i;
-        while j > 0 {
-            let prev = list_get(o, j - 1);
-            let shift = if rev {
-                value_lt(prev, key)
-            } else {
-                value_lt(key, prev)
-            };
-            if !shift {
-                break;
-            }
-            list_set_at(o, j, prev);
-            j -= 1;
-        }
-        list_set_at(o, j, key);
-    }
-    out
+    sort_items(o, rev, |v| v)?;
+    Ok(out.give())
 }
 
 /// Insertion sort in place over a list of already-built pairs (each pair
@@ -3467,129 +4100,136 @@ pub extern "C" fn p2w_sorted(iterable: Value, reverse: Value) -> Value {
 /// validate.
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_sorted_by_key(pairs: Value, reverse: Value) -> Value {
-    let rev = p2w_truthy(reverse);
-    let o = pairs as usize;
-    let n = container_len(pairs);
-    for i in 1..n {
-        let pair = list_get(o, i);
-        let key = element_at(pair, 0);
-        let mut j = i;
-        while j > 0 {
-            let prev_pair = list_get(o, j - 1);
-            let prev_key = element_at(prev_pair, 0);
-            let shift = if rev {
-                value_lt(prev_key, key)
-            } else {
-                value_lt(key, prev_key)
-            };
-            if !shift {
-                break;
-            }
-            list_set_at(o, j, prev_pair);
-            j -= 1;
-        }
-        list_set_at(o, j, pair);
-    }
-    pairs
+    or_zero(try_sorted_by_key(pairs, reverse))
+}
+
+fn try_sorted_by_key(pairs: Value, reverse: Value) -> R<Value> {
+    // A pair's key, borrowed from it: the pair outlives the sort.
+    sort_items(pairs as usize, p2w_truthy(reverse), |p| {
+        list_get(p as usize, 0)
+    })?;
+    Ok(pairs)
 }
 
 /// Add `v` (transferred); a duplicate is dropped (its ref released).
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_set_add(set: Value, v: Value) {
+    let _ = try_set_add(set, v);
+}
+
+fn try_set_add(set: Value, v: Value) -> R<()> {
     if !(is_heap(set) && obj_tag(set) == T_SET) {
-        trap("expected a set");
+        stop("expected a set");
     }
-    // Set members must be immutable (hashable). A list/dict/set can change, so it
-    // can't be a member — use a tuple. (A tuple is allowed.)
-    if is_heap(v) && matches!(obj_tag(v), T_LIST | T_DICT | T_SET) {
-        trap_msg(&messages::TYPE_UNHASHABLE, type_label(v));
-    }
-    if coll_contains(set as usize, v) {
-        p2w_release(v); // redundant — the set already owns an equal element
+    let v = Held(v);
+    must_hash(v.0, false)?;
+    if coll_contains(set as usize, v.0)? {
+        // redundant: the set already owns an equal element
     } else {
-        list_push(set as usize, v);
+        list_push(set as usize, v.give());
     }
+    Ok(())
 }
 
 /// `value in container` — membership for sets/lists (by equality), dict keys, and
 /// substrings. Returns a boxed bool.
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_in(value: Value, container: Value) -> Value {
+    or_zero(try_in(value, container))
+}
+
+fn try_in(value: Value, container: Value) -> R<Value> {
     demote(container); // packed -> list (see demote)
     if !is_heap(container) {
-        trap_msg(&messages::TYPE_ARG_NOT_ITERABLE, type_label(container));
+        return Err(raise_type(
+            &messages::TYPE_ARG_NOT_ITERABLE,
+            type_label(container),
+        ));
     }
     let o = container as usize;
     let found = match obj_tag(container) {
-        T_SET | T_LIST | T_TUPLE => coll_contains(o, value),
-        T_DICT => dict_find(o, value).is_some(),
-        T_STR => str_contains(container, value),
-        _ => trap_msg(&messages::TYPE_ARG_NOT_ITERABLE, type_label(container)),
+        T_SET => {
+            must_hash(value, true)?;
+            coll_contains(o, value)?
+        }
+        T_LIST | T_TUPLE => coll_contains(o, value)?,
+        T_DICT => dict_find(o, value)?.is_some(),
+        T_STR => str_contains(container, value)?,
+        _ => {
+            return Err(raise_type(
+                &messages::TYPE_ARG_NOT_ITERABLE,
+                type_label(container),
+            ));
+        }
     };
-    make_bool(found)
+    Ok(make_bool(found))
 }
 
 /// `value not in container`.
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_notin(value: Value, container: Value) -> Value {
-    make_bool(!p2w_truthy(p2w_in(value, container)))
+    or_zero(try_notin(value, container))
+}
+
+fn try_notin(value: Value, container: Value) -> R<Value> {
+    Ok(make_bool(!p2w_truthy(try_in(value, container)?)))
 }
 
 /// New set of the elements common to both (intersection, `a & b`).
-fn set_intersect(a: usize, b: usize) -> Value {
-    let r = coll_new(T_SET);
+fn set_intersect(a: usize, b: usize) -> R<Value> {
+    let r = Held(set_like(a));
     for i in 0..coll_len(a) {
         let e = list_get(a, i);
-        if coll_contains(b, e) {
-            list_push(r as usize, owned(e));
+        if coll_contains(b, e)? {
+            list_push(r.0 as usize, owned(e));
         }
     }
-    r
+    Ok(r.give())
 }
 
 /// New set of all elements from either (union, `a | b`).
-fn set_union(a: usize, b: usize) -> Value {
-    let r = coll_new(T_SET);
+fn set_union(a: usize, b: usize) -> R<Value> {
+    let r = Held(set_like(a));
     for i in 0..coll_len(a) {
-        list_push(r as usize, owned(list_get(a, i)));
+        list_push(r.0 as usize, owned(list_get(a, i)));
     }
     for i in 0..coll_len(b) {
         let e = list_get(b, i);
-        if !coll_contains(r as usize, e) {
-            list_push(r as usize, owned(e));
+        if !coll_contains(r.0 as usize, e)? {
+            list_push(r.0 as usize, owned(e));
         }
     }
-    r
+    Ok(r.give())
 }
 
 /// New set of elements in exactly one (symmetric difference, `a ^ b`).
-fn set_symdiff(a: usize, b: usize) -> Value {
-    let r = coll_new(T_SET);
+fn set_symdiff(a: usize, b: usize) -> R<Value> {
+    let r = Held(set_like(a));
     for i in 0..coll_len(a) {
         let e = list_get(a, i);
-        if !coll_contains(b, e) {
-            list_push(r as usize, owned(e));
+        if !coll_contains(b, e)? {
+            list_push(r.0 as usize, owned(e));
         }
     }
     for i in 0..coll_len(b) {
         let e = list_get(b, i);
-        if !coll_contains(a, e) {
-            list_push(r as usize, owned(e));
+        if !coll_contains(a, e)? {
+            list_push(r.0 as usize, owned(e));
         }
     }
-    r
+    Ok(r.give())
 }
 
 /// New set of elements in `a` but not `b` (difference, `a - b`).
-fn set_difference(a: usize, b: usize) -> Value {
-    let r = coll_new(T_SET);
+fn set_difference(a: usize, b: usize) -> R<Value> {
+    let r = Held(set_like(a));
     for i in 0..coll_len(a) {
         let e = list_get(a, i);
-        if !coll_contains(b, e) {
-            list_push(r as usize, owned(e));
+        if !coll_contains(b, e)? {
+            list_push(r.0 as usize, owned(e));
         }
     }
-    r
+    Ok(r.give())
 }
 
 fn both_sets(a: Value, b: Value) -> bool {
@@ -3598,107 +4238,155 @@ fn both_sets(a: Value, b: Value) -> bool {
 
 /// Remove the element equal to `v` from the set at `o` (releasing it and shifting
 /// the tail down). Returns whether it was present. Does not touch `v` itself.
-fn set_remove(o: usize, v: Value) -> bool {
+/// A set method's argument as a set: `s.union([1, 2])` takes anything a loop
+/// does, as in CPython. Takes ownership of `v`, returns an owned set.
+fn as_set(v: Value) -> R<Value> {
+    if is_heap(v) && obj_tag(v) == T_SET {
+        return Ok(v);
+    }
+    let v = Held(v);
+    let items = Held(try_as_seq(v.0)?); // an iterator's or instance's items
+    try_set_of(items.0)
+}
+
+fn set_remove(o: usize, v: Value) -> R<bool> {
+    must_hash(v, true)?;
     let n = coll_len(o);
     for i in 0..n {
-        if value_eq(list_get(o, i), v) {
+        if value_eq(list_get(o, i), v)? {
             p2w_release(list_get(o, i)); // the set owned this element
             for j in i..(n - 1) {
                 list_set_at(o, j, list_get(o, j + 1));
             }
             set_len(o, n - 1);
-            return true;
+            return Ok(true);
         }
     }
-    false
+    Ok(false)
 }
 
 /// Whether every element of set `a` is in set `b` (a ⊆ b).
-fn set_subset(a: usize, b: usize) -> bool {
-    (0..coll_len(a)).all(|i| coll_contains(b, list_get(a, i)))
+fn set_subset(a: usize, b: usize) -> R<bool> {
+    all(coll_len(a), |i| coll_contains(b, list_get(a, i)))
 }
 
 /// Whether the string `needle` occurs in the string `hay` (naive search).
-fn str_contains(hay: Value, needle: Value) -> bool {
+fn str_contains(hay: Value, needle: Value) -> R<bool> {
     if !(is_heap(needle) && obj_tag(needle) == T_STR) {
-        trap_msg(&messages::TYPE_IN_STRING_LEFT, type_label(needle));
+        return Err(raise_type(
+            &messages::TYPE_IN_STRING_LEFT,
+            type_label(needle),
+        ));
     }
     let (hl, nl) = (str_len(hay), str_len(needle));
     if nl == 0 {
-        return true;
+        return Ok(true);
     }
     if nl > hl {
-        return false;
+        return Ok(false);
     }
-    (0..=(hl - nl)).any(|start| (0..nl).all(|j| str_byte(hay, start + j) == str_byte(needle, j)))
+    Ok((0..=(hl - nl))
+        .any(|start| (0..nl).all(|j| str_byte(hay, start + j) == str_byte(needle, j))))
 }
 
 /// `a & b` — set intersection, or integer bitwise-and.
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_band(a: Value, b: Value) -> Value {
+    or_zero(try_band(a, b))
+}
+
+fn try_band(a: Value, b: Value) -> R<Value> {
     if both_sets(a, b) {
         return set_intersect(a as usize, b as usize);
     }
-    match (num(a), num(b)) {
+    Ok(match (num(a), num(b)) {
         (Some(x), Some(y)) => make_int(x & y),
-        _ => trap_num2(a, b),
-    }
+        _ => return Err(raise_num2(a, b)),
+    })
 }
 
 /// `a | b` — set union, dict merge, or integer bitwise-or.
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_bor(a: Value, b: Value) -> Value {
+    or_zero(try_bor(a, b))
+}
+
+fn try_bor(a: Value, b: Value) -> R<Value> {
     if both_sets(a, b) {
         return set_union(a as usize, b as usize);
     }
     if is_heap(a) && is_heap(b) && obj_tag(a) == T_DICT && obj_tag(b) == T_DICT {
         return dict_merge(a as usize, b as usize);
     }
-    match (num(a), num(b)) {
+    Ok(match (num(a), num(b)) {
         (Some(x), Some(y)) => make_int(x | y),
-        _ => trap_num2(a, b),
-    }
+        _ => return Err(raise_num2(a, b)),
+    })
 }
 
 /// `a ^ b` — set symmetric difference, or integer bitwise-xor.
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_bxor(a: Value, b: Value) -> Value {
+    or_zero(try_bxor(a, b))
+}
+
+fn try_bxor(a: Value, b: Value) -> R<Value> {
     if both_sets(a, b) {
         return set_symdiff(a as usize, b as usize);
     }
-    match (num(a), num(b)) {
+    Ok(match (num(a), num(b)) {
         (Some(x), Some(y)) => make_int(x ^ y),
-        _ => trap_num2(a, b),
-    }
+        _ => return Err(raise_num2(a, b)),
+    })
 }
 
-/// `a << b` — integer left shift. Machine-word: the count is masked mod 32,
-/// matching the browser's `i32.shl` and viper. Ints only.
+/// `a << b` — integer left shift. Past 32 bits it is an overflow, as in any
+/// other whole-number arithmetic. Ints only.
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_shl(a: Value, b: Value) -> Value {
-    match (num(a), num(b)) {
-        (Some(x), Some(y)) => make_int(x.wrapping_shl(y as u32)),
-        _ => trap_num2(a, b),
-    }
+    or_zero(try_shl(a, b))
 }
 
-/// `a >> b` — integer arithmetic (sign-preserving) right shift; count masked
-/// mod 32. Ints only.
+fn try_shl(a: Value, b: Value) -> R<Value> {
+    Ok(match (num(a), num(b)) {
+        (Some(_), Some(n)) if n < 0 => return Err(raise(&messages::SHIFT_NEGATIVE)),
+        (Some(0), Some(_)) => make_int(0),
+        (Some(x), Some(n)) => {
+            if n > 31 || i32::try_from(x << n).is_err() {
+                p2w_overflow();
+            }
+            make_int(x << n)
+        }
+        _ => return Err(raise_num2(a, b)),
+    })
+}
+
+/// `a >> b` — integer arithmetic (sign-preserving) right shift. Shifting by 31
+/// or more leaves only the sign. Ints only.
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_shr(a: Value, b: Value) -> Value {
-    match (num(a), num(b)) {
-        (Some(x), Some(y)) => make_int(x.wrapping_shr(y as u32)),
-        _ => trap_num2(a, b),
-    }
+    or_zero(try_shr(a, b))
+}
+
+fn try_shr(a: Value, b: Value) -> R<Value> {
+    Ok(match (num(a), num(b)) {
+        (Some(_), Some(n)) if n < 0 => return Err(raise(&messages::SHIFT_NEGATIVE)),
+        (Some(x), Some(n)) => make_int(x >> n.min(31)),
+        _ => return Err(raise_num2(a, b)),
+    })
 }
 
 /// `~a` — bitwise inversion (`~x == -x - 1`). Ints only.
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_invert(a: Value) -> Value {
-    match num(a) {
+    or_zero(try_invert(a))
+}
+
+fn try_invert(a: Value) -> R<Value> {
+    Ok(match num(a) {
         Some(x) => make_int(!x),
-        None => trap("bad operand type for unary ~"),
-    }
+        None => return Err(raise_type(&messages::TYPE_EXPECTED_NUMBER, type_label(a))),
+    })
 }
 
 // --- iteration protocol ----------------------------------------------------
@@ -3762,13 +4450,13 @@ fn container_len(c: Value) -> usize {
 
 /// The element at position `i` of a for-each over `c` (list element, string
 /// CHARACTER — a whole code point, not a byte — dict key, or set member).
-fn element_at(c: Value, i: usize) -> Value {
-    match obj_tag(c) {
+fn element_at(c: Value, i: usize) -> R<Value> {
+    Ok(match obj_tag(c) {
         T_STR => str_cp_at(c, i), // freshly allocated -> already owned
         T_LIST | T_SET | T_TUPLE => owned(list_get(c as usize, i)),
         T_DICT => owned(dict_key(c as usize, i)),
-        _ => trap("object is not iterable"),
-    }
+        _ => return Err(raise_type(&messages::TYPE_OBJ_NOT_ITERABLE, type_label(c))),
+    })
 }
 
 /// `iter(c)`, and what a for loop walks. An iterator is its own iterator
@@ -3780,20 +4468,24 @@ fn element_at(c: Value, i: usize) -> Value {
 /// owned iterator.
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_iter(c: Value) -> Value {
+    or_zero(try_iter(c))
+}
+
+fn try_iter(c: Value) -> R<Value> {
     demote(c); // packed -> list (see demote)
     if is_heap(c) && obj_tag(c) == T_ITER {
         p2w_retain(c);
-        return c;
+        return Ok(c);
     }
     if is_obj(c) {
         return iter_of_instance(c);
     }
     if !(is_heap(c) && matches!(obj_tag(c), T_STR | T_LIST | T_DICT | T_SET | T_TUPLE)) {
-        trap_msg(&messages::TYPE_FOR_NOT_ITERABLE, type_label(c));
+        return Err(raise_type(&messages::TYPE_FOR_NOT_ITERABLE, type_label(c)));
     }
     let o = alloc(16);
     if o == 0 {
-        trap("out of memory");
+        stop("out of memory");
     }
     wr(o, T_ITER);
     wr(o + 4, 1);
@@ -3803,25 +4495,26 @@ pub extern "C" fn p2w_iter(c: Value) -> Value {
     p2w_retain(c);
     wr(o + 8, c as u32); // container
     wr(o + 12, 0); // index
-    o as Value
+    Ok(o as Value)
 }
 
-fn iter_of_instance(c: Value) -> Value {
-    let has = |op: i32, v: Value| unsafe { p2w_obj_iterop(op, v) } != 0;
-    if !has(4, c) {
-        if has(2, c) || has(3, c) {
-            trap_msg(&messages::ITER_NEEDS_EXCEPTIONS, type_label(c));
+fn iter_of_instance(c: Value) -> R<Value> {
+    let has = |op: i32, v: Value| -> R<bool> { Ok(call_obj_iterop(op, v)? != 0) };
+    if !has(4, c)? {
+        if has(2, c)? || has(3, c)? {
+            return Err(raise_type(&messages::ITER_NEEDS_EXCEPTIONS, type_label(c)));
         }
-        trap_msg(&messages::TYPE_OBJ_NOT_ITERABLE, type_label(c));
+        return Err(raise_type(&messages::TYPE_OBJ_NOT_ITERABLE, type_label(c)));
     }
-    let r = unsafe { p2w_obj_iterop(0, c) };
+    let held = Held(call_obj_iterop(0, c)?);
+    let r = held.0;
     if is_heap(r) && obj_tag(r) == T_ITER {
-        return r;
+        return Ok(held.give());
     }
-    if is_obj(r) && has(2, r) {
-        trap_msg(&messages::ITER_NEEDS_EXCEPTIONS, type_label(c));
+    if is_obj(r) && has(2, r)? {
+        return Err(raise_type(&messages::ITER_NEEDS_EXCEPTIONS, type_label(c)));
     }
-    trap_msg(&messages::TYPE_ITER_NON_ITERATOR, type_label(r))
+    Err(raise_type(&messages::TYPE_ITER_NON_ITERATOR, type_label(r)))
 }
 
 /// `next(it)` / `next(it, default)`: the iterator's next item, else the
@@ -3829,20 +4522,24 @@ fn iter_of_instance(c: Value) -> Value {
 /// needs no exception). BORROWS both; returns an owned value.
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_next(it: Value, dflt: Value, has_default: i32) -> Value {
+    or_zero(try_next(it, dflt, has_default))
+}
+
+fn try_next(it: Value, dflt: Value, has_default: i32) -> R<Value> {
     if is_heap(it) && obj_tag(it) == T_ITER {
         if p2w_iter_has(it) {
-            return p2w_iter_next(it);
+            return try_iter_next(it);
         }
         if has_default != 0 {
             p2w_retain(dflt);
-            return dflt;
+            return Ok(dflt);
         }
-        trap(messages::STOP_ITERATION.text);
+        return Err(raise(&messages::STOP_ITERATION));
     }
-    if is_obj(it) && unsafe { p2w_obj_iterop(2, it) } != 0 {
-        return unsafe { p2w_obj_iterop(1, it) };
+    if is_obj(it) && call_obj_iterop(2, it)? != 0 {
+        return call_obj_iterop(1, it);
     }
-    trap_msg(&messages::TYPE_NOT_AN_ITERATOR, type_label(it))
+    Err(raise_type(&messages::TYPE_NOT_AN_ITERATOR, type_label(it)))
 }
 
 /// What a builtin that takes an iterable (list, sum, sorted, ...) walks: an
@@ -3851,18 +4548,21 @@ pub extern "C" fn p2w_next(it: Value, dflt: Value, has_default: i32) -> Value {
 /// `x`; returns an owned value.
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_as_seq(x: Value) -> Value {
-    let it = if is_obj(x) || (is_heap(x) && obj_tag(x) == T_ITER) {
-        p2w_iter(x)
+    or_zero(try_as_seq(x))
+}
+
+fn try_as_seq(x: Value) -> R<Value> {
+    let it = Held(if is_obj(x) || (is_heap(x) && obj_tag(x) == T_ITER) {
+        try_iter(x)?
     } else {
         p2w_retain(x);
-        return x;
-    };
-    let l = p2w_list_new();
-    while p2w_iter_has(it) {
-        list_push(l as usize, p2w_iter_next(it)); // owned element -> the list
+        return Ok(x);
+    });
+    let l = Held(p2w_list_new());
+    while p2w_iter_has(it.0) {
+        list_push(l.0 as usize, try_iter_next(it.0)?); // owned element -> the list
     }
-    p2w_release(it);
-    l
+    Ok(l.give())
 }
 
 /// `any(seq)` / `all(seq)` over a container (the compiler hands an iterator
@@ -3870,17 +4570,25 @@ pub extern "C" fn p2w_as_seq(x: Value) -> Value {
 /// the first that decides it. BORROWS `seq`.
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_any(seq: Value) -> Value {
+    or_zero(try_any(seq))
+}
+
+fn try_any(seq: Value) -> R<Value> {
     any_all(seq, true)
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_all(seq: Value) -> Value {
+    or_zero(try_all(seq))
+}
+
+fn try_all(seq: Value) -> R<Value> {
     any_all(seq, false)
 }
-fn any_all(seq: Value, want: bool) -> Value {
-    let it = p2w_iter(seq);
+fn any_all(seq: Value, want: bool) -> R<Value> {
+    let it = Held(try_iter(seq)?);
     let mut found = !want;
-    while p2w_iter_has(it) {
-        let v = p2w_iter_next(it);
+    while p2w_iter_has(it.0) {
+        let v = try_iter_next(it.0)?;
         let t = p2w_truthy(v);
         p2w_release(v);
         if t == want {
@@ -3888,8 +4596,7 @@ fn any_all(seq: Value, want: bool) -> Value {
             break;
         }
     }
-    p2w_release(it);
-    make_bool(found)
+    Ok(make_bool(found))
 }
 
 /// The name CPython gives an iterator over this container.
@@ -3913,6 +4620,10 @@ pub extern "C" fn p2w_iter_has(it: Value) -> bool {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_iter_next(it: Value) -> Value {
+    or_zero(try_iter_next(it))
+}
+
+fn try_iter_next(it: Value) -> R<Value> {
     let o = it as usize;
     let c = rd(o + 8) as Value;
     let i = rd(o + 12) as usize;
@@ -3937,21 +4648,25 @@ unsafe fn name_eq(ptr: *const u8, len: i32, expected: &[u8]) -> bool {
 /// `name` must point to `name_len` valid bytes.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn p2w_method0(recv: Value, name: *const u8, name_len: i32) -> Value {
+    or_zero(unsafe { try_method0(recv, name, name_len) })
+}
+
+unsafe fn try_method0(recv: Value, name: *const u8, name_len: i32) -> R<Value> {
     demote(recv); // packed -> list (see demote)
     if is_heap(recv) && obj_tag(recv) == T_LIST {
         let o = recv as usize;
         if unsafe { name_eq(name, name_len, b"pop") } {
             let len = coll_len(o);
             if len == 0 {
-                trap(messages::INDEX_POP_EMPTY.text);
+                return Err(raise(&messages::INDEX_POP_EMPTY));
             }
             let v = list_get(o, len - 1);
             set_len(o, len - 1);
-            return v;
+            return Ok(v);
         }
         if unsafe { name_eq(name, name_len, b"sort") } {
-            list_sort_inplace(o);
-            return V_NONE;
+            list_sort_inplace(o)?;
+            return Ok(V_NONE);
         }
         // `xs.clear()` — empty the list in place (every other name for it
         // sees the change), releasing each element.
@@ -3960,27 +4675,36 @@ pub unsafe extern "C" fn p2w_method0(recv: Value, name: *const u8, name_len: i32
                 p2w_release(list_get(o, i));
             }
             set_len(o, 0);
-            return V_NONE;
+            return Ok(V_NONE);
         }
         if unsafe { name_eq(name, name_len, b"reverse") } {
             list_reverse_inplace(o);
-            return V_NONE;
+            return Ok(V_NONE);
         }
     }
     if is_heap(recv) && obj_tag(recv) == T_DICT {
         let o = recv as usize;
         if unsafe { name_eq(name, name_len, b"clear") } {
             dict_clear_impl(o);
-            return V_NONE;
+            return Ok(V_NONE);
         }
         if unsafe { name_eq(name, name_len, b"keys") } {
-            return dict_view_impl(recv, 0);
+            return Ok(dict_view_impl(recv, 0));
         }
         if unsafe { name_eq(name, name_len, b"values") } {
-            return dict_view_impl(recv, 1);
+            return Ok(dict_view_impl(recv, 1));
         }
         if unsafe { name_eq(name, name_len, b"items") } {
-            return dict_view_impl(recv, 2);
+            return Ok(dict_view_impl(recv, 2));
+        }
+    }
+    if is_frozen(recv) {
+        if unsafe { name_eq(name, name_len, b"copy") } {
+            p2w_retain(recv); // it can't change, so it is its own copy
+            return Ok(recv);
+        }
+        if unsafe { name_eq(name, name_len, b"clear") || name_eq(name, name_len, b"pop") } {
+            return Ok(unsafe { try_no_such_method(recv, name, name_len)? });
         }
     }
     if is_heap(recv) && obj_tag(recv) == T_SET {
@@ -3990,81 +4714,83 @@ pub unsafe extern "C" fn p2w_method0(recv: Value, name: *const u8, name_len: i32
                 p2w_release(list_get(o, i));
             }
             set_len(o, 0);
-            return V_NONE;
+            return Ok(V_NONE);
         }
         if unsafe { name_eq(name, name_len, b"copy") } {
-            return p2w_set_of(recv); // fresh set, elements retained
+            return try_set_of(recv); // fresh set, elements retained
         }
         if unsafe { name_eq(name, name_len, b"pop") } {
             let len = coll_len(o);
             if len == 0 {
-                trap(messages::KEY_POP_EMPTY_SET.text);
+                return Err(raise(&messages::KEY_POP_EMPTY_SET));
             }
             let v = list_get(o, len - 1); // arbitrary element, transferred out
             set_len(o, len - 1);
-            return v;
+            return Ok(v);
         }
     }
     if is_heap(recv) && unsafe { name_eq(name, name_len, b"copy") } {
         match obj_tag(recv) {
-            T_LIST => return p2w_list_of(recv),
-            T_SET => return p2w_set_of(recv),
+            T_LIST => return try_list_of(recv),
+            T_SET => return try_set_of(recv),
             _ => {}
         }
     }
     if is_float(recv) && unsafe { name_eq(name, name_len, b"is_integer") } {
         let x = as_f64(recv);
-        return make_bool(x.is_finite() && libm::trunc(x) == x);
+        return Ok(make_bool(x.is_finite() && libm::trunc(x) == x));
     }
     if is_heap(recv) && obj_tag(recv) == T_STR {
         if unsafe { name_eq(name, name_len, b"upper") } {
-            return str_case_shift(recv, true);
+            return Ok(str_case_shift(recv, true));
         }
         if unsafe { name_eq(name, name_len, b"lower") } {
-            return str_case_shift(recv, false);
+            return Ok(str_case_shift(recv, false));
         }
         if unsafe { name_eq(name, name_len, b"strip") } {
-            return str_strip(recv, true, true);
+            return Ok(str_strip(recv, true, true));
         }
         if unsafe { name_eq(name, name_len, b"lstrip") } {
-            return str_strip(recv, true, false);
+            return Ok(str_strip(recv, true, false));
         }
         if unsafe { name_eq(name, name_len, b"rstrip") } {
-            return str_strip(recv, false, true);
+            return Ok(str_strip(recv, false, true));
         }
         if unsafe { name_eq(name, name_len, b"capitalize") } {
-            return str_capitalize(recv);
+            return Ok(str_capitalize(recv));
         }
         if unsafe { name_eq(name, name_len, b"title") } {
-            return str_title(recv);
+            return Ok(str_title(recv));
         }
         if unsafe { name_eq(name, name_len, b"split") } {
             return str_split(recv, None);
         }
         if unsafe { name_eq(name, name_len, b"isdigit") } {
-            return str_is_class(recv, |c| (48..=57).contains(&c));
+            return Ok(str_is_class(recv, |c| (48..=57).contains(&c)));
         }
         if unsafe { name_eq(name, name_len, b"isalpha") } {
-            return str_is_class(recv, |c| (65..=90).contains(&c) || (97..=122).contains(&c));
+            return Ok(str_is_class(recv, |c| {
+                (65..=90).contains(&c) || (97..=122).contains(&c)
+            }));
         }
     }
     if is_heap(recv) && obj_tag(recv) == T_FILE {
         let handle = as_handle(recv);
         if unsafe { name_eq(name, name_len, b"readline") } {
-            return unsafe { p2w_host_file_readline(handle) };
+            return Ok(unsafe { p2w_host_file_readline(handle) });
         }
         if unsafe { name_eq(name, name_len, b"read") } {
-            return unsafe { p2w_host_file_read(handle) };
+            return Ok(unsafe { p2w_host_file_read(handle) });
         }
         if unsafe { name_eq(name, name_len, b"close") } {
             unsafe { p2w_host_file_close(handle) };
-            return V_NONE;
+            return Ok(V_NONE);
         }
         if unsafe { name_eq(name, name_len, b"__enter__") } {
-            return owned(recv); // the SAME file object, same reason `with` works on any class
+            return Ok(owned(recv)); // the SAME file object, same reason `with` works on any class
         }
     }
-    trap("method not supported in the native backend yet")
+    Ok(unsafe { try_no_such_method(recv, name, name_len)? })
 }
 
 /// `recv.method(a)` — 1-argument methods (e.g. list `append`, `pop(i)`).
@@ -4078,11 +4804,16 @@ pub unsafe extern "C" fn p2w_method1(
     name_len: i32,
     a: Value,
 ) -> Value {
+    or_zero(unsafe { try_method1(recv, name, name_len, a) })
+}
+
+unsafe fn try_method1(recv: Value, name: *const u8, name_len: i32, a: Value) -> R<Value> {
     demote(recv);
     demote(a); // packed -> list (see demote)
+    let held = Held(a); // the argument is ours
     if is_heap(recv) && obj_tag(recv) == T_FILE && unsafe { name_eq(name, name_len, b"write") } {
         if !(is_heap(a) && obj_tag(a) == T_STR) {
-            trap("file.write() needs text");
+            return Err(raise_file_text("what write() is given", a));
         }
         let handle = as_handle(recv);
         let text = str_as_str(a);
@@ -4091,47 +4822,39 @@ pub unsafe extern "C" fn p2w_method1(
         // project's own debug interpreter) — CODE POINTS, not bytes, same
         // as `len()`.
         let n = str_cp_len(a) as i64;
-        p2w_release(a);
-        return make_int(n);
+        return Ok(make_int(n));
     }
     if is_heap(recv) && obj_tag(recv) == T_STR {
         if unsafe { name_eq(name, name_len, b"split") } {
             // `a` may be `None` (an explicit `s.split(None)`, same shape as
             // omitting it) or a string separator.
             let r = if a == V_NONE {
-                str_split(recv, None)
+                str_split(recv, None)?
             } else {
-                str_split(recv, Some(a))
+                str_split(recv, Some(a))?
             };
-            p2w_release(a);
-            return r;
+            return Ok(r);
         }
         if unsafe { name_eq(name, name_len, b"join") } {
-            let items = p2w_as_seq(a); // an iterator's or instance's items
-            let r = str_join(recv, items);
-            p2w_release(items);
-            p2w_release(a);
-            return r;
+            let items = Held(try_as_seq(a)?); // an iterator's or instance's items
+            let r = str_join(recv, items.0)?;
+            return Ok(r);
         }
         if unsafe { name_eq(name, name_len, b"find") } {
             let r = make_int(str_find_idx(recv, a));
-            p2w_release(a);
-            return r;
+            return Ok(r);
         }
         if unsafe { name_eq(name, name_len, b"startswith") } {
             let r = str_starts_ends(recv, a, true);
-            p2w_release(a);
-            return r;
+            return Ok(r);
         }
         if unsafe { name_eq(name, name_len, b"endswith") } {
             let r = str_starts_ends(recv, a, false);
-            p2w_release(a);
-            return r;
+            return Ok(r);
         }
         if unsafe { name_eq(name, name_len, b"zfill") } {
             let w = as_int(a).max(0) as usize;
-            p2w_release(a);
-            return str_zfill(recv, w);
+            return Ok(str_zfill(recv, w));
         }
         for (m, l, r) in [
             (&b"strip"[..], true, true),
@@ -4139,16 +4862,14 @@ pub unsafe extern "C" fn p2w_method1(
             (b"rstrip", false, true),
         ] {
             if unsafe { name_eq(name, name_len, m) } {
-                let out = str_strip_chars(recv, a, l, r);
-                p2w_release(a);
-                return out;
+                let out = str_strip_chars(recv, a, l, r)?;
+                return Ok(out);
             }
         }
         for (m, kind) in [(&b"ljust"[..], 0), (b"rjust", 1), (b"center", 2)] {
             if unsafe { name_eq(name, name_len, m) } {
-                let out = str_just(recv, a, V_NONE, kind);
-                p2w_release(a);
-                return out;
+                let out = str_just(recv, a, V_NONE, kind)?;
+                return Ok(out);
             }
         }
     }
@@ -4156,20 +4877,18 @@ pub unsafe extern "C" fn p2w_method1(
     // search), matching `$py_count`/`$py_index_of`'s shared dispatch.
     if is_heap(recv) && matches!(obj_tag(recv), T_STR | T_LIST | T_TUPLE) {
         if unsafe { name_eq(name, name_len, b"count") } {
-            let r = py_count(recv, a);
-            p2w_release(a);
-            return r;
+            let r = py_count(recv, a)?;
+            return Ok(r);
         }
         if unsafe { name_eq(name, name_len, b"index") } {
-            let r = py_index_of(recv, a);
-            p2w_release(a);
-            return r;
+            let r = py_index_of(recv, a)?;
+            return Ok(r);
         }
     }
     if is_heap(recv) && obj_tag(recv) == T_LIST {
         if unsafe { name_eq(name, name_len, b"append") } {
-            list_push(recv as usize, a);
-            return V_NONE;
+            list_push(recv as usize, held.give());
+            return Ok(V_NONE);
         }
         if unsafe { name_eq(name, name_len, b"pop") } {
             let o = recv as usize;
@@ -4177,15 +4896,15 @@ pub unsafe extern "C" fn p2w_method1(
             // CPython checks emptiness before the index: `[].pop(5)` is
             // "pop from empty list", not an index error.
             if n == 0 {
-                trap(messages::INDEX_POP_EMPTY.text);
+                return Err(raise(&messages::INDEX_POP_EMPTY));
             }
             let k = match num(a) {
                 Some(k) => k,
-                None => trap_msg(&messages::TYPE_EXPECTED_NUMBER, type_label(a)),
+                None => return Err(raise_type(&messages::TYPE_EXPECTED_NUMBER, type_label(a))),
             };
             let r = if k < 0 { k + n } else { k };
             if r < 0 || r >= n {
-                trap(messages::INDEX_POP_RANGE.text);
+                return Err(raise(&messages::INDEX_POP_RANGE));
             }
             let i = r as usize;
             let v = list_get(o, i);
@@ -4194,27 +4913,25 @@ pub unsafe extern "C" fn p2w_method1(
                 list_set_at(o, j, list_get(o, j + 1));
             }
             set_len(o, coll_len(o) - 1);
-            return v;
+            return Ok(v);
         }
         if unsafe { name_eq(name, name_len, b"extend") } {
-            list_extend_impl(recv, a);
-            p2w_release(a);
-            return V_NONE;
+            list_extend_impl(recv, a)?;
+            return Ok(V_NONE);
         }
         // `xs.remove(x)` — drop the first element equal to x (by ==, so
         // `[1, 2].remove(2.0)` finds the 2), or ValueError.
         if unsafe { name_eq(name, name_len, b"remove") } {
             let o = recv as usize;
-            let Some(i) = (0..coll_len(o)).find(|&i| value_eq(list_get(o, i), a)) else {
-                trap(messages::VALUE_LIST_REMOVE.text);
+            let Some(i) = find_first(coll_len(o), |i| value_eq(list_get(o, i), a))? else {
+                return Err(raise(&messages::VALUE_LIST_REMOVE));
             };
             p2w_release(list_get(o, i));
             for j in i..(coll_len(o) - 1) {
                 list_set_at(o, j, list_get(o, j + 1));
             }
             set_len(o, coll_len(o) - 1);
-            p2w_release(a);
-            return V_NONE;
+            return Ok(V_NONE);
         }
     }
     // `d.pop(key)` — remove the pair and hand its value out (owned). Backs
@@ -4224,99 +4941,120 @@ pub unsafe extern "C" fn p2w_method1(
     // to us: release it after the lookup.
     if is_heap(recv) && obj_tag(recv) == T_DICT && unsafe { name_eq(name, name_len, b"get") } {
         let o = recv as usize;
-        let r = match dict_find(o, a) {
+        let r = match dict_find(o, a)? {
             Some(i) => owned(dict_val(o, i)),
             None => V_NONE,
         };
-        p2w_release(a);
-        return r;
+        return Ok(r);
     }
     if is_heap(recv) && obj_tag(recv) == T_DICT && unsafe { name_eq(name, name_len, b"update") } {
-        dict_update_impl(recv, a);
-        p2w_release(a);
-        return V_NONE;
+        dict_update_impl(recv, a)?;
+        return Ok(V_NONE);
     }
     // `d.setdefault(key)` — the 1-arg form; default is implicitly `None`,
     // the same split `dict.get` uses between `p2w_method1`/`p2w_method2`.
     if is_heap(recv) && obj_tag(recv) == T_DICT && unsafe { name_eq(name, name_len, b"setdefault") }
     {
-        return dict_setdefault_impl(recv, a, V_NONE);
+        return dict_setdefault_impl(recv, held.give(), V_NONE);
     }
     if is_heap(recv) && obj_tag(recv) == T_DICT && unsafe { name_eq(name, name_len, b"pop") } {
         let o = recv as usize;
-        let Some(i) = dict_find(o, a) else {
-            trap_key(a);
+        let Some(i) = dict_find(o, a)? else {
+            return Err(raise_key(a));
         };
-        p2w_release(dict_key(o, i)); // drop the stored key
-        let v = dict_val(o, i); // transfer the value out to the caller
-        let len = coll_len(o);
-        // shift the tail pairs (8 bytes each) down by one, then shrink.
-        for j in i..(len - 1) {
-            let src = coll_data(o) + (j + 1) * 8;
-            let dst = coll_data(o) + j * 8;
-            wr(dst, rd(src));
-            wr(dst + 4, rd(src + 4));
-        }
-        set_len(o, len - 1);
-        p2w_release(a); // the search key was transferred to us
-        return v;
+        let v = dict_take(o, i);
+        return Ok(v);
     }
     // Set methods. The argument `a` is transferred to us; `add` stores it (or
     // releases a duplicate), the rest read it and release it before returning.
+    if is_frozen(recv) {
+        for m in [
+            &b"add"[..],
+            b"discard",
+            b"remove",
+            b"update",
+            b"intersection_update",
+            b"difference_update",
+            b"symmetric_difference_update",
+        ] {
+            if unsafe { name_eq(name, name_len, m) } {
+                return Ok(unsafe { try_no_such_method(recv, name, name_len)? });
+            }
+        }
+    }
     if is_heap(recv) && obj_tag(recv) == T_SET {
         let o = recv as usize;
         if unsafe { name_eq(name, name_len, b"add") } {
-            p2w_set_add(recv, a);
-            return V_NONE;
+            try_set_add(recv, held.give())?;
+            return Ok(V_NONE);
         }
         if unsafe { name_eq(name, name_len, b"discard") } {
-            set_remove(o, a);
-            p2w_release(a);
-            return V_NONE;
+            set_remove(o, a)?;
+            return Ok(V_NONE);
         }
         if unsafe { name_eq(name, name_len, b"remove") } {
-            // Trap BEFORE releasing: trap_key reads the key's bytes for the
-            // message, and a trap never returns, so the ref just leaks.
-            if !coll_contains(o, a) {
-                trap_key(a);
+            must_hash(a, true)?;
+            if !coll_contains(o, a)? {
+                return Err(raise_key(a));
             }
-            set_remove(o, a);
-            p2w_release(a);
-            return V_NONE;
+            set_remove(o, a)?;
+            return Ok(V_NONE);
         }
         // other-set operations: new set, then release the argument.
-        let op: Option<fn(usize, usize) -> Value> = if unsafe { name_eq(name, name_len, b"union") }
-        {
-            Some(set_union)
-        } else if unsafe { name_eq(name, name_len, b"intersection") } {
-            Some(set_intersect)
-        } else if unsafe { name_eq(name, name_len, b"difference") } {
-            Some(set_difference)
-        } else if unsafe { name_eq(name, name_len, b"symmetric_difference") } {
-            Some(set_symdiff)
-        } else {
-            None
-        };
+        let op: Option<fn(usize, usize) -> R<Value>> =
+            if unsafe { name_eq(name, name_len, b"union") } {
+                Some(set_union)
+            } else if unsafe { name_eq(name, name_len, b"intersection") } {
+                Some(set_intersect)
+            } else if unsafe { name_eq(name, name_len, b"difference") } {
+                Some(set_difference)
+            } else if unsafe { name_eq(name, name_len, b"symmetric_difference") } {
+                Some(set_symdiff)
+            } else {
+                None
+            };
         if let Some(f) = op {
-            if !(is_heap(a) && obj_tag(a) == T_SET) {
-                trap("set method expects a set argument");
-            }
-            let r = f(o, a as usize);
-            p2w_release(a);
-            return r;
+            let a = Held(as_set(held.give())?);
+            let r = f(o, a.0 as usize)?;
+            return Ok(r);
+        }
+        // The in-place forms: the same operation, and the set takes the
+        // result's contents, as `|=` does.
+        let op: Option<fn(usize, usize) -> R<Value>> =
+            if unsafe { name_eq(name, name_len, b"update") } {
+                Some(set_union)
+            } else if unsafe { name_eq(name, name_len, b"intersection_update") } {
+                Some(set_intersect)
+            } else if unsafe { name_eq(name, name_len, b"difference_update") } {
+                Some(set_difference)
+            } else if unsafe { name_eq(name, name_len, b"symmetric_difference_update") } {
+                Some(set_symdiff)
+            } else {
+                None
+            };
+        if let Some(f) = op {
+            let a = Held(as_set(held.give())?);
+            let r = f(o, a.0 as usize)?;
+            p2w_release(p2w_inplace(recv, r));
+            return Ok(V_NONE);
+        }
+        if unsafe { name_eq(name, name_len, b"isdisjoint") } {
+            let a = Held(as_set(held.give())?);
+            let common = Held(set_intersect(o, a.0 as usize)?);
+            return Ok(make_bool(coll_len(common.0 as usize) == 0));
         }
         if unsafe { name_eq(name, name_len, b"issubset") } {
-            let r = make_bool(is_heap(a) && obj_tag(a) == T_SET && set_subset(o, a as usize));
-            p2w_release(a);
-            return r;
+            let a = Held(as_set(held.give())?);
+            let r = make_bool(set_subset(o, a.0 as usize)?);
+            return Ok(r);
         }
         if unsafe { name_eq(name, name_len, b"issuperset") } {
-            let r = make_bool(is_heap(a) && obj_tag(a) == T_SET && set_subset(a as usize, o));
-            p2w_release(a);
-            return r;
+            let a = Held(as_set(held.give())?);
+            let r = make_bool(set_subset(a.0 as usize, o)?);
+            return Ok(r);
         }
     }
-    trap("method not supported in the native backend yet")
+    Ok(unsafe { try_no_such_method(recv, name, name_len)? })
 }
 
 /// `recv.method(a, b)` — 2-argument methods (`dict.get`'s default form,
@@ -4332,30 +5070,47 @@ pub unsafe extern "C" fn p2w_method2(
     a: Value,
     b: Value,
 ) -> Value {
+    or_zero(unsafe { try_method2(recv, name, name_len, a, b) })
+}
+
+unsafe fn try_method2(recv: Value, name: *const u8, name_len: i32, a: Value, b: Value) -> R<Value> {
     demote(recv);
     demote(a);
     demote(b); // packed -> list (see demote)
+    let (held_a, held_b) = (Held(a), Held(b)); // the arguments are ours
+    // The set methods CPython lets take several arguments take one here.
+    if is_heap(recv) && obj_tag(recv) == T_SET {
+        for m in [
+            &b"union"[..],
+            b"intersection",
+            b"difference",
+            b"update",
+            b"intersection_update",
+            b"difference_update",
+        ] {
+            if unsafe { name_eq(name, name_len, m) } {
+                return Err(raise(&messages::TYPE_SET_ONE_ARGUMENT));
+            }
+        }
+    }
     if is_heap(recv) && obj_tag(recv) == T_STR && unsafe { name_eq(name, name_len, b"replace") } {
         let r = str_replace(recv, a, b);
-        p2w_release(a);
-        p2w_release(b);
-        return r;
+        return Ok(r);
     }
     if is_heap(recv) && obj_tag(recv) == T_STR {
         for (m, kind) in [(&b"ljust"[..], 0), (b"rjust", 1), (b"center", 2)] {
             if unsafe { name_eq(name, name_len, m) } {
-                let out = str_just(recv, a, b, kind);
-                p2w_release(a);
-                p2w_release(b);
-                return out;
+                let out = str_just(recv, a, b, kind)?;
+                return Ok(out);
             }
         }
     }
     if is_heap(recv) && obj_tag(recv) == T_LIST && unsafe { name_eq(name, name_len, b"insert") } {
-        let idx = as_int(a);
-        p2w_release(a);
-        list_insert_impl(recv as usize, idx, b); // `b` is stored, not released
-        return V_NONE;
+        let Some(idx) = num(a) else {
+            return Err(raise_type(&messages::TYPE_NOT_AN_INTEGER, type_label(a)));
+        };
+        list_insert_impl(recv as usize, idx, held_b.give()); // `b` is stored, not released
+        return Ok(V_NONE);
     }
     // `d.get(key, default)` — CPython's idiom for a lookup that can't raise
     // (the thing to teach before exceptions). Both args were transferred:
@@ -4363,43 +5118,60 @@ pub unsafe extern "C" fn p2w_method2(
     // (still owned) when the key is absent, released when it was found.
     if is_heap(recv) && obj_tag(recv) == T_DICT && unsafe { name_eq(name, name_len, b"get") } {
         let o = recv as usize;
-        let r = match dict_find(o, a) {
-            Some(i) => {
-                p2w_release(b);
-                owned(dict_val(o, i))
-            }
-            None => b,
+        let r = match dict_find(o, a)? {
+            Some(i) => owned(dict_val(o, i)),
+            None => held_b.give(),
         };
-        p2w_release(a);
-        return r;
+        return Ok(r);
     }
     if is_heap(recv) && obj_tag(recv) == T_DICT && unsafe { name_eq(name, name_len, b"setdefault") }
     {
-        return dict_setdefault_impl(recv, a, b);
+        return dict_setdefault_impl(recv, held_a.give(), held_b.give());
     }
-    trap("method not supported in the native backend yet")
+    // `d.pop(key, default)`: the default, still owned, when there is no key.
+    if is_heap(recv) && obj_tag(recv) == T_DICT && unsafe { name_eq(name, name_len, b"pop") } {
+        let o = recv as usize;
+        let r = match dict_find(o, a)? {
+            Some(i) => dict_take(o, i),
+            None => held_b.give(),
+        };
+        return Ok(r);
+    }
+    Ok(unsafe { try_no_such_method(recv, name, name_len)? })
 }
 
 // --- printing --------------------------------------------------------------
 
 /// Write a value's `str()` form via the byte sink `out` (no trailing newline).
 /// Generic so the formatting logic is testable without the device's putc.
-fn write_value(v: Value, out: &mut impl FnMut(u8)) {
+fn write_value(v: Value, out: &mut impl FnMut(u8)) -> R<()> {
     if is_int(v) {
         write_int(as_int(v), out);
-        return;
+        return Ok(());
     } else if is_float(v) {
         write_float(as_f64(v), out);
-        return;
+        return Ok(());
     } else if v == V_TRUE {
-        return write_bytes(b"True", out);
+        return {
+            write_bytes(b"True", out);
+            Ok(())
+        };
     } else if v == V_FALSE {
-        return write_bytes(b"False", out);
+        return {
+            write_bytes(b"False", out);
+            Ok(())
+        };
     } else if v == V_NONE {
-        return write_bytes(b"None", out);
+        return {
+            write_bytes(b"None", out);
+            Ok(())
+        };
     }
     if !is_heap(v) {
-        return write_bytes(b"<object>", out);
+        return {
+            write_bytes(b"<object>", out);
+            Ok(())
+        };
     }
     let o = v as usize;
     match obj_tag(v) {
@@ -4415,7 +5187,7 @@ fn write_value(v: Value, out: &mut impl FnMut(u8)) {
                 if i > 0 {
                     write_bytes(b", ", out);
                 }
-                write_repr(list_get(o, i), out);
+                write_repr(list_get(o, i), out)?;
             }
             out(b']');
         }
@@ -4426,7 +5198,7 @@ fn write_value(v: Value, out: &mut impl FnMut(u8)) {
                 if i > 0 {
                     write_bytes(b", ", out);
                 }
-                write_repr(list_get(o, i), out);
+                write_repr(list_get(o, i), out)?;
             }
             if n == 1 {
                 out(b','); // a 1-tuple keeps its trailing comma: (5,)
@@ -4439,9 +5211,9 @@ fn write_value(v: Value, out: &mut impl FnMut(u8)) {
                 if i > 0 {
                     write_bytes(b", ", out);
                 }
-                write_repr(dict_key(o, i), out);
+                write_repr(dict_key(o, i), out)?;
                 write_bytes(b": ", out);
-                write_repr(dict_val(o, i), out);
+                write_repr(dict_val(o, i), out)?;
             }
             out(b'}');
         }
@@ -4452,10 +5224,15 @@ fn write_value(v: Value, out: &mut impl FnMut(u8)) {
             // no_std + zero-allocation (set elements are unique, so a
             // strictly-greater-than-last scan visits each exactly once).
             let n = coll_len(o);
+            // A frozenset shows as `frozenset({...})`, or `frozenset()`.
+            let frozen = is_frozen(v);
+            if frozen {
+                write_bytes(b"frozenset(", out);
+            }
             if n == 0 {
                 // `{}` is an empty dict; CPython shows an empty set as set().
-                write_bytes(b"set()", out);
-                return;
+                write_bytes(if frozen { &b")"[..] } else { b"set()" }, out);
+                return Ok(());
             }
             out(b'{');
             let all_num = (0..n).all(|i| {
@@ -4498,7 +5275,7 @@ fn write_value(v: Value, out: &mut impl FnMut(u8)) {
                     if printed > 0 {
                         write_bytes(b", ", out);
                     }
-                    write_repr(e, out);
+                    write_repr(e, out)?;
                     last = e;
                 }
             } else {
@@ -4506,10 +5283,13 @@ fn write_value(v: Value, out: &mut impl FnMut(u8)) {
                     if i > 0 {
                         write_bytes(b", ", out);
                     }
-                    write_repr(list_get(o, i), out);
+                    write_repr(list_get(o, i), out)?;
                 }
             }
             out(b'}');
+            if frozen {
+                out(b')');
+            }
         }
         T_IARRAY => {
             // A packed int array prints like a list; elements are raw ints.
@@ -4535,7 +5315,7 @@ fn write_value(v: Value, out: &mut impl FnMut(u8)) {
         T_OBJECT => {
             // The module knows the class names and __str__/__repr__ methods;
             // ask it (generated switch), print the returned string, drop it.
-            let s = unsafe { p2w_obj_repr(v) };
+            let s = call_obj_repr(v)?;
             for i in 0..str_len(s) {
                 out(str_byte(s, i));
             }
@@ -4550,11 +5330,12 @@ fn write_value(v: Value, out: &mut impl FnMut(u8)) {
         }
         _ => write_bytes(b"<object>", out),
     }
+    Ok(())
 }
 
 /// Like `write_value`, but strings are quoted (the `repr()` form used *inside*
 /// containers, matching Python).
-fn write_repr(v: Value, out: &mut impl FnMut(u8)) {
+fn write_repr(v: Value, out: &mut impl FnMut(u8)) -> R<()> {
     if is_heap(v) && obj_tag(v) == T_STR {
         out(b'\'');
         for i in 0..str_len(v) {
@@ -4563,14 +5344,15 @@ fn write_repr(v: Value, out: &mut impl FnMut(u8)) {
         out(b'\'');
     } else if is_heap(v) && obj_tag(v) == T_OBJECT {
         // An instance's repr is its __repr__ (CPython; not __str__).
-        let s = unsafe { p2w_obj_repr_r(v) };
+        let s = call_obj_repr_r(v)?;
         for i in 0..str_len(s) {
             out(str_byte(s, i));
         }
         p2w_release(s);
     } else {
-        write_value(v, out);
+        write_value(v, out)?;
     }
+    Ok(())
 }
 
 fn write_bytes(b: &[u8], out: &mut impl FnMut(u8)) {
@@ -4780,8 +5562,13 @@ unsafe extern "C" {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_print(v: Value) {
-    write_value(v, &mut |c| unsafe { p2w_putc(c) });
+    let _ = try_print(v);
+}
+
+fn try_print(v: Value) -> R<()> {
+    try_write(v)?;
     unsafe { p2w_putc(b'\n') };
+    Ok(())
 }
 
 /// Write one value's `str()` form with NO trailing newline — the building block
@@ -4789,7 +5576,29 @@ pub extern "C" fn p2w_print(v: Value) {
 /// newline (all emitted by the caller via [`p2w_write_char`]). Borrows `v`.
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_write(v: Value) {
-    write_value(v, &mut |c| unsafe { p2w_putc(c) });
+    let _ = try_write(v);
+}
+
+fn try_write(v: Value) -> R<()> {
+    // A program's own `__repr__` can print, or raise, so the whole text is made
+    // before any of it is written, as in CPython.
+    let text = Held(if holds_object(v) { try_str_of(v)? } else { 0 });
+    let v = if text.0 != 0 { text.0 } else { v };
+    write_value(v, &mut |c| unsafe { p2w_putc(c) })
+}
+
+/// Does this list, tuple, set or dict hold an instance, at any depth?
+fn holds_object(v: Value) -> bool {
+    if !is_heap(v) {
+        return false;
+    }
+    let o = v as usize;
+    let inside = |v: Value| is_obj(v) || holds_object(v);
+    match obj_tag(v) {
+        T_LIST | T_TUPLE | T_SET => (0..coll_len(o)).any(|i| inside(list_get(o, i))),
+        T_DICT => (0..coll_len(o)).any(|i| inside(dict_key(o, i)) || inside(dict_val(o, i))),
+        _ => false,
+    }
 }
 
 /// Emit a single byte (a `print` separator space or the closing newline).
@@ -4798,56 +5607,46 @@ pub extern "C" fn p2w_write_char(c: i32) {
     unsafe { p2w_putc(c as u8) };
 }
 
+/// A variable's value is about to be used: NameError if it has none yet. An
+/// unset slot holds 0, which is no value's word. The compiler calls this only
+/// where a read might come too early (src/unset.rs).
+#[unsafe(no_mangle)]
+pub extern "C" fn p2w_need_set(v: Value) {
+    let _ = try_need_set(v);
+}
+
+fn try_need_set(v: Value) -> R<()> {
+    if v == 0 {
+        return Err(raise(&messages::NAME_USE_BEFORE_ASSIGN));
+    }
+    Ok(())
+}
+
 /// `input(prompt)` — write the prompt (no newline), then read one line from
 /// the platform byte source into a fresh heap string. The trailing newline is
-/// stripped (and `\r` ignored, for CRLF hosts); end-of-input yields whatever
-/// was read so far (an empty string at immediate EOF — a friendlier device
-/// behavior than CPython's EOFError, noted in PYTHON_COMPAT.md). BORROWS
-/// `prompt` (`V_NONE` for none); returns an owned string.
+/// stripped (and `\r` ignored, for CRLF hosts). End-of-input ends the last
+/// line; with nothing read at all it is CPython's EOFError. (A board waits for
+/// its serial line instead, so it never gets there.) BORROWS `prompt` (`V_NONE` for none); returns an owned string.
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_input(prompt: Value) -> Value {
+    or_zero(try_input(prompt))
+}
+
+fn try_input(prompt: Value) -> R<Value> {
     if is_heap(prompt) && obj_tag(prompt) == T_STR {
         for i in 0..str_len(prompt) {
             unsafe { p2w_putc(str_byte(prompt, i)) };
         }
     }
-    // Grow-by-doubling heap string (no_std: no Vec) — same consume-and-copy
-    // shape as p2w_add_assign's grow path.
-    let mut cap = 32usize;
-    let mut p = alloc(12 + cap);
-    wr(p, T_STR);
-    wr(p + 4, 1);
-    live_inc();
-    let mut n = 0usize;
+    let mut line = Text::new();
     loop {
-        let c = unsafe { p2w_getc() };
-        if c < 0 || c == i32::from(b'\n') {
-            break;
+        match unsafe { p2w_getc() } {
+            c if c < 0 && line.len == 0 => return Err(raise(&messages::INPUT_END)),
+            c if c < 0 || c == i32::from(b'\n') => return Ok(line.finish()),
+            c if c == i32::from(b'\r') => {}
+            c => line.push(c as u8),
         }
-        if c == i32::from(b'\r') {
-            continue;
-        }
-        if n == cap {
-            cap *= 2;
-            let np = alloc(12 + cap);
-            if np == 0 {
-                trap("out of memory");
-            }
-            wr(np, T_STR);
-            wr(np + 4, 1);
-            live_inc();
-            wr(np + 8, n as u32);
-            for i in 0..n {
-                wr_byte(np + 12 + i, rd_byte(p + 12 + i));
-            }
-            p2w_release(p as Value);
-            p = np;
-        }
-        wr_byte(p + 12 + n, c as u8);
-        n += 1;
     }
-    wr(p + 8, n as u32);
-    p as Value
 }
 
 /// `format(v, spec)` with the spec pre-parsed by the compiler (same contract
@@ -4864,14 +5663,18 @@ pub extern "C" fn p2w_format(
     fill: i32,
     align: i32,
 ) -> Value {
+    or_zero(try_format(v, float_kind, prec, width, fill, align))
+}
+
+fn try_format(v: Value, float_kind: i32, prec: i32, width: i32, fill: i32, align: i32) -> R<Value> {
     let s = if float_kind != 0 {
-        float_text(p2w_unbox_float(v), float_kind as u8, prec)
+        float_text(try_unbox_float(v)?, float_kind as u8, prec)
     } else {
-        p2w_str_of(v)
+        try_str_of(v)?
     };
     let n = str_len(s);
     if width <= 0 || n >= width as usize {
-        return s;
+        return Ok(s);
     }
     let eff_align = if align == 3 {
         // Auto: numbers right-align, everything else left (browser parity).
@@ -4904,7 +5707,7 @@ pub extern "C" fn p2w_format(
         wr_byte(p + 12 + i, b);
     }
     p2w_release(s);
-    p as Value
+    Ok(p as Value)
 }
 
 /// A float format (`kind` is the type character: `f F e E g G %`, or `n`
@@ -4931,87 +5734,173 @@ fn float_text(x: f64, kind: u8, prec: i32) -> Value {
 
 // --- math + random ----------------------------------------------------------
 //
-// The same pinned `libm` the WASM backend compiled to WAT (src/math_wat.rs),
-// so the two targets agree to the LAST BIT; xorshift64* below must stay
+// Transcendentals are the CORE-MATH port the WASM backend compiled to WAT
+// (src/math_wat.rs), so the two targets agree to the LAST BIT; the `libm`
+// crate supplies only exact operations. xorshift64* below must stay
 // bit-identical to the WAT `$rnd_next` and the Stepper's `rnd_next` — a
 // divergence is a language fork.
 
-fn math1(v: Value, f: fn(f64) -> f64) -> Value {
-    match fnum(v) {
+fn math1(v: Value, f: fn(f64) -> f64) -> R<Value> {
+    Ok(match fnum(v) {
         Some(x) => float_alloc(f(x)),
-        None => trap_msg(&messages::TYPE_EXPECTED_NUMBER, type_label(v)),
+        None => return Err(raise_type(&messages::TYPE_EXPECTED_NUMBER, type_label(v))),
+    })
+}
+
+/// `math1` with CPython's errors: nan from a number is a domain error, and
+/// infinity from a finite one is past the range, or at a `pole` (log(0)) a
+/// domain error.
+fn math1_checked(v: Value, f: fn(f64) -> f64, pole: bool) -> R<Value> {
+    let Some(x) = fnum(v) else {
+        return Err(raise_type(&messages::TYPE_EXPECTED_NUMBER, type_label(v)));
+    };
+    let r = f(x);
+    if r.is_nan() && !x.is_nan() {
+        return Err(raise(&messages::MATH_DOMAIN));
     }
+    if r.is_infinite() && x.is_finite() {
+        return Err(raise(if pole {
+            &messages::MATH_DOMAIN
+        } else {
+            &messages::MATH_RANGE
+        }));
+    }
+    Ok(float_alloc(r))
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_math_exp(v: Value) -> Value {
-    math1(v, crmath::cr_exp)
+    or_zero(try_math_exp(v))
+}
+
+fn try_math_exp(v: Value) -> R<Value> {
+    math1_checked(v, crmath::cr_exp, false)
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_math_log(v: Value) -> Value {
-    math1(v, crmath::cr_log)
+    or_zero(try_math_log(v))
+}
+
+fn try_math_log(v: Value) -> R<Value> {
+    math1_checked(v, crmath::cr_log, true)
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_math_log2(v: Value) -> Value {
-    math1(v, crmath::cr_log2)
+    or_zero(try_math_log2(v))
+}
+
+fn try_math_log2(v: Value) -> R<Value> {
+    math1_checked(v, crmath::cr_log2, true)
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_math_log10(v: Value) -> Value {
-    math1(v, crmath::cr_log10)
+    or_zero(try_math_log10(v))
 }
-fn math_test(v: Value, f: fn(f64) -> bool) -> Value {
-    match fnum(v) {
+
+fn try_math_log10(v: Value) -> R<Value> {
+    math1_checked(v, crmath::cr_log10, true)
+}
+fn math_test(v: Value, f: fn(f64) -> bool) -> R<Value> {
+    Ok(match fnum(v) {
         Some(x) => make_bool(f(x)),
-        None => trap_msg(&messages::TYPE_EXPECTED_NUMBER, type_label(v)),
-    }
+        None => return Err(raise_type(&messages::TYPE_EXPECTED_NUMBER, type_label(v))),
+    })
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_math_isfinite(v: Value) -> Value {
+    or_zero(try_math_isfinite(v))
+}
+
+fn try_math_isfinite(v: Value) -> R<Value> {
     math_test(v, f64::is_finite)
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_math_isinf(v: Value) -> Value {
+    or_zero(try_math_isinf(v))
+}
+
+fn try_math_isinf(v: Value) -> R<Value> {
     math_test(v, f64::is_infinite)
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_math_isnan(v: Value) -> Value {
+    or_zero(try_math_isnan(v))
+}
+
+fn try_math_isnan(v: Value) -> R<Value> {
     math_test(v, f64::is_nan)
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_math_sqrt(v: Value) -> Value {
-    math1(v, libm::sqrt)
+    or_zero(try_math_sqrt(v))
+}
+
+fn try_math_sqrt(v: Value) -> R<Value> {
+    math1_checked(v, libm::sqrt, false)
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_math_fabs(v: Value) -> Value {
+    or_zero(try_math_fabs(v))
+}
+
+fn try_math_fabs(v: Value) -> R<Value> {
     math1(v, libm::fabs)
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_math_sin(v: Value) -> Value {
-    math1(v, crmath::cr_sin)
+    or_zero(try_math_sin(v))
+}
+
+fn try_math_sin(v: Value) -> R<Value> {
+    math1_checked(v, crmath::cr_sin, false)
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_math_cos(v: Value) -> Value {
-    math1(v, crmath::cr_cos)
+    or_zero(try_math_cos(v))
+}
+
+fn try_math_cos(v: Value) -> R<Value> {
+    math1_checked(v, crmath::cr_cos, false)
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_math_tan(v: Value) -> Value {
-    math1(v, crmath::cr_tan)
+    or_zero(try_math_tan(v))
+}
+
+fn try_math_tan(v: Value) -> R<Value> {
+    math1_checked(v, crmath::cr_tan, false)
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_math_asin(v: Value) -> Value {
-    math1(v, crmath::cr_asin)
+    or_zero(try_math_asin(v))
+}
+
+fn try_math_asin(v: Value) -> R<Value> {
+    math1_checked(v, crmath::cr_asin, false)
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_math_acos(v: Value) -> Value {
-    math1(v, crmath::cr_acos)
+    or_zero(try_math_acos(v))
+}
+
+fn try_math_acos(v: Value) -> R<Value> {
+    math1_checked(v, crmath::cr_acos, false)
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_math_atan(v: Value) -> Value {
+    or_zero(try_math_atan(v))
+}
+
+fn try_math_atan(v: Value) -> R<Value> {
     math1(v, crmath::cr_atan)
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_math_tanh(v: Value) -> Value {
+    or_zero(try_math_tanh(v))
+}
+
+fn try_math_tanh(v: Value) -> R<Value> {
     math1(v, crmath::cr_tanh)
 }
 
@@ -5021,63 +5910,95 @@ const RAD_PER_DEG: f64 = core::f64::consts::PI / 180.0;
 const DEG_PER_RAD: f64 = 180.0 / core::f64::consts::PI;
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_math_radians(v: Value) -> Value {
+    or_zero(try_math_radians(v))
+}
+
+fn try_math_radians(v: Value) -> R<Value> {
     math1(v, |x| x * RAD_PER_DEG)
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_math_degrees(v: Value) -> Value {
+    or_zero(try_math_degrees(v))
+}
+
+fn try_math_degrees(v: Value) -> R<Value> {
     math1(v, |x| x * DEG_PER_RAD)
 }
 
 /// `math.floor`/`.ceil`/`.trunc` — CPython returns an `int`, not a float
-/// (unlike `fabs`/`sqrt`/etc). `f(x) as i32` is a direct, SATURATING f64->i32
-/// cast (Rust's defined `as` semantics: out-of-range clamps to i32::MIN/MAX,
-/// NaN -> 0) — the same thing WASM's `i32.trunc_sat_f64_s` does, applied to
-/// the SAME width; widening through `i64` first (as `make_int` expects)
-/// without this would wrap instead of saturate on an extreme input and
-/// disagree with the WASM backend.
-fn math1_to_int(v: Value, f: fn(f64) -> f64) -> Value {
-    match fnum(v) {
-        Some(x) => make_int(f(x) as i32 as i64),
-        None => trap_msg(&messages::TYPE_EXPECTED_NUMBER, type_label(v)),
-    }
+/// (unlike `fabs`/`sqrt`/etc).
+fn math1_to_int(v: Value, f: fn(f64) -> f64) -> R<Value> {
+    Ok(match fnum(v) {
+        Some(x) => make_int(float_to_int(f(x))?),
+        None => return Err(raise_type(&messages::TYPE_EXPECTED_NUMBER, type_label(v))),
+    })
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_math_floor(v: Value) -> Value {
+    or_zero(try_math_floor(v))
+}
+
+fn try_math_floor(v: Value) -> R<Value> {
     math1_to_int(v, libm::floor)
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_math_ceil(v: Value) -> Value {
+    or_zero(try_math_ceil(v))
+}
+
+fn try_math_ceil(v: Value) -> R<Value> {
     math1_to_int(v, libm::ceil)
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_math_trunc(v: Value) -> Value {
+    or_zero(try_math_trunc(v))
+}
+
+fn try_math_trunc(v: Value) -> R<Value> {
     math1_to_int(v, libm::trunc)
 }
 
 /// `math.pow` is ALWAYS float (CPython), unlike the `**` operator.
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_math_pow(a: Value, b: Value) -> Value {
-    match (fnum(a), fnum(b)) {
-        (Some(x), Some(y)) => float_alloc(crmath::cr_pow(x, y)),
-        _ => trap_num2(a, b),
-    }
+    or_zero(try_math_pow(a, b))
+}
+
+fn try_math_pow(a: Value, b: Value) -> R<Value> {
+    Ok(match (fnum(a), fnum(b)) {
+        (Some(x), Some(y)) => float_alloc(checked_pow(
+            x,
+            y,
+            &messages::MATH_DOMAIN,
+            &messages::MATH_DOMAIN,
+        )?),
+        _ => return Err(raise_num2(a, b)),
+    })
 }
 
 /// `math.atan2(y, x)` — the angle of the point (x, y), in radians.
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_math_atan2(a: Value, b: Value) -> Value {
-    match (fnum(a), fnum(b)) {
+    or_zero(try_math_atan2(a, b))
+}
+
+fn try_math_atan2(a: Value, b: Value) -> R<Value> {
+    Ok(match (fnum(a), fnum(b)) {
         (Some(y), Some(x)) => float_alloc(crmath::cr_atan2(y, x)),
-        _ => trap_num2(a, b),
-    }
+        _ => return Err(raise_num2(a, b)),
+    })
 }
 /// `math.hypot(x, y)` — the distance from the origin to (x, y).
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_math_hypot(a: Value, b: Value) -> Value {
-    match (fnum(a), fnum(b)) {
+    or_zero(try_math_hypot(a, b))
+}
+
+fn try_math_hypot(a: Value, b: Value) -> R<Value> {
+    Ok(match (fnum(a), fnum(b)) {
         (Some(x), Some(y)) => float_alloc(crmath::cr_hypot(x, y)),
-        _ => trap_num2(a, b),
-    }
+        _ => return Err(raise_num2(a, b)),
+    })
 }
 
 static mut RND: u64 = 1;
@@ -5111,10 +6032,15 @@ pub extern "C" fn p2w_rnd_init() {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_rnd_seed(n: Value) {
+    let _ = try_rnd_seed(n);
+}
+
+fn try_rnd_seed(n: Value) -> R<()> {
     match num(n) {
         Some(x) => rnd_seed(x as i32),
-        None => trap_msg(&messages::TYPE_EXPECTED_NUMBER, type_label(n)),
+        None => return Err(raise_type(&messages::TYPE_EXPECTED_NUMBER, type_label(n))),
     }
+    Ok(())
 }
 
 /// 53 uniform bits -> [0, 1), CPython's random() range.
@@ -5127,26 +6053,34 @@ pub extern "C" fn p2w_random() -> Value {
 /// modulo is exact; bias is negligible against a 64-bit draw.
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_randint(a: Value, b: Value) -> Value {
+    or_zero(try_randint(a, b))
+}
+
+fn try_randint(a: Value, b: Value) -> R<Value> {
     let (Some(a), Some(b)) = (num(a), num(b)) else {
-        trap_num2(a, b);
+        return Err(raise_num2(a, b));
     };
     if a > b {
-        trap(messages::VALUE_RANDINT_ORDER.text);
+        return Err(raise(&messages::VALUE_RANDINT_ORDER));
     }
     let span = (b - a + 1) as u64;
-    make_int(a + (rnd_next() % span) as i64)
+    Ok(make_int(a + (rnd_next() % span) as i64))
 }
 
 /// A uniform element of any container `p2w_len` accepts (owned).
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_choice(xs: Value) -> Value {
+    or_zero(try_choice(xs))
+}
+
+fn try_choice(xs: Value) -> R<Value> {
     demote(xs); // packed -> list (see demote)
     if !(is_heap(xs) && matches!(obj_tag(xs), T_STR | T_LIST | T_DICT | T_SET | T_TUPLE)) {
-        trap_msg(&messages::TYPE_NO_LEN, type_label(xs));
+        return Err(raise_type(&messages::TYPE_NO_LEN, type_label(xs)));
     }
     let n = container_len(xs);
     if n == 0 {
-        trap(messages::INDEX_CHOICE_EMPTY.text);
+        return Err(raise(&messages::INDEX_CHOICE_EMPTY));
     }
     element_at(xs, (rnd_next() % n as u64) as usize)
 }
@@ -5155,9 +6089,13 @@ pub extern "C" fn p2w_choice(xs: Value) -> Value {
 /// ownership, no retain/release needed).
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_shuffle(xs: Value) {
+    let _ = try_shuffle(xs);
+}
+
+fn try_shuffle(xs: Value) -> R<()> {
     demote(xs); // packed -> list (see demote)
     if !(is_heap(xs) && obj_tag(xs) == T_LIST) {
-        trap_msg(&messages::TYPE_NO_LEN, type_label(xs));
+        return Err(raise_type(&messages::TYPE_NO_LEN, type_label(xs)));
     }
     let o = xs as usize;
     let mut i = coll_len(o).saturating_sub(1);
@@ -5168,56 +6106,406 @@ pub extern "C" fn p2w_shuffle(xs: Value) {
         list_set_at(o, j, a);
         i -= 1;
     }
+    Ok(())
 }
 
-/// Halt on an unrecoverable runtime error. On the device this will report over
-/// USB-CDC and stop; for now it panics (host) / loops (device).
-fn trap(msg: &str) -> ! {
-    trap_fmt(format_args!("{msg}"))
+// --- errors ------------------------------------------------------------------
+//
+// A function that can fail returns `R`, and `?` passes the error up. The error
+// itself is the CURRENT ERROR, below, in fixed memory: raising one takes
+// nothing from the heap, so running out of memory can't break error handling.
+// At the edge to compiled code a failed call returns 0, which is no value's
+// word (`or_zero`). See docs/EXCEPTIONS.md, "How native carries an error out".
+
+/// An error is on its way out. `CURRENT` says which.
+#[must_use]
+#[derive(Debug)]
+pub struct Raised(());
+type R<T> = Result<T, Raised>;
+
+/// A value this function owns, released when it goes out of scope, so an early
+/// `?` can't leak it. `give` hands it on instead.
+struct Held(Value);
+impl Held {
+    fn give(self) -> Value {
+        let v = self.0;
+        core::mem::forget(self);
+        v
+    }
+}
+impl Drop for Held {
+    fn drop(&mut self) {
+        p2w_release(self.0);
+    }
 }
 
-/// Trap with a table message (`messages::…`), every `{slot}` filled by `ty`.
-fn trap_msg(m: &messages::Msg, ty: &str) -> ! {
-    trap_fmt(format_args!("{}", Filled(m.text, ty)))
+/// Text written a byte at a time, growing as it goes. One pass matters: the
+/// text can come from a program's own `__repr__`, which must run once, and
+/// could be longer if it ran again.
+struct Text {
+    buf: Held,
+    cap: usize,
+    len: usize,
+}
+impl Text {
+    fn new() -> Text {
+        let mut text = Text {
+            buf: Held(0), // nothing yet: releasing 0 does nothing
+            cap: 0,
+            len: 0,
+        };
+        text.grow(32);
+        text
+    }
+    fn grow(&mut self, cap: usize) {
+        let p = alloc(12 + cap);
+        wr(p, T_STR);
+        wr(p + 4, 1);
+        live_inc();
+        for i in 0..self.len {
+            wr_byte(p + 12 + i, str_byte(self.buf.0, i));
+        }
+        wr(p + 8, self.len as u32);
+        self.buf = Held(p as Value); // releases the old one
+        self.cap = cap;
+    }
+    fn push(&mut self, b: u8) {
+        if self.len == self.cap {
+            self.grow(self.cap * 2);
+        }
+        let p = self.buf.0 as usize;
+        wr_byte(p + 12 + self.len, b);
+        self.len += 1;
+        wr(p + 8, self.len as u32);
+    }
+    /// The finished string, in no more memory than it needs.
+    fn finish(self) -> Value {
+        str_alloc_sized(self.len, |i| str_byte(self.buf.0, i))
+    }
 }
 
-/// Trap with a table message whose `{slot}`s are filled by name.
-fn trap_named(m: &messages::Msg, slots: &[(&str, &str)]) -> ! {
-    trap_fmt(format_args!("{}", FilledNamed(m.text, slots)))
+/// What goes in a message's slot. Kept as a value: the text is made only if
+/// something prints the error.
+#[derive(Clone, Copy)]
+enum Fill {
+    Word(&'static str),
+    Num(i32),
+    /// A string, as itself.
+    Text(Value),
+    /// Any value, as `repr()` shows it.
+    Repr(Value),
 }
 
-/// Trap on a wrong-type-in-numeric-context pair: blame the first operand that
-/// isn't numeric — the compiled helpers' blame order.
-fn trap_num2(a: Value, b: Value) -> ! {
-    let blame = if fnum(a).is_none() { a } else { b };
-    trap_msg(&messages::TYPE_EXPECTED_NUMBER, type_label(blame))
-}
-
-/// KeyError with the key's repr: quoted for a string, the value's printed
-/// form otherwise (`write_value` covers ints, floats, bools, tuples — every
-/// hashable). The byte-to-char fallback mangles non-ASCII inside CONTAINER
-/// keys only; string keys — the common non-ASCII case — take the quoted path.
-fn trap_key(key: Value) -> ! {
-    struct KeyRepr(Value);
-    impl core::fmt::Display for KeyRepr {
-        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-            use core::fmt::Write;
-            if is_heap(self.0) && obj_tag(self.0) == T_STR {
-                return write!(f, "'{}'", str_as_str(self.0));
-            }
-            let mut r = Ok(());
-            write_value(self.0, &mut |b| {
-                if r.is_ok() {
-                    r = f.write_char(b as char);
-                }
-            });
-            r
+impl Fill {
+    fn value(self) -> Value {
+        match self {
+            Fill::Text(v) | Fill::Repr(v) => v,
+            Fill::Word(_) | Fill::Num(_) => 0,
         }
     }
-    trap_fmt(format_args!(
-        "{}",
-        Filled(messages::KEY_MISSING.text, KeyRepr(key))
-    ))
+}
+
+/// An error: its message (which names its class) and what fills it. A fill
+/// whose name is "" goes in every slot.
+#[derive(Clone, Copy)]
+struct Error {
+    msg: &'static messages::Msg,
+    fills: [(&'static str, Fill); 3],
+}
+
+/// The error on its way out, or being handled. It owns the values it holds.
+static mut CURRENT: Option<Error> = None;
+
+/// How many `try`s the program is inside. At 0 nothing can catch an error, so
+/// raising one stops the program at once, and `R`'s `Err` is never seen.
+static mut CATCHING: u32 = 0;
+
+/// 1 while an error is on its way out, for compiled code to look at after a
+/// call whose result can't say so (src/unwind.rs). Not the same as `CURRENT`
+/// being set: a handler still has its error while its body runs.
+#[unsafe(no_mangle)]
+static mut P2W_ERROR: i32 = 0;
+
+fn pending() -> bool {
+    unsafe { P2W_ERROR != 0 }
+}
+
+fn raise_error(e: Error) -> Raised {
+    if unsafe { CATCHING } == 0 || !e.msg.catchable {
+        stop_with(&e);
+    }
+    for (_, f) in e.fills {
+        p2w_retain(f.value());
+    }
+    clear_error();
+    unsafe {
+        CURRENT = Some(e);
+        P2W_ERROR = 1;
+    }
+    Raised(())
+}
+
+/// Forget the current error, releasing what it holds.
+fn clear_error() {
+    unsafe { P2W_ERROR = 0 };
+    if let Some(e) = unsafe { (*core::ptr::addr_of_mut!(CURRENT)).take() } {
+        release_fills(&e);
+    }
+}
+
+fn release_fills(e: &Error) {
+    for (_, f) in e.fills {
+        p2w_release(f.value());
+    }
+}
+
+/// Entering a `try`: from here an error comes back instead of stopping the
+/// program.
+#[unsafe(no_mangle)]
+pub extern "C" fn p2w_try_enter() {
+    unsafe { CATCHING += 1 };
+}
+
+/// Leaving a `try`, whichever way.
+#[unsafe(no_mangle)]
+pub extern "C" fn p2w_try_leave() {
+    unsafe { CATCHING -= 1 };
+}
+
+/// The current error has been dealt with.
+#[unsafe(no_mangle)]
+pub extern "C" fn p2w_error_clear() {
+    clear_error();
+}
+
+/// A handler has the error now: it is no longer on its way out. Returns its
+/// class, a number in `messages::CLASSES`.
+#[unsafe(no_mangle)]
+pub extern "C" fn p2w_error_class() -> i32 {
+    unsafe { P2W_ERROR = 0 };
+    let e = unsafe { *core::ptr::addr_of!(CURRENT) };
+    let Some(e) = e else {
+        stop("internal: no error to handle");
+    };
+    let text = match e.fills[0] {
+        ("class", Fill::Text(v)) => str_as_str(v), // the program's own `raise`
+        _ => e.msg.text,
+    };
+    let name = text.split(':').next().unwrap_or(text);
+    messages::class_number(name).unwrap_or(0) as i32
+}
+
+/// No clause here is for the error: it goes on outward. With nothing left to
+/// catch it, this is where the program stops.
+#[unsafe(no_mangle)]
+pub extern "C" fn p2w_error_on() {
+    let e = unsafe { *core::ptr::addr_of!(CURRENT) };
+    let Some(e) = e else {
+        stop("internal: no error to pass on");
+    };
+    if unsafe { CATCHING } == 0 {
+        stop_with(&e);
+    }
+    unsafe { P2W_ERROR = 1 };
+}
+
+/// What `print(e)` shows: the error's message without its class.
+#[unsafe(no_mangle)]
+pub extern "C" fn p2w_error_text() -> Value {
+    // Out of `CURRENT` while its text is made: a `__repr__` of the program's
+    // could raise, and would take its place.
+    let e = unsafe { (*core::ptr::addr_of_mut!(CURRENT)).take() };
+    let Some(e) = e else {
+        stop("internal: no error to show");
+    };
+    let mut text = Text::new();
+    // `Class: words`, from after the first ": ".
+    let mut seen = 0;
+    write_error(&e, &mut |b| match seen {
+        2 => text.push(b),
+        1 => seen = 2,
+        _ => seen = (b == b':') as u8,
+    });
+    if pending() {
+        release_fills(&e);
+        return 0;
+    }
+    unsafe { CURRENT = Some(e) };
+    text.finish()
+}
+
+/// Where a function keeps an error for `raise` alone, or while a `finally`
+/// runs: 18 words on its stack, the first 0 when there is none.
+#[repr(C)]
+struct Saved {
+    held: usize,
+    error: core::mem::MaybeUninit<Error>,
+}
+const _: () = assert!(size_of::<Saved>() <= 18 * size_of::<usize>());
+
+/// Keep the current error in `to`, instead of what was there.
+///
+/// # Safety
+/// `to` points at 18 aligned words, the first 0 or left by this function.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn p2w_error_save(to: *mut core::ffi::c_void) {
+    unsafe { p2w_error_drop(to) };
+    let to = to.cast::<Saved>();
+    unsafe {
+        P2W_ERROR = 0;
+        if let Some(e) = (*core::ptr::addr_of_mut!(CURRENT)).take() {
+            (*to).error.write(e);
+            (*to).held = 1;
+        }
+    }
+}
+
+/// Raise the error kept in `from` again.
+///
+/// # Safety
+/// As `p2w_error_save`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn p2w_error_again(from: *mut core::ffi::c_void) {
+    clear_error();
+    let from = from.cast::<Saved>();
+    unsafe {
+        if (*from).held != 0 {
+            (*from).held = 0;
+            CURRENT = Some((*from).error.assume_init_read());
+        }
+    }
+    p2w_error_on();
+}
+
+/// Forget the error kept in `at`, if there is one.
+///
+/// # Safety
+/// As `p2w_error_save`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn p2w_error_drop(at: *mut core::ffi::c_void) {
+    let at = at.cast::<Saved>();
+    unsafe {
+        if (*at).held != 0 {
+            (*at).held = 0;
+            release_fills(&(*at).error.assume_init_read());
+        }
+    }
+}
+
+const NO_FILL: (&str, Fill) = ("-", Fill::Word(""));
+
+/// Raise a message with nothing to fill in.
+fn raise(msg: &'static messages::Msg) -> Raised {
+    raise_error(Error {
+        msg,
+        fills: [NO_FILL; 3],
+    })
+}
+
+/// Raise a message with the same thing, usually a type's name, in every slot.
+fn raise_type(msg: &'static messages::Msg, ty: &'static str) -> Raised {
+    raise_error(Error {
+        msg,
+        fills: [("", Fill::Word(ty)), NO_FILL, NO_FILL],
+    })
+}
+
+/// Raise a message that quotes the program's own text, the string `v`.
+fn raise_text(msg: &'static messages::Msg, v: Value) -> Raised {
+    raise_error(Error {
+        msg,
+        fills: [("", Fill::Text(v)), NO_FILL, NO_FILL],
+    })
+}
+
+fn raise_named(msg: &'static messages::Msg, [a, b]: [(&'static str, Fill); 2]) -> Raised {
+    raise_error(Error {
+        msg,
+        fills: [a, b, NO_FILL],
+    })
+}
+
+/// A wrong type where numbers were needed: blame the first operand that isn't
+/// numeric, the compiled helpers' order.
+fn raise_num2(a: Value, b: Value) -> Raised {
+    let blame = if fnum(a).is_none() { a } else { b };
+    raise_type(&messages::TYPE_EXPECTED_NUMBER, type_label(blame))
+}
+
+/// KeyError with the key's repr.
+fn raise_key(key: Value) -> Raised {
+    raise_error(Error {
+        msg: &messages::KEY_MISSING,
+        fills: [("", Fill::Repr(key)), NO_FILL, NO_FILL],
+    })
+}
+
+/// A function's result for compiled code: 0 for an error, now current.
+fn or_zero(r: R<Value>) -> Value {
+    r.unwrap_or(0)
+}
+
+/// The result of a call into compiled code, which leaves an error current.
+fn came_back<T>(v: T) -> R<T> {
+    if pending() { Err(Raised(())) } else { Ok(v) }
+}
+
+// Methods the runtime calls in the program's classes. Any of them can raise.
+fn call_obj_op(op: i32, a: Value, b: Value) -> R<Value> {
+    came_back(unsafe { p2w_obj_op(op, a, b) })
+}
+fn call_obj_repr(v: Value) -> R<Value> {
+    came_back(unsafe { p2w_obj_repr(v) })
+}
+fn call_obj_repr_r(v: Value) -> R<Value> {
+    came_back(unsafe { p2w_obj_repr_r(v) })
+}
+fn call_obj_float(v: Value) -> R<Value> {
+    came_back(unsafe { p2w_obj_float(v) })
+}
+fn call_make_slice(start: Value, stop: Value, step: Value) -> R<Value> {
+    came_back(unsafe { p2w_make_slice(start, stop, step) })
+}
+fn call_obj_iterop(op: i32, obj: Value) -> R<Value> {
+    came_back(unsafe { p2w_obj_iterop(op, obj) })
+}
+fn call_obj_setitem(obj: Value, key: Value, value: Value) -> R<i32> {
+    came_back(unsafe { p2w_obj_setitem(obj, key, value) })
+}
+fn call_classvar(obj: Value, name: Value) -> R<Value> {
+    came_back(unsafe { p2w_classvar(obj, name) })
+}
+
+/// Write an error's text, `Class: words`, a byte at a time.
+fn write_error(e: &Error, emit: &mut dyn FnMut(u8)) {
+    let mut rest = e.msg.text;
+    while let Some(i) = rest.find('{') {
+        rest[..i].bytes().for_each(&mut *emit);
+        let Some(n) = rest[i..].find('}') else { break };
+        let slot = &rest[i + 1..i + n];
+        if let Some((_, f)) = e.fills.iter().find(|(k, _)| k.is_empty() || *k == slot) {
+            write_fill(*f, emit);
+        }
+        rest = &rest[i + n + 1..];
+    }
+    rest.bytes().for_each(&mut *emit);
+}
+
+fn write_fill(f: Fill, emit: &mut dyn FnMut(u8)) {
+    match f {
+        Fill::Word(w) => w.bytes().for_each(&mut *emit),
+        Fill::Num(n) => write_int(i64::from(n), &mut |b| emit(b)),
+        Fill::Text(v) => str_as_str(v).bytes().for_each(&mut *emit),
+        Fill::Repr(v) if is_heap(v) && obj_tag(v) == T_STR => {
+            emit(b'\'');
+            str_as_str(v).bytes().for_each(&mut *emit);
+            emit(b'\'');
+        }
+        // A `__repr__` that raises here has no better error to give.
+        Fill::Repr(v) => {
+            let _ = write_value(v, &mut |b| emit(b));
+        }
+    }
 }
 
 /// The Python type name of a value — fills a message's `{type}` slot.
@@ -5241,6 +6529,7 @@ fn type_label(v: Value) -> &'static str {
         T_FLOAT => "float",
         T_LIST | T_IARRAY | T_FARRAY => "list",
         T_DICT => "dict",
+        T_SET if is_frozen(v) => "frozenset",
         T_SET => "set",
         T_TUPLE => "tuple",
         T_ITER => iter_type_name(v),
@@ -5258,76 +6547,54 @@ fn str_as_str<'a>(v: Value) -> &'a str {
     }
 }
 
-/// A message template rendered with every `{slot}` replaced by one fill —
-/// the same walk serves the test panic and the device putc path.
-struct Filled<'a, D: core::fmt::Display>(&'a str, D);
-impl<D: core::fmt::Display> core::fmt::Display for Filled<'_, D> {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        let mut rest = self.0;
-        while let Some(i) = rest.find('{') {
-            f.write_str(&rest[..i])?;
-            let Some(close) = rest[i..].find('}') else {
-                return f.write_str(rest);
-            };
-            write!(f, "{}", self.1)?;
-            rest = &rest[i + close + 1..];
-        }
-        f.write_str(rest)
-    }
+// What happens to a program that can't go on is its host's business, never
+// the runtime's: a page shows the message, a server starts a new copy, a robot
+// waits for a person (docs/EXCEPTIONS.md, "When a program stops").
+#[cfg(not(any(test, kani)))]
+unsafe extern "C" {
+    /// Put everything the program controls into its safe state: a robot's
+    /// motors off. Called first, before the message. It must be quick, must
+    /// work whatever state the program is in, and must not run its code.
+    fn p2w_host_make_safe();
+    /// The program is over and its message is printed. Never returns.
+    fn p2w_host_stopped() -> !;
 }
 
-/// A message template with each `{slot}` replaced by its named value (an
-/// unknown slot prints as written).
-struct FilledNamed<'a>(&'a str, &'a [(&'a str, &'a str)]);
-impl core::fmt::Display for FilledNamed<'_> {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        let mut rest = self.0;
-        while let Some(i) = rest.find('{') {
-            f.write_str(&rest[..i])?;
-            let Some(close) = rest[i..].find('}') else {
-                return f.write_str(rest);
-            };
-            let name = &rest[i + 1..i + close];
-            match self.1.iter().find(|(k, _)| *k == name) {
-                Some((_, v)) => f.write_str(v)?,
-                None => f.write_str(&rest[i..i + close + 1])?,
-            }
-            rest = &rest[i + close + 1..];
-        }
-        f.write_str(rest)
-    }
+/// Stop the program with plain words: out of memory, whole-number overflow, or
+/// a check that only a bug in the compiler could fail.
+fn stop(words: &'static str) -> ! {
+    const WORDS: messages::Msg = messages::fatal("words", "{words}");
+    stop_with(&Error {
+        msg: &WORDS,
+        fills: [("words", Fill::Word(words)), NO_FILL, NO_FILL],
+    })
 }
 
-/// Print a trap message and halt — the shared tail of every trap flavor.
-///
-/// SAY WHAT HAPPENED. This used to discard the message and spin, which
-/// meant every runtime error on the device — all ~100 trap sites — was
-/// an unexplained freeze. The WASM backend prints a message and stops;
-/// a student switching to a board deserves the same sentence.
-fn trap_fmt(_args: core::fmt::Arguments<'_>) -> ! {
-    #[cfg(any(test, kani))]
-    panic!("p2w runtime trap: {_args}");
-    #[cfg(not(any(test, kani)))]
+/// Stop the program on an error nothing can catch, or nothing did. SAY WHAT
+/// HAPPENED: a board that only froze would be no help to a student used to
+/// the browser's message.
+fn stop_with(e: &Error) -> ! {
+    // Kani links no `std`, and proves nothing about the words.
+    #[cfg(kani)]
+    panic!("p2w runtime trap: {}", e.msg.text);
+    #[cfg(all(test, not(kani)))]
     {
-        // Newline first, matching the WASM raisers, so the message never lands
-        // mid-line after a partial `print`.
-        struct Sink;
-        impl core::fmt::Write for Sink {
-            fn write_str(&mut self, s: &str) -> core::fmt::Result {
-                for &c in s.as_bytes() {
-                    unsafe { p2w_putc(c) };
-                }
-                Ok(())
-            }
-        }
-        unsafe { p2w_putc(b'\n') };
-        let _ = core::fmt::write(&mut Sink, _args);
-        unsafe { p2w_putc(b'\n') };
-        // Nothing sensible follows a trap: on bare metal there is no process to
-        // exit, so halt. The message has already been flushed to the sink.
-        loop {
-            core::hint::spin_loop();
-        }
+        let mut said = std::vec::Vec::new();
+        write_error(e, &mut |b| said.push(b));
+        let said = std::string::String::from_utf8_lossy(&said);
+        panic!("p2w runtime trap: {said}");
+    }
+    #[cfg(not(any(test, kani)))]
+    unsafe {
+        // Before a letter is printed: a serial line takes milliseconds, and a
+        // robot would drive on through them.
+        p2w_host_make_safe();
+        // A newline first, matching the WASM raisers, so the message never
+        // lands mid-line after a partial `print`.
+        p2w_putc(b'\n');
+        write_error(e, &mut |b| p2w_putc(b));
+        p2w_putc(b'\n');
+        p2w_host_stopped()
     }
 }
 
@@ -5335,12 +6602,13 @@ fn trap_fmt(_args: core::fmt::Arguments<'_>) -> ! {
 /// the eventual bare-metal device build. (Under `cfg(test)` and `cfg(kani)`
 /// the crate links `std`, which supplies its own handler, so this is
 /// excluded there.) Anything that panics here — a Rust overflow check, say —
-/// is an unrecoverable bug, so we halt like `trap`.
+/// is an unrecoverable bug, so it stops the program like `trap`.
 #[cfg(not(any(test, kani)))]
 #[panic_handler]
 fn panic(_info: &core::panic::PanicInfo) -> ! {
-    loop {
-        core::hint::spin_loop();
+    unsafe {
+        p2w_host_make_safe();
+        p2w_host_stopped()
     }
 }
 
@@ -5373,13 +6641,353 @@ mod tests {
         }
     }
 
+    /// An error kept for `raise` alone survives another raised and handled in
+    /// between, and every way of finishing with it releases it.
+    #[test]
+    fn a_kept_error_is_raised_again_as_it_was() {
+        let _g = heap_guard();
+        let at = |s: &mut [usize; 18]| s.as_mut_ptr().cast::<core::ffi::c_void>();
+        let number = |name: &str| messages::class_number(name).unwrap() as i32;
+        let text = || {
+            let t = p2w_error_text();
+            let s = std::string::String::from(str_as_str(t));
+            p2w_release(t);
+            s
+        };
+        let before = p2w_live();
+        let (mut a, mut b) = ([0usize; 18], [0usize; 18]);
+        p2w_try_enter();
+        let key = str_val("lidar");
+        let _ = raise_key(key);
+        p2w_release(key);
+        assert_eq!(p2w_error_class(), number("KeyError"));
+        assert!(!pending());
+        assert_eq!(text(), "'lidar'");
+        unsafe { p2w_error_save(at(&mut a)) };
+        // Another, raised and handled while the first is kept.
+        let (class, words) = (str_val("ValueError"), str_val("a: b"));
+        p2w_raise(class, words);
+        p2w_release(class);
+        p2w_release(words);
+        assert!(pending());
+        assert_eq!(p2w_error_class(), number("ValueError"));
+        assert_eq!(text(), "a: b");
+        p2w_error_clear();
+        unsafe { p2w_error_again(at(&mut a)) };
+        assert!(pending());
+        assert_eq!(p2w_error_class(), number("KeyError"));
+        // Kept twice in the same place, then dropped, also when empty.
+        unsafe {
+            p2w_error_save(at(&mut b));
+            let _ = raise(&messages::ZERO_DIVISION);
+            p2w_error_save(at(&mut b));
+            p2w_error_drop(at(&mut b));
+            p2w_error_drop(at(&mut b));
+        }
+        // No message at all.
+        let (class, words) = (str_val("OSError"), str_val(""));
+        p2w_raise(class, words);
+        p2w_release(class);
+        p2w_release(words);
+        assert_eq!(p2w_error_class(), number("OSError"));
+        assert_eq!(text(), "");
+        p2w_error_clear();
+        p2w_try_leave();
+        assert_eq!(p2w_live(), before);
+    }
+
+    /// Each class comes before the ones below it, inside its parent's range.
+    #[test]
+    fn error_classes_are_ranges() {
+        fn end(i: usize) -> usize {
+            i + messages::CLASSES[i].below
+        }
+        assert_eq!(end(0), messages::CLASSES.len() - 1);
+        for (name, parent) in [
+            ("ZeroDivisionError", "ArithmeticError"),
+            ("OverflowError", "ArithmeticError"),
+            ("IndexError", "LookupError"),
+            ("KeyError", "LookupError"),
+            ("FileNotFoundError", "OSError"),
+            ("NotImplementedError", "RuntimeError"),
+        ] {
+            let n = messages::class_number(name).unwrap();
+            let p = messages::class_number(parent).unwrap();
+            assert!(p < n && n <= end(p), "{name}");
+        }
+        let under: usize = (1..messages::CLASSES.len())
+            .filter(|&p| messages::CLASSES[p].below > 0)
+            .map(|p| messages::CLASSES[p].below)
+            .sum();
+        assert_eq!(under, 6, "a parent is missing from this test");
+    }
+
+    /// With something catching, a failed call returns 0, leaves the right
+    /// error current, and releases all it took over or had made: exactly what
+    /// was alive before is alive after.
+    #[test]
+    fn a_caught_error_comes_back_and_leaks_nothing() {
+        let _g = heap_guard();
+        unsafe { CATCHING = 1 };
+        let m0 = |v: Value, n: &str| unsafe { p2w_method0(v, n.as_ptr(), n.len() as i32) };
+        let m1 =
+            |v: Value, n: &str, a: Value| unsafe { p2w_method1(v, n.as_ptr(), n.len() as i32, a) };
+        let m2 = |v: Value, n: &str, a: Value, b: Value| unsafe {
+            p2w_method2(v, n.as_ptr(), n.len() as i32, a, b)
+        };
+        let list = |items: &[Value]| {
+            let l = p2w_list_new();
+            for &v in items {
+                p2w_list_append(l, v);
+            }
+            l
+        };
+        let int = p2w_int;
+        let s = str_val;
+        // Each case makes its values, fails, and releases only what it still
+        // owns: arguments a call takes over are the call's to release.
+        type Case<'a> = (&'a str, &'a str, &'a dyn Fn() -> Value);
+        let borrowed = |v: Value, f: &dyn Fn(Value) -> Value| {
+            let r = f(v);
+            p2w_release(v);
+            r
+        };
+        let cases: &[Case] = &[
+            (
+                "str - int",
+                "TypeError: expected a number, got 'str'",
+                &|| borrowed(s("a"), &|a| p2w_sub(a, int(1))),
+            ),
+            ("1 / 0", "ZeroDivisionError: division by zero", &|| {
+                p2w_div(int(1), int(0))
+            }),
+            ("big / 0", "ZeroDivisionError: division by zero", &|| {
+                borrowed(int(2_000_000_000), &|a| p2w_floordiv(a, int(0)))
+            }),
+            ("xs[9]", "IndexError: list index out of range", &|| {
+                borrowed(list(&[s("a")]), &|l| p2w_index(l, int(9)))
+            }),
+            ("d['k']", "KeyError: 'k'", &|| {
+                borrowed(p2w_dict_new(), &|d| borrowed(s("k"), &|k| p2w_index(d, k)))
+            }),
+            (
+                "xs[9] = 'v'",
+                "IndexError: list index out of range",
+                &|| {
+                    borrowed(list(&[int(1)]), &|l| {
+                        p2w_setindex(l, int(9), s("v"));
+                        0
+                    })
+                },
+            ),
+            (
+                "'ab'[0] = 'v'",
+                "TypeError: 'str' object does not support item assignment",
+                &|| {
+                    borrowed(s("ab"), &|x| {
+                        p2w_setindex(x, int(0), s("v"));
+                        0
+                    })
+                },
+            ),
+            (
+                "d[[1]] = 'v'",
+                "TypeError: unhashable type: 'list'",
+                &|| {
+                    borrowed(p2w_dict_new(), &|d| {
+                        p2w_setindex(d, list(&[int(1)]), s("v"));
+                        0
+                    })
+                },
+            ),
+            ("s.add([1])", "TypeError: unhashable type: 'list'", &|| {
+                borrowed(p2w_set_new(), &|x| m1(x, "add", list(&[int(1)])))
+            }),
+            ("set([[1]])", "TypeError: unhashable type: 'list'", &|| {
+                borrowed(list(&[s("a"), list(&[int(1)])]), &|v| p2w_set_of(v))
+            }),
+            (
+                "int('x')",
+                "ValueError: invalid literal for int() with base 10: 'x'",
+                &|| borrowed(s("x"), &|v| p2w_int_of(v)),
+            ),
+            (
+                "float('x')",
+                "ValueError: could not convert string to float: 'x'",
+                &|| borrowed(s("x"), &|v| p2w_float_of(v)),
+            ),
+            (
+                "','.join(['a', 1])",
+                "TypeError: sequence item 1: expected str instance, int found",
+                &|| borrowed(s(","), &|c| m1(c, "join", list(&[s("a"), int(1)]))),
+            ),
+            ("'ab'.split('')", "ValueError: empty separator", &|| {
+                borrowed(s("ab"), &|x| m1(x, "split", s("")))
+            }),
+            (
+                "'ab'.nope()",
+                "AttributeError: 'str' object has no attribute 'nope'",
+                &|| borrowed(s("ab"), &|x| m0(x, "nope")),
+            ),
+            (
+                "'ab'.nope('a')",
+                "AttributeError: 'str' object has no attribute 'nope'",
+                &|| borrowed(s("ab"), &|x| m1(x, "nope", s("a"))),
+            ),
+            (
+                "'ab'.nope('a', 'b')",
+                "AttributeError: 'str' object has no attribute 'nope'",
+                &|| borrowed(s("ab"), &|x| m2(x, "nope", s("a"), s("b"))),
+            ),
+            (
+                "xs.remove('z')",
+                "ValueError: list.remove(x): x not in list",
+                &|| borrowed(list(&[s("a")]), &|l| m1(l, "remove", s("z"))),
+            ),
+            (
+                "xs.insert('a', 'b')",
+                "TypeError: 'str' object cannot be interpreted as an integer",
+                &|| borrowed(list(&[s("a")]), &|l| m2(l, "insert", s("a"), s("b"))),
+            ),
+            ("xs.pop(9)", "IndexError: pop index out of range", &|| {
+                borrowed(list(&[s("a")]), &|l| m1(l, "pop", int(9)))
+            }),
+            ("xs.extend(5)", "", &|| {
+                borrowed(list(&[s("a")]), &|l| m1(l, "extend", int(5)))
+            }),
+            (
+                "[2, 'a'].sort()",
+                "TypeError: expected a number, got 'str'",
+                &|| borrowed(list(&[int(2), s("a")]), &|l| m0(l, "sort")),
+            ),
+            (
+                "sorted([2, 'a'])",
+                "TypeError: expected a number, got 'str'",
+                &|| borrowed(list(&[int(2), s("a")]), &|l| p2w_sorted(l, V_FALSE)),
+            ),
+            ("d.pop('k')", "KeyError: 'k'", &|| {
+                borrowed(p2w_dict_new(), &|d| m1(d, "pop", s("k")))
+            }),
+            (
+                "d.pop([1], 'v')",
+                "TypeError: unhashable type: 'list'",
+                &|| borrowed(p2w_dict_new(), &|d| m2(d, "pop", list(&[int(1)]), s("v"))),
+            ),
+            (
+                "d.get([1], 'v')",
+                "TypeError: unhashable type: 'list'",
+                &|| borrowed(p2w_dict_new(), &|d| m2(d, "get", list(&[int(1)]), s("v"))),
+            ),
+            (
+                "d.setdefault([1], 'v')",
+                "TypeError: unhashable type: 'list'",
+                &|| {
+                    borrowed(p2w_dict_new(), &|d| {
+                        m2(d, "setdefault", list(&[int(1)]), s("v"))
+                    })
+                },
+            ),
+            (
+                "d.update(5)",
+                "TypeError: 'int' object is not iterable",
+                &|| borrowed(p2w_dict_new(), &|d| m1(d, "update", int(5))),
+            ),
+            ("{1}.union(5)", "", &|| {
+                borrowed(p2w_set_new(), &|x| m1(x, "union", int(5)))
+            }),
+            (
+                "{1}.union([[1]])",
+                "TypeError: unhashable type: 'list'",
+                &|| borrowed(p2w_set_new(), &|x| m1(x, "union", list(&[list(&[int(1)])]))),
+            ),
+            ("{1}.remove('z')", "KeyError: 'z'", &|| {
+                borrowed(p2w_set_new(), &|x| m1(x, "remove", s("z")))
+            }),
+            (
+                "min([2, 'a'])",
+                "TypeError: expected a number, got 'str'",
+                &|| borrowed(list(&[int(2), s("a")]), &|v| p2w_min(v)),
+            ),
+            (
+                "sum(['a'])",
+                "TypeError: expected a number, got 'str'",
+                &|| borrowed(list(&[int(2_000_000_000), s("a")]), &|v| p2w_sum(v)),
+            ),
+            (
+                "list(5)",
+                "TypeError: 'int' object is not iterable",
+                &|| p2w_list_of(int(5)),
+            ),
+            (
+                "x = x + 1, x text",
+                "TypeError: expected a number, got 'str'",
+                // x keeps its old value, so it is still the caller's.
+                &|| borrowed(s("a"), &|x| p2w_add_assign(x, int(1))),
+            ),
+            ("x += 5, x a list", "", &|| {
+                borrowed(list(&[s("a")]), &|x| p2w_iadd_assign(x, int(5)))
+            }),
+            (
+                "x = x[::0]",
+                "ValueError: slice step cannot be zero",
+                &|| borrowed(s("abc"), &|x| p2w_slice_assign(x, V_NONE, V_NONE, int(0))),
+            ),
+            ("next(iter([]))", "StopIteration", &|| {
+                borrowed(p2w_list_new(), &|l| {
+                    borrowed(p2w_iter(l), &|it| p2w_next(it, V_NONE, 0))
+                })
+            }),
+            (
+                "a, b = [1]",
+                "ValueError: wrong number of values to unpack",
+                &|| {
+                    borrowed(list(&[s("a")]), &|l| {
+                        p2w_unpack_check(l, 2);
+                        0
+                    })
+                },
+            ),
+            ("raise ValueError('no')", "ValueError: no", &|| {
+                borrowed(s("ValueError"), &|c| {
+                    borrowed(s("no"), &|w| {
+                        p2w_raise(c, w);
+                        0
+                    })
+                })
+            }),
+        ];
+        let mut wrong = std::vec::Vec::new();
+        for (what, words, fail) in cases {
+            let before = p2w_live();
+            let r = fail();
+            let said = unsafe { (*core::ptr::addr_of!(CURRENT)).as_ref() }.map(|e| {
+                let mut b = std::vec::Vec::new();
+                write_error(e, &mut |c| b.push(c));
+                std::string::String::from_utf8(b).unwrap()
+            });
+            clear_error();
+            let leaked = p2w_live() - before;
+            let right = said
+                .as_deref()
+                .is_some_and(|x| words.is_empty() || x == *words);
+            if r != 0 || !right || leaked != 0 {
+                wrong.push(std::format!(
+                    "{what}: returned {r}, {said:?}, {leaked:+} objects"
+                ));
+            }
+        }
+        unsafe { CATCHING = 0 };
+        assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+    }
+
     /// strip(chars) and the justify family count CODE POINTS: a multi-byte
     /// fill or strip character is one character, never its bytes.
     #[test]
     fn strip_chars_and_justify_count_characters() {
         let _g = heap_guard();
         let s = |t: &str| unsafe { p2w_str(t.as_ptr(), t.len() as i32) };
-        let check = |v: Value, want: &str| {
+        let check = |v: R<Value>, want: &str| {
+            let v = v.expect("no error");
             assert_eq!(str_as_str(v), want);
             p2w_release(v);
         };
@@ -5400,6 +7008,7 @@ mod tests {
 
     #[test]
     fn isinstance_builtin_follows_cpython() {
+        let _g = heap_guard();
         // Kind codes: 1 int, 2 float, 3 str, 4 bool, 5 list, 6 tuple, 7 set, 8 dict.
         let small = p2w_int(3);
         let big = p2w_int(i32::MAX); // a boxed int is still an int
@@ -5517,7 +7126,7 @@ mod tests {
     // ...and attribute misses reference the module-generated p2w_classvar.
     #[unsafe(no_mangle)]
     extern "C" fn p2w_classvar(_obj: Value, _name: Value) -> Value {
-        trap("this object has no attribute with that name");
+        panic!("p2w runtime trap: this object has no attribute with that name");
     }
 
     // ...and the slot table: attribute id N is slot N in every class here.
@@ -5625,7 +7234,7 @@ mod tests {
 
     fn shown(v: Value) -> String {
         let mut s = Vec::new();
-        write_value(v, &mut |c| s.push(c));
+        write_value(v, &mut |c| s.push(c)).expect("no error");
         String::from_utf8(s).unwrap()
     }
 
@@ -5654,14 +7263,14 @@ mod tests {
     #[should_panic(expected = "outside the range of whole numbers")]
     fn multiplication_past_the_int_range_traps() {
         let _g = heap_guard();
-        numeric(p2w_int(1_000_000), p2w_int(1_000_000), |x, y| x * y);
+        let _ = numeric(p2w_int(1_000_000), p2w_int(1_000_000), |x, y| x * y);
     }
 
     #[test]
     #[should_panic(expected = "outside the range of whole numbers")]
     fn addition_past_the_int_range_traps() {
         let _g = heap_guard();
-        numeric(p2w_int(2_147_483_647), p2w_int(1), |x, y| x + y);
+        let _ = numeric(p2w_int(2_147_483_647), p2w_int(1), |x, y| x + y);
     }
 
     /// ...but the boundary values themselves are fine.
@@ -6663,13 +8272,6 @@ mod tests {
             shown(unsafe { p2w_method1(csv, "split".as_ptr(), 5, str_val(",")) }),
             "['a', '', 'b', '']"
         );
-        // empty separator: whole string as one element (this project's own
-        // simplification, not CPython's ValueError)
-        let plain = str_val("xy");
-        assert_eq!(
-            shown(unsafe { p2w_method1(plain, "split".as_ptr(), 5, str_val("")) }),
-            "['xy']"
-        );
         // join: sep.join(list)
         let sep = str_val(", ");
         let parts = unsafe { p2w_method0(ws, "split".as_ptr(), 5) }; // ['a','bb','c']
@@ -6801,7 +8403,7 @@ mod tests {
         // can't unwind out of an `extern "C"` fn (it aborts the process
         // instead), the same reason `p2w_open`'s trap test calls `open_impl`
         // directly.
-        py_index_of(str_val("abc"), str_val("zz"));
+        let _ = py_index_of(str_val("abc"), str_val("zz"));
     }
 
     #[test]
@@ -6834,7 +8436,7 @@ mod tests {
         let _g = heap_guard();
         // The stub only answers "data.txt" in read mode — anything else traps
         // (FileNotFoundError), same as the real host-capability contract.
-        open_impl(str_val("missing.txt"), str_val("r"));
+        let _ = open_impl(str_val("missing.txt"), str_val("r"));
     }
 
     #[test]

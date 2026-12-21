@@ -576,6 +576,11 @@ impl Analysis {
                     add_names(cond, &mut self.drivers);
                     self.collect_drivers(body);
                 }
+                StmtKind::Try { .. } | StmtKind::TryFinally { .. } => {
+                    for b in s.try_blocks() {
+                        self.collect_drivers(b);
+                    }
+                }
                 StmtKind::If {
                     body,
                     elifs,
@@ -679,6 +684,11 @@ impl Analysis {
                 // iteration, which needs `reuse.rs` liveness; deferred to that
                 // step. A computed `v = f(x)` transformation is deferred too.
             }
+            StmtKind::Try { .. } | StmtKind::TryFinally { .. } => {
+                for b in s.try_blocks() {
+                    self.walk(b, in_loop, in_if);
+                }
+            }
             StmtKind::If {
                 body,
                 elifs,
@@ -721,6 +731,11 @@ impl Analysis {
                 | StmtKind::While { body, .. } => {
                     self.followers_in_loop(body);
                     self.classify_followers(body);
+                }
+                StmtKind::Try { .. } | StmtKind::TryFinally { .. } => {
+                    for b in s.try_blocks() {
+                        self.classify_followers(b);
+                    }
                 }
                 StmtKind::If {
                     body,
@@ -971,6 +986,13 @@ fn collect_reads(s: &Stmt, out: &mut BTreeSet<String>) {
             vars_read(value, out);
         }
         StmtKind::Return(Some(e)) => vars_read(e, out),
+        StmtKind::Try { .. } | StmtKind::TryFinally { .. } => {
+            for b in s.try_blocks() {
+                for st in b {
+                    collect_reads(st, out);
+                }
+            }
+        }
         StmtKind::If {
             cond,
             body,
@@ -1031,6 +1053,13 @@ fn collect_reads(s: &Stmt, out: &mut BTreeSet<String>) {
 fn collect_writes(s: &Stmt, out: &mut BTreeSet<String>) {
     crate::reuse::vars_assigned(s, out);
     match &s.kind {
+        StmtKind::Try { .. } | StmtKind::TryFinally { .. } => {
+            for b in s.try_blocks() {
+                for st in b {
+                    collect_writes(st, out);
+                }
+            }
+        }
         StmtKind::If {
             body,
             elifs,
@@ -1067,30 +1096,40 @@ fn collect_writes(s: &Stmt, out: &mut BTreeSet<String>) {
 
 /// Visit every statement (recursing into control-flow bodies).
 pub(crate) fn for_each_stmt(stmts: &[Stmt], f: &mut dyn FnMut(&Stmt)) {
+    each_stmt(stmts, f);
+}
+
+/// The same, for a visitor that keeps what it is shown.
+pub(crate) fn each_stmt<'a>(stmts: &'a [Stmt], f: &mut dyn FnMut(&'a Stmt)) {
     for s in stmts {
         f(s);
         match &s.kind {
+            StmtKind::Try { .. } | StmtKind::TryFinally { .. } => {
+                for b in s.try_blocks() {
+                    each_stmt(b, f);
+                }
+            }
             StmtKind::If {
                 body,
                 elifs,
                 else_body,
                 ..
             } => {
-                for_each_stmt(body, f);
+                each_stmt(body, f);
                 for (_, b) in elifs {
-                    for_each_stmt(b, f);
+                    each_stmt(b, f);
                 }
                 if let Some(b) = else_body {
-                    for_each_stmt(b, f);
+                    each_stmt(b, f);
                 }
             }
             StmtKind::For { body, .. }
             | StmtKind::ForEach { body, .. }
             | StmtKind::While { body, .. }
-            | StmtKind::Def { body, .. } => for_each_stmt(body, f),
+            | StmtKind::Def { body, .. } => each_stmt(body, f),
             StmtKind::ClassDef { methods, .. } => {
                 for m in methods {
-                    for_each_stmt(&m.body, f);
+                    each_stmt(&m.body, f);
                 }
             }
             _ => {}
@@ -1256,6 +1295,11 @@ fn find_walkers(stmts: &[Stmt], data_ctx: bool, out: &mut HashMap<String, usize>
             StmtKind::While { cond, body } => {
                 find_walkers(body, data_ctx || expr_has_index(cond), out);
             }
+            StmtKind::Try { .. } | StmtKind::TryFinally { .. } => {
+                for b in s.try_blocks() {
+                    find_walkers(b, data_ctx, out);
+                }
+            }
             StmtKind::If {
                 cond,
                 body,
@@ -1334,6 +1378,11 @@ fn scan_fixed(
             read_in_loop.extend(r);
         }
         match &s.kind {
+            StmtKind::Try { .. } | StmtKind::TryFinally { .. } => {
+                for b in s.try_blocks() {
+                    scan_fixed(b, in_loop, lit_outside, assigned_in_loop, read_in_loop);
+                }
+            }
             StmtKind::If {
                 body,
                 elifs,
@@ -1479,6 +1528,11 @@ fn collect_assigns<'a>(stmts: &'a [Stmt], out: &mut Vec<(&'a str, &'a Expr)>) {
         match &s.kind {
             StmtKind::Assign(n, v) => out.push((n.as_str(), v)),
             StmtKind::AnnAssign { name, value, .. } => out.push((name.as_str(), value)),
+            StmtKind::Try { .. } | StmtKind::TryFinally { .. } => {
+                for b in s.try_blocks() {
+                    collect_assigns(b, out);
+                }
+            }
             StmtKind::If {
                 body,
                 elifs,

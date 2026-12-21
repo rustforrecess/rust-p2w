@@ -1,0 +1,39 @@
+end 0
+finally 0
+after the statement 0
+end 1
+finally 1
+after the statement 1
+end 2
+finally 2
+after the statement 2
+finished
+return 0
+finally 0
+returned
+break 0
+finally 0
+finished
+continue 0
+finally 0
+continue 1
+finally 1
+continue 2
+finally 2
+finished
+handled 0
+handled
+finally 0
+after the statement 0
+handled 1
+handled
+finally 1
+after the statement 1
+handled 2
+handled
+finally 2
+after the statement 2
+finished
+escapes 0
+finally 0
+escaped 'map'

@@ -44,6 +44,7 @@ pub const BUILTINS: &[Builtin] = &[
     v("list", "convert", &["items"]),
     v("dict", "convert", &[]),
     v("set", "convert", &["items"]),
+    v("frozenset", "convert", &["items"]),
     v("tuple", "convert", &["items"]),
     // --- math ---
     v("abs", "math", &["x"]),
@@ -132,7 +133,15 @@ const fn v(name: &'static str, category: &'static str, params: &'static [&'stati
 /// The built-in types `isinstance` can test against. `NoneType` is left out:
 /// Python spells that test `x is None`, and so do lessons.
 pub const ISINSTANCE_BUILTINS: &[&str] = &[
-    "int", "float", "str", "bool", "list", "tuple", "set", "dict",
+    "int",
+    "float",
+    "str",
+    "bool",
+    "list",
+    "tuple",
+    "set",
+    "dict",
+    "frozenset",
 ];
 
 /// One kind named in `isinstance`'s second argument.
@@ -253,6 +262,7 @@ mod tests {
             "list",
             "dict",
             "set",
+            "frozenset",
             "tuple",
             "type",
             "seed",

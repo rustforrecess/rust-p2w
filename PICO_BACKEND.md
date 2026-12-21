@@ -334,8 +334,9 @@ backend; only the emitter + runtime + toolchain differ.
 **2026-08-18: `import math` and `import random` work natively.**
 `math.exp/log/log2/log10/sqrt/pow` (and, since 2026-11-19, the trig family,
 `radians`/`degrees`, `math.pi`/`e`/`tau` and bare `from math import` names)
-call the runtime's libm — the same pinned
-libm the WASM backend compiled to WAT, so the targets agree to the last bit —
+call the CORE-MATH port (src/crmath_core.rs), the same source the WASM
+backend compiled to WAT, so the targets agree to the last bit (`sqrt` is the
+pinned Rust `libm` crate's, which is exact) —
 and random is the same xorshift64* as the WAT and the Stepper, bit-identical
 by test (the run oracle pins the seed-42 sequence to the WASM backend's exact
 output). The seed arrives through `p2w_host_seed()`, the native analog of the

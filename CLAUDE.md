@@ -39,6 +39,14 @@ CPython (`PYTHONPATH=stdlib python …`) like any probe. A module that is also
 a host table (`robot.py`) declares the table's names as CPython stand-ins;
 p2w takes those from the host and splices only the rest, and
 `robot_py_declares_exactly_the_host_table` fails if the two drift.
+`contracts.py` has one CPython-only section: `src/contracts.rs` rewrites
+each contract into a test and a call of the file's `..._failed` function
+(the message, written once), then splices the file minus the functions in
+`CPYTHON_ONLY`, which read the calling frame for CPython. Those must still
+parse in p2w; `the_cpython_only_list_matches_the_file` checks the list and
+the parse (docs/CONTRACTS.md, "Call-site facts"). `_contracts_wrap.py` is
+the one stdlib file p2w never reads: `ensures`'s CPython wrapper, which
+needs `*args`.
 
 ## Generated documents — regenerate, never hand-edit
 
@@ -105,7 +113,7 @@ have their own manifests, and CI checks the runtime separately.
 ```bash
 cargo test                    # 548; the 189 exec tests run real WASM under wasmtime
 cargo test --features run     # adds the fuel runner's tests
-bash tools/native_run.sh      # ~200 cases through clang + the real runtime; >10 min
+bash tools/native_run.sh      # ~390 cases through clang + the real runtime, JOBS=6 at a time; ~9 min
 ```
 
 **`tools/native_run.sh` is the authority for the native backend.** Unit tests

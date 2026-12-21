@@ -97,6 +97,8 @@ impl Counter {
     fn walk_stmt(&mut self, s: &Stmt) {
         match &s.kind {
             StmtKind::Expr(e) => self.walk_expr(e),
+            // The parser's own temporary (`with`, `+=`), not the student's.
+            StmtKind::Assign(name, e) if name.starts_with('.') => self.walk_expr(e),
             StmtKind::Assign(_, e) | StmtKind::AnnAssign { value: e, .. } => {
                 self.bump("variable");
                 self.walk_expr(e);
@@ -122,6 +124,12 @@ impl Counter {
                 self.bump("variable");
                 self.walk_expr(obj);
                 self.walk_expr(value);
+            }
+            // An `assert` is a check, not a branch the student wrote.
+            StmtKind::If { .. } if s.assert_parts().is_some() => {
+                let (test, message) = s.assert_parts().expect("an assert");
+                self.walk_expr(test);
+                self.walk_expr(message);
             }
             StmtKind::If {
                 cond,
@@ -196,7 +204,16 @@ impl Counter {
                 }
             }
             StmtKind::Return(Some(e)) | StmtKind::Raise { message: e, .. } => self.walk_expr(e),
+            StmtKind::Try { .. } | StmtKind::TryFinally { .. } => {
+                if s.span != (0, 0) {
+                    self.bump("exception"); // not a `with`
+                }
+                for b in s.try_blocks() {
+                    self.walk_stmts(b);
+                }
+            }
             StmtKind::Return(None)
+            | StmtKind::Reraise
             | StmtKind::Break
             | StmtKind::Continue
             | StmtKind::Pass
@@ -270,7 +287,8 @@ impl Counter {
             ExprKind::Call(name, args) => {
                 match name.as_str() {
                     "print" | "input" | "read_temperature" => self.bump("io"),
-                    "set" => self.bump("set"), // set literals desugar to set([...])
+                    // (set literals desugar to set([...]))
+                    "set" | "frozenset" => self.bump("set"),
                     _ => {}
                 }
                 if Some(name) == self.cur_def.as_ref() {

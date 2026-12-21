@@ -22,8 +22,9 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use crate::ast::{BinOp, CompClause, Expr, ExprKind, Stmt, StmtKind, UnOp};
+use crate::ast::{BinOp, CompClause, Expr, ExprKind, Handler, Stmt, StmtKind, UnOp};
 use crate::codegen::parse_format_spec;
+use crate::messages::{CLASSES, class_number};
 use crate::repr::{Repr, infer_expr_repr, infer_slot_reprs, repr_of_ann};
 use crate::reuse::{Liveness, stmt_mentions_name};
 
@@ -129,6 +130,16 @@ declare void @p2w_write_char(i32)
 declare void @p2w_overflow()
 declare void @p2w_zero_div()
 declare void @p2w_raise(i32, i32)
+declare void @p2w_try_enter()
+declare void @p2w_try_leave()
+declare i32 @p2w_error_class()
+declare i32 @p2w_error_text()
+declare void @p2w_error_clear()
+declare void @p2w_error_on()
+declare void @p2w_error_save(ptr)
+declare void @p2w_error_again(ptr)
+declare void @p2w_error_drop(ptr)
+declare void @p2w_need_set(i32)
 declare void @p2w_unpack_check(i32, i32)
 declare {i32, i1} @llvm.sadd.with.overflow.i32(i32, i32)
 declare {i32, i1} @llvm.ssub.with.overflow.i32(i32, i32)
@@ -179,17 +190,19 @@ declare double @p2w_fslot_get(i32, i32)
 declare void @p2w_fslot_set(i32, i32, double)
 declare double @p2w_getattr_f(i32, i32)
 declare void @p2w_setattr_f(i32, i32, double)
-declare i32 @p2w_no_such_method()
+declare i32 @p2w_no_such_method(i32, ptr, i32)
+declare i32 @p2w_method_arity()
 declare i32 @p2w_unsupported_operand()
 declare i32 @p2w_unsupported_numeric(i32, i32)
 declare i32 @p2w_matmul(i32, i32)
 declare i32 @p2w_matmul_unsupported(i32, i32)
 declare i1 @p2w_str_eq_lit(i32, ptr, i32)
 declare i32 @p2w_no_such_attribute()
-declare i32 @p2w_method_not_value()
+declare i32 @p2w_method_not_value(i32)
 ; sets + set/bitwise operators + membership
 declare i32 @p2w_set_new()
 declare i32 @p2w_set_of(i32)
+declare i32 @p2w_frozenset(i32)
 declare i32 @p2w_tuple_new()
 declare i32 @p2w_list_of(i32)
 declare i32 @p2w_tuple_of(i32)
@@ -197,6 +210,7 @@ declare i32 @p2w_abs(i32)
 declare i32 @p2w_round1(i32)
 declare i32 @p2w_round2(i32, i32)
 declare i32 @p2w_sum(i32)
+declare i32 @p2w_sum_from(i32, i32)
 declare i32 @p2w_min(i32)
 declare i32 @p2w_max(i32)
 declare i32 @p2w_sorted(i32, i32)
@@ -229,7 +243,7 @@ declare i32 @p2w_iter_next(i32)
 
 /// Emit a textual LLVM IR module for the supported subset of `stmts`, or an
 /// error naming the first unsupported construct.
-pub fn emit_llvm_ir(stmts: &[Stmt]) -> Result<String, String> {
+pub fn emit_llvm_ir(stmts: &[Stmt], unwind: Unwind) -> Result<String, String> {
     let mut funcs = HashSet::new();
     for s in stmts {
         if let StmtKind::Def { name, .. } = &s.kind {
@@ -420,23 +434,25 @@ pub fn emit_llvm_ir(stmts: &[Stmt]) -> Result<String, String> {
     // on main's stack. A declared global may be assigned only inside a
     // function, so it counts as a module name even if main never assigns it.
     let mut module_names = BTreeSet::new();
+    let mut replaced = BTreeSet::new();
     crate::hoist::assigned_here(stmts, &mut module_names);
     let mut used_by_functions = BTreeSet::new();
     for s in stmts {
         match &s.kind {
             StmtKind::Def { params, body, .. } => {
-                module_names.extend(crate::hoist::declared_globals(body));
+                replaced.extend(crate::hoist::declared_globals(body));
                 used_by_functions.extend(crate::hoist::module_names_used(params, body));
             }
             StmtKind::ClassDef { methods, .. } => {
                 for m in methods {
-                    module_names.extend(crate::hoist::declared_globals(&m.body));
+                    replaced.extend(crate::hoist::declared_globals(&m.body));
                     used_by_functions.extend(crate::hoist::module_names_used(&m.params, &m.body));
                 }
             }
             _ => {}
         }
     }
+    module_names.extend(replaced.iter().cloned());
     let module_globals: BTreeSet<String> = module_names
         .intersection(&used_by_functions)
         .cloned()
@@ -451,6 +467,7 @@ pub fn emit_llvm_ir(stmts: &[Stmt]) -> Result<String, String> {
     // main's exit so a finished program ends at live == 0.
     let mut str_caches: Vec<String> = Vec::new();
 
+    let reached = crate::unwind::reached(stmts);
     let sigs = Sigs {
         funcs: &funcs,
         borrow_masks: &borrow_masks,
@@ -460,6 +477,22 @@ pub fn emit_llvm_ir(stmts: &[Stmt]) -> Result<String, String> {
         func_defaults: &func_defaults,
         classes: &classes,
         module_globals: &module_globals,
+        early_globals: &crate::unset::globals_read_early(stmts),
+        replaced: &replaced,
+        unwind: (unwind != Unwind::Tries || reached.is_some()).then(|| crate::unwind::Program {
+            inject: unwind == Unwind::Inject,
+            reached: if unwind == Unwind::Tries {
+                reached
+            } else {
+                None
+            },
+            borrows: borrow_masks.clone(),
+            raw_int: ret_reprs
+                .iter()
+                .filter(|(_, r)| **r == Repr::Int)
+                .map(|(n, _)| n.clone())
+                .collect(),
+        }),
     };
     let mut dispatchers: Vec<(String, usize)> = Vec::new();
     for s in stmts {
@@ -508,7 +541,14 @@ pub fn emit_llvm_ir(stmts: &[Stmt]) -> Result<String, String> {
 
     // Generated tail: the per-(name, arity) method dispatchers used anywhere
     // in the module, and the runtime's display callback for instances.
-    let (gen_defs, gen_globals) = emit_class_glue(&classes, &dispatchers);
+    let (mut gen_defs, gen_globals) = emit_class_glue(&classes, &dispatchers);
+    if let Some(program) = &sigs.unwind {
+        gen_defs = crate::unwind::unwind_generated(&gen_defs, program);
+        globals.push_str("@P2W_ERROR = external global i32\n");
+        if program.inject {
+            globals.push_str("declare i1 @p2w_test_fails()\n");
+        }
+    }
     defs.push_str(&gen_defs);
     globals.push_str(&gen_globals);
 
@@ -549,6 +589,7 @@ const DUNDER_OPS: &[(&str, i32, usize)] = &[
     ("__getitem__", 9, 2),
     ("__truediv__", 10, 2),
     ("__neg__", 11, 1),
+    ("__hash__", 15, 1),
     ("__matmul__", 12, 2),
     ("__ne__", 13, 2),
     ("__pow__", 14, 2),
@@ -871,7 +912,7 @@ fn emit_class_glue(classes: &ClassTable, dispatchers: &[(String, usize)]) -> (St
                     ));
                     if action.is_empty() {
                         b.push_str(&format!(
-                            "h{i}_{j}:\n  %m{i}_{j} = call i32 @p2w_method_not_value()\n  ret i32 %m{i}_{j}\n"
+                            "h{i}_{j}:\n  %m{i}_{j} = call i32 @p2w_method_not_value(i32 %n)\n  ret i32 %m{i}_{j}\n"
                         ));
                     } else if *may_be_unset {
                         b.push_str(&format!(
@@ -1032,7 +1073,9 @@ fn emit_class_glue(classes: &ClassTable, dispatchers: &[(String, usize)]) -> (St
                 0 | 1 | 2 | 10 | 11 | 14 => "badnum",
                 _ => "bad",
             };
-            let miss = if is_eq {
+            let miss = if *code == 15 {
+                "nohash".to_string()
+            } else if is_eq {
                 format!("refl{code}")
             } else if reflected.is_some() {
                 format!("rop{code}")
@@ -1133,6 +1176,8 @@ fn emit_class_glue(classes: &ClassTable, dispatchers: &[(String, usize)]) -> (St
              %net = xor i1 %eqt, true\n  %ne32 = zext i1 %net to i32\n  \
              %neb = call i32 @p2w_bool(i32 %ne32)\n  ret i32 %neb\n",
         );
+        // A class with no __hash__: nothing to ask, any key will do.
+        b.push_str("nohash:\n  %nh = call i32 @p2w_bool(i32 0)\n  ret i32 %nh\n");
         b.push_str("bad:\n  %t = call i32 @p2w_unsupported_operand()\n  ret i32 %t\n}\n");
     }
     defs.push_str(&b);
@@ -1153,17 +1198,22 @@ fn emit_class_glue(classes: &ClassTable, dispatchers: &[(String, usize)]) -> (St
         );
         // Arms: classes whose chain resolves `mname` at this arity.
         let mut arms = Vec::new();
+        // Classes that have the method, but not for this many arguments.
+        let mut wrong = Vec::new();
         for (i, d) in classes.decls.iter().enumerate() {
             if let Some((owner, np)) = classes.resolve(&d.name, mname) {
                 let ndef = classes.defaults_of(&owner, mname).len();
                 if n < np && n + 1 + ndef >= np {
                     arms.push((i, owner, np));
+                } else {
+                    wrong.push(i);
                 }
             }
         }
         let labels: Vec<String> = arms
             .iter()
             .map(|(i, _, _)| format!("i32 {i}, label %k{i}"))
+            .chain(wrong.iter().map(|i| format!("i32 {i}, label %arity")))
             .collect();
         b.push_str(&format!(
             "  switch i32 %cid, label %fb [ {} ]\n",
@@ -1201,17 +1251,23 @@ fn emit_class_glue(classes: &ClassTable, dispatchers: &[(String, usize)]) -> (St
         // call to the name-dispatched container-method runtime (which BORROWS
         // the receiver; we own it, so release after), or trap when no such
         // runtime entry point exists for this arity.
+        if !wrong.is_empty() {
+            b.push_str("arity:\n  %w = call i32 @p2w_method_arity()\n  ret i32 %w\n");
+        }
         b.push_str("fb:\n");
+        let g = format!("mn_{mname}_{n}");
+        globals.push_str(&byte_global(&g, mname));
         if n <= 2 {
-            let g = format!("mn_{mname}_{n}");
-            globals.push_str(&byte_global(&g, mname));
             let fwd: String = (0..n).map(|k| format!(", i32 %a{k}")).collect();
             b.push_str(&format!(
                 "  %y = call i32 @p2w_method{n}(i32 %r, ptr @{g}, i32 {}{fwd})\n  call void @p2w_release(i32 %r)\n  ret i32 %y\n}}\n",
                 mname.len()
             ));
         } else {
-            b.push_str("  %y = call i32 @p2w_no_such_method()\n  ret i32 %y\n}\n");
+            b.push_str(&format!(
+                "  %y = call i32 @p2w_no_such_method(i32 %r, ptr @{g}, i32 {})\n  ret i32 %y\n}}\n",
+                mname.len()
+            ));
         }
         defs.push_str(&b);
         defs.push('\n');
@@ -1233,6 +1289,24 @@ struct Sigs<'a> {
     /// Module-level names some function or method reads: they live in LLVM
     /// globals `@g_<name>` instead of `main`'s stack, so functions see them.
     module_globals: &'a BTreeSet<String>,
+    /// The ones a function may read before they are set (`unset.rs`).
+    early_globals: &'a HashSet<String>,
+    /// Module variables some function gives a new value (`global x`).
+    replaced: &'a BTreeSet<String>,
+    /// Set when an error can come back to this program's functions, which then
+    /// check for one and pass it on (`unwind.rs`).
+    unwind: Option<crate::unwind::Program>,
+}
+
+/// Which of the program's functions check for an error and pass it on.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Unwind {
+    /// Those a `try` needs.
+    Tries,
+    /// Every function, for tests.
+    On,
+    /// The same, and the test host can make any call fail.
+    Inject,
 }
 
 /// One class as the emitter sees it: its directly-defined methods (name →
@@ -1432,6 +1506,14 @@ fn emit_function(
         .map(|(i, p)| (p.clone(), preprs.get(i).copied().unwrap_or(Repr::Boxed)))
         .collect();
     f.inferred = infer_slot_reprs(body, &fixed, sigs.ret_reprs);
+    crate::unset::maybe_unset_reads(
+        body,
+        &mut params.iter().cloned().collect(),
+        &mut f.maybe_unset,
+    );
+    f.maybe_unset
+        .retain(|n| locals.contains(n) || sigs.early_globals.contains(n));
+    f.find_mixed(body, &locals);
     // Precise drops over the body's top-level sequence: values die at their
     // last mention, not at scope end (see src/reuse.rs).
     let live = Liveness::analyze(body);
@@ -1448,6 +1530,7 @@ fn emit_function(
         f.body
             .push_str(&format!("  ret {} {r}\n", llvm_ty(f.ret_repr)));
     }
+    f.finish_exits();
     let sig: Vec<String> = params
         .iter()
         .enumerate()
@@ -1465,6 +1548,15 @@ fn emit_function(
         f.allocas,
         f.body
     );
+    // A method is known by its own name, whatever the class.
+    let own_name = current_class.map_or(name, |c| &name[c.len() + 3..]);
+    let def = match &sigs.unwind {
+        Some(program) => {
+            let frame = f.unwind_frame(!program.reaches(own_name));
+            crate::unwind::unwind(&def, &frame, program)
+        }
+        None => def,
+    };
     // Functions never release their literal caches (they persist across
     // calls); main frees them all at exit.
     str_caches.extend(f.str_caches.iter().cloned());
@@ -1485,6 +1577,11 @@ fn emit_main(
     // First-assignment slot inference for main's locals (no params here; the
     // walker skips Def bodies — separate scopes).
     f.inferred = infer_slot_reprs(stmts, &HashMap::new(), sigs.ret_reprs);
+    let names = crate::hoist::function_locals(&[], stmts);
+    crate::unset::maybe_unset_reads(stmts, &mut HashSet::new(), &mut f.maybe_unset);
+    f.maybe_unset
+        .retain(|n| names.contains(n) || sigs.module_globals.contains(n));
+    f.find_mixed(stmts, &names);
     // Class-variable globals: evaluated up front (declaration order), stored
     // owned in @cv_* module globals, released at main's exit — the generated
     // p2w_classvar reads them on an attribute miss.
@@ -1526,7 +1623,13 @@ fn emit_main(
         }
         f.body.push_str("  ret i32 0\n");
     }
+    f.finish_exits();
     let mut def = format!("define i32 @main() {{\nentry:\n{}{}}}\n", f.allocas, f.body);
+    // Outside its `try`s, an error in main has already stopped the program.
+    // A test that makes calls fail needs main to end cleanly too.
+    if let Some(program) = &sigs.unwind {
+        def = crate::unwind::unwind(&def, &f.unwind_frame(!program.inject), program);
+    }
     // Teardown for RESIDENT programs (a component never runs main, so main's
     // freeing epilogue never fires): release every literal-cache and class-var
     // slot AND reset it to 0, so the program stays usable after — the next
@@ -1648,6 +1751,38 @@ fn boxes_to_new_temp(r: Repr) -> bool {
     matches!(r, Repr::Int | Repr::Float | Repr::Bool)
 }
 
+/// What a `break`, `continue`, `return` or error has to get out of.
+enum Around {
+    /// Where `continue` and `break` go.
+    Loop(String, String),
+    /// A `try` body with `except` clauses.
+    Try,
+    /// A `try` body with a `finally`, which every way out goes through.
+    Finally {
+        /// The `finally` itself, and where it looks for what to do next.
+        label: String,
+        next: String,
+        /// The ways out used so far. The first is number 2: 0 is reaching the
+        /// end of the body, 1 an error.
+        ways: Vec<Way>,
+        /// How many `cleanups` there were before the body.
+        cleanups: usize,
+    },
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Way {
+    Break,
+    Continue,
+    Return,
+}
+
+/// Marks where an exit still needs the variables met after it.
+const REST_OF_EXIT: &str = "; rest of exit ";
+
+/// The variable that holds a `return` value while a `finally` runs.
+const RETURNED: &str = ".returned";
+
 /// Per-function emission state. Values are tagged `i32`; variables are
 /// entry-block `alloca`s; control flow uses labelled basic blocks.
 struct FuncEmitter<'a> {
@@ -1683,6 +1818,13 @@ struct FuncEmitter<'a> {
     /// `p2w_dispose` owns them, and on a board callbacks still read them
     /// after `main` returns.
     global_slots: BTreeSet<String>,
+    replaced: &'a BTreeSet<String>,
+    /// Names this function may read before they have a value (`unset.rs`).
+    /// Their slots hold a heap-style value, 0 until set, and reads check.
+    maybe_unset: HashSet<String>,
+    /// Names whose assignments disagree on a raw representation, so a loop
+    /// over ints must not make the slot a raw int.
+    mixed: HashSet<String>,
     /// This function's return representation (what `return` coerces to).
     ret_repr: Repr,
     /// Representation of each variable slot (default `Boxed`; typed params set
@@ -1703,8 +1845,13 @@ struct FuncEmitter<'a> {
     next_tmp: usize,
     next_label: usize,
     vars: Vec<String>,
-    /// (continue-target, break-target) for each enclosing loop.
-    loops: Vec<(String, String)>,
+    /// The loops and `try`s around this point, innermost last.
+    around: Vec<Around>,
+    /// Where errors are kept (`p2w_error_save`), one for each clause with
+    /// `raise` alone and each `finally`.
+    saved: Vec<String>,
+    /// Those of the clauses around this point that `raise` alone repeats.
+    handling: Vec<String>,
     /// Owned temps that outlive a single statement (loop iterators/sequences,
     /// counted-loop bounds) and must be released at every function exit.
     cleanups: Vec<String>,
@@ -1736,6 +1883,9 @@ impl<'a> FuncEmitter<'a> {
             dispatchers: Vec::new(),
             borrowed_params: Vec::new(),
             global_slots: BTreeSet::new(),
+            replaced: sigs.replaced,
+            maybe_unset: HashSet::new(),
+            mixed: HashSet::new(),
             ret_repr: Repr::Boxed,
             var_reprs: HashMap::new(),
             inferred: HashMap::new(),
@@ -1747,7 +1897,9 @@ impl<'a> FuncEmitter<'a> {
             next_tmp: 0,
             next_label: 0,
             vars: Vec::new(),
-            loops: Vec::new(),
+            around: Vec::new(),
+            saved: Vec::new(),
+            handling: Vec::new(),
             cleanups: Vec::new(),
             dying: Vec::new(),
             str_caches: Vec::new(),
@@ -1792,6 +1944,69 @@ impl<'a> FuncEmitter<'a> {
             self.line(&format!("{t} = load i32, ptr %v_{name}"));
             self.release(&t);
         }
+        for s in self.saved.clone() {
+            self.line(&format!("call void @p2w_error_drop(ptr {s})"));
+        }
+        // In a loop, a variable first met further down may already be set:
+        // `finish_exits` adds those, once they are all known.
+        let (vars, saved) = (self.vars.len(), self.saved.len());
+        self.line(&format!("{REST_OF_EXIT}{vars} {saved}"));
+    }
+
+    /// Complete every exit with what the function has come to own since it was
+    /// written.
+    fn finish_exits(&mut self) {
+        let body = std::mem::take(&mut self.body);
+        let mut out = String::with_capacity(body.len());
+        for line in body.lines() {
+            let Some((vars, saved)) = line
+                .trim_start()
+                .strip_prefix(REST_OF_EXIT)
+                .and_then(|r| r.split_once(' '))
+                .and_then(|(v, s)| Some((v.parse().ok()?, s.parse().ok()?)))
+            else {
+                out.push_str(line);
+                out.push('\n');
+                continue;
+            };
+            for p in self.released_from(vars) {
+                let t = self.temp();
+                out.push_str(&format!(
+                    "  {t} = load i32, ptr {p}\n  call void @p2w_release(i32 {t})\n"
+                ));
+            }
+            for s in &self.saved[saved..] {
+                out.push_str(&format!("  call void @p2w_error_drop(ptr {s})\n"));
+            }
+        }
+        self.body = out;
+    }
+
+    fn unwind_frame(&self, only_tries: bool) -> crate::unwind::Frame {
+        crate::unwind::Frame {
+            variables: self.released_variables(),
+            saved: self.saved.clone(),
+            owned: Vec::new(),
+            only_tries,
+        }
+    }
+
+    /// The slots of the variables `emit_exit_releases` releases.
+    fn released_variables(&self) -> Vec<String> {
+        self.released_from(0)
+    }
+
+    /// Those of them the function met as its `first`th variable or later.
+    fn released_from(&self, first: usize) -> Vec<String> {
+        self.vars[first..]
+            .iter()
+            .filter(|v| {
+                !self.borrowed_params.contains(v)
+                    && !self.global_slots.contains(*v)
+                    && is_heap_repr(self.slot_repr(v))
+            })
+            .map(|v| format!("%v_{v}"))
+            .collect()
     }
 
     fn temp(&mut self) -> String {
@@ -1869,6 +2084,49 @@ impl<'a> FuncEmitter<'a> {
         self.global_slots.insert(name.to_string());
     }
 
+    /// Record which of `names` have assignments that disagree (`mixed`):
+    /// neither inferred raw nor annotated.
+    fn find_mixed(&mut self, body: &[Stmt], names: &BTreeSet<String>) {
+        let annotated = crate::repr::annotated_names(body);
+        self.mixed = names
+            .iter()
+            .filter(|n| !self.inferred.contains_key(*n) && !annotated.contains(*n))
+            .cloned()
+            .collect();
+    }
+
+    /// The representation a new slot for `name` gets when `wanted` suits the
+    /// value at hand: a raw int or float can't say "not set", nor hold the
+    /// other values a `mixed` name is given.
+    fn new_slot_repr(&self, name: &str, wanted: Repr) -> Repr {
+        let boxed = self.maybe_unset.contains(name) || self.mixed.contains(name);
+        if boxed && !is_heap_repr(wanted) {
+            Repr::Boxed
+        } else {
+            wanted
+        }
+    }
+
+    /// Is there a variable `name` here? One that may be read before it is
+    /// set gets its slot at that read, holding "not set".
+    fn has_slot(&mut self, name: &str) -> bool {
+        if self.vars.iter().any(|v| v == name) {
+            return true;
+        }
+        let unset = self.maybe_unset.contains(name);
+        if unset {
+            self.ensure_slot(name, Repr::Boxed);
+        }
+        unset
+    }
+
+    /// Stop with NameError if `v`, just loaded from `name`, is "not set".
+    fn check_set(&mut self, name: &str, v: &str) {
+        if self.maybe_unset.contains(name) {
+            self.line(&format!("call void @p2w_need_set(i32 {v})"));
+        }
+    }
+
     /// The common case: a Boxed slot (plain `x = …` locals).
     fn var_slot(&mut self, name: &str) -> String {
         self.ensure_slot(name, Repr::Boxed)
@@ -1885,6 +2143,9 @@ impl<'a> FuncEmitter<'a> {
     fn load_name(&mut self, name: &str) -> (String, Repr) {
         let repr = self.slot_repr(name);
         let t = self.call_value(&format!("load {}, ptr %v_{name}", llvm_ty(repr)));
+        if is_heap_repr(repr) {
+            self.check_set(name, &t);
+        }
         (t, repr)
     }
 
@@ -1920,7 +2181,12 @@ impl<'a> FuncEmitter<'a> {
     /// result. Used for native loop bounds/counters.
     fn expr_int(&mut self, e: &Expr) -> Result<String, String> {
         let (v, vr) = self.expr_typed(e)?;
-        Ok(match vr {
+        Ok(self.as_int(v, vr))
+    }
+
+    /// A value worked out already, as a raw int. Takes it over.
+    fn as_int(&mut self, v: String, vr: Repr) -> String {
+        match vr {
             Repr::Int => v,
             Repr::Boxed => {
                 let raw = self.coerce(v.clone(), Repr::Boxed, Repr::Int);
@@ -1935,14 +2201,19 @@ impl<'a> FuncEmitter<'a> {
                 self.release(&v);
                 raw
             }
-        })
+        }
     }
 
     /// Evaluate `e` to a raw unboxed `double` (int → `sitofp`, float as-is, boxed
     /// → `p2w_unbox_float` + release). Used for packed float-array elements.
     fn expr_double(&mut self, e: &Expr) -> Result<String, String> {
         let (v, vr) = self.expr_typed(e)?;
-        Ok(match vr {
+        Ok(self.as_double(v, vr))
+    }
+
+    /// A value worked out already, as a raw double. Takes it over.
+    fn as_double(&mut self, v: String, vr: Repr) -> String {
+        match vr {
             Repr::Float => v,
             Repr::Boxed => {
                 let raw = self.promote_double(v.clone(), Repr::Boxed);
@@ -1950,7 +2221,7 @@ impl<'a> FuncEmitter<'a> {
                 raw
             }
             _ => self.promote_double(v, vr), // Int -> sitofp; others trap at runtime
-        })
+        }
     }
 
     /// Build a packed `list[int]` from literal elements (each lowered to a raw
@@ -2009,7 +2280,7 @@ impl<'a> FuncEmitter<'a> {
         element: &Expr,
         clauses: &[CompClause],
     ) -> Result<bool, String> {
-        if !self.vars.iter().any(|v| v == name) {
+        if self.in_try() || !self.vars.iter().any(|v| v == name) {
             return Ok(false);
         }
         let slot_repr = self.slot_repr(name);
@@ -2038,6 +2309,7 @@ impl<'a> FuncEmitter<'a> {
 
         let line = element.line;
         let arr = self.call_value(&format!("load i32, ptr %v_{name}")); // borrow
+        self.check_set(name, &arr);
         let uniq = self.temp();
         self.line(&format!("{uniq} = call i1 @p2w_unique(i32 {arr})"));
         let reuse = self.fresh_label("reuse");
@@ -2167,6 +2439,7 @@ impl<'a> FuncEmitter<'a> {
         let line = element.line;
         self.ensure_slot(dst, src_repr);
         let arr = self.call_value(&format!("load i32, ptr %v_{src}")); // borrow
+        self.check_set(&src, &arr);
         let uniq = self.temp();
         self.line(&format!("{uniq} = call i1 @p2w_unique(i32 {arr})"));
         let reuse = self.fresh_label("reuse");
@@ -2277,6 +2550,11 @@ impl<'a> FuncEmitter<'a> {
         if items.is_empty() || !self.vars.iter().any(|v| v == name) {
             return Ok(false);
         }
+        // Where the list can be seen before every element is written: after an
+        // error, or by a function an element calls.
+        if self.in_try() || self.global_slots.contains(name) {
+            return Ok(false);
+        }
         // A borrowed param's value belongs to the caller — never overwrite it.
         if self.borrowed_params.iter().any(|p| p == name) {
             return Ok(false);
@@ -2359,9 +2637,14 @@ impl<'a> FuncEmitter<'a> {
         if self.borrowed_params.iter().any(|p| p == name) {
             return Ok(false);
         }
+        // Nor one that working out `rhs` may replace.
+        if self.may_be_replaced(name) && !is_plain(rhs) {
+            return Ok(false);
+        }
         // Left-to-right evaluation, same as the normal path: the lhs Name is a
         // pure load; then the rhs.
         let old = self.call_value(&format!("load i32, ptr %v_{name}"));
+        self.check_set(name, &old);
         let (vb, br, bo) = self.expr_borrow_typed(rhs)?;
         let b_owned = boxes_to_new_temp(br) || bo;
         let vb = self.as_boxed(vb, br);
@@ -2393,7 +2676,7 @@ impl<'a> FuncEmitter<'a> {
         step: &Option<Box<Expr>>,
     ) -> Result<bool, String> {
         // A borrowed param's value belongs to the caller — never consume it.
-        if self.borrowed_params.iter().any(|p| p == src) {
+        if self.borrowed_params.iter().any(|p| p == src) || self.may_be_replaced(src) {
             return Ok(false);
         }
         // Only a Boxed source slot holds a runtime-tagged value the guard can
@@ -2410,6 +2693,7 @@ impl<'a> FuncEmitter<'a> {
         // the pre-consume value, and any alias they could create just bumps
         // rc, flipping the runtime guard to the copy path).
         let old = self.call_value(&format!("load i32, ptr %v_{src}"));
+        self.check_set(src, &old);
         let (s, so) = self.opt_arg(start)?;
         let (e, eo) = self.opt_arg(stop)?;
         let (st, sto) = self.opt_arg(step)?;
@@ -2797,7 +3081,8 @@ impl<'a> FuncEmitter<'a> {
                 let slot = if self.vars.iter().any(|x| x == name) {
                     self.slot_repr(name)
                 } else {
-                    self.inferred.get(name).copied().unwrap_or(Repr::Boxed)
+                    let r = self.inferred.get(name).copied().unwrap_or(Repr::Boxed);
+                    self.new_slot_repr(name, r)
                 };
                 let (v, vr) = self.eval_for_slot(slot, value)?;
                 let ptr = self.ensure_slot(name, slot);
@@ -2809,7 +3094,7 @@ impl<'a> FuncEmitter<'a> {
                 // alloca type): `total: int = 0`, `x: float = …`, `xs: list[int] = […]`.
                 let slot_repr = repr_of_ann(&Some(ann.clone()));
                 let (v, vr) = self.eval_for_slot(slot_repr, value)?;
-                let ptr = self.ensure_slot(name, slot_repr);
+                let ptr = self.ensure_slot(name, self.new_slot_repr(name, slot_repr));
                 self.store_var(name, &ptr, v, vr);
                 Ok(())
             }
@@ -2916,11 +3201,15 @@ impl<'a> FuncEmitter<'a> {
             } => {
                 // The target is a reference value, so the runtime mutates the
                 // shared heap object in place — no variable-slot special-casing.
+                // CPython works out the value first, then the target and the
+                // index: `xs[0] = f()` where f replaces xs stores into the new
+                // list.
+                let (v, vr) = self.expr_typed(value)?;
                 let (t, trepr, towned) = self.expr_borrow_typed(target)?;
                 if trepr == Repr::IntArray {
                     // Packed array: raw index + raw value, bounds-checked set.
                     let i = self.expr_int(index)?;
-                    let val = self.expr_int(value)?;
+                    let val = self.as_int(v, vr);
                     self.line(&format!(
                         "call void @p2w_iarray_set(i32 {t}, i32 {i}, i32 {val})"
                     ));
@@ -2929,7 +3218,7 @@ impl<'a> FuncEmitter<'a> {
                 }
                 if trepr == Repr::FloatArray {
                     let i = self.expr_int(index)?;
-                    let val = self.expr_double(value)?;
+                    let val = self.as_double(v, vr);
                     self.line(&format!(
                         "call void @p2w_farray_set(i32 {t}, i32 {i}, double {val})"
                     ));
@@ -2938,7 +3227,7 @@ impl<'a> FuncEmitter<'a> {
                 }
                 let tb = self.as_boxed(t, trepr);
                 let i = self.expr(index)?; // dict: key transferred to the runtime
-                let v = self.expr(value)?; //       value transferred too
+                let v = self.as_boxed(v, vr); //    value transferred too
                 self.line(&format!(
                     "call void @p2w_setindex(i32 {tb}, i32 {i}, i32 {v})"
                 ));
@@ -2966,17 +3255,45 @@ impl<'a> FuncEmitter<'a> {
                     Some(e) => self.eval_for_slot(ret, e)?,
                     None => (self.call_value("call i32 @p2w_none()"), Repr::Boxed),
                 };
-                let r = if vr == Repr::Boxed && ret != Repr::Boxed {
-                    // Returning a boxed value as an unboxed type: unbox, then drop
-                    // the boxed temp.
+                let r = if vr == Repr::Boxed && !is_heap_repr(ret) {
+                    // Returning a boxed value as a raw int or float: unbox, then
+                    // drop the boxed temp. A `-> list[int]` return hands over the
+                    // same object, so it keeps its reference.
                     let raw = self.coerce(v.clone(), Repr::Boxed, ret);
                     self.release(&v);
                     raw
                 } else {
                     self.coerce(v, vr, ret)
                 };
-                self.emit_exit_releases();
-                self.terminator(&format!("ret {} {r}", llvm_ty(ret)));
+                if self
+                    .around
+                    .iter()
+                    .any(|a| matches!(a, Around::Finally { .. }))
+                {
+                    // Worked out before any `finally` runs, and kept while
+                    // they do.
+                    let slot = self.ensure_slot(RETURNED, ret);
+                    self.store_var(RETURNED, &slot, r, ret);
+                    self.leave(Way::Return, None);
+                } else {
+                    self.leave(Way::Return, Some(r));
+                }
+                Ok(())
+            }
+            StmtKind::Try {
+                body,
+                handlers,
+                else_body,
+            } => self.emit_try(body, handlers, else_body),
+            StmtKind::TryFinally { body, finally } => self.emit_try_finally(body, finally),
+            StmtKind::Reraise => {
+                let at = self
+                    .handling
+                    .last()
+                    .cloned()
+                    .ok_or_else(|| format!("line {}: `raise` outside `except`", s.line))?;
+                self.line(&format!("call void @p2w_error_again(ptr {at})"));
+                self.terminator("unreachable");
                 Ok(())
             }
             StmtKind::If {
@@ -2997,28 +3314,16 @@ impl<'a> FuncEmitter<'a> {
             // `pass` does nothing, on purpose. `global` only decided which
             // slots alias module globals, before the body was emitted.
             StmtKind::Pass | StmtKind::Global(_) => Ok(()),
-            StmtKind::Break => {
-                let (_, brk) = self
-                    .loops
-                    .last()
-                    .ok_or_else(|| format!("line {}: 'break' outside a loop", s.line))?;
-                let brk = brk.clone();
-                self.terminator(&format!("br label %{brk}"));
-                Ok(())
-            }
-            StmtKind::Continue => {
-                let (cont, _) = self
-                    .loops
-                    .last()
-                    .ok_or_else(|| format!("line {}: 'continue' outside a loop", s.line))?;
-                let cont = cont.clone();
-                self.terminator(&format!("br label %{cont}"));
-                Ok(())
-            }
+            StmtKind::Break => self
+                .leave(Way::Break, None)
+                .ok_or_else(|| format!("line {}: 'break' outside a loop", s.line)),
+            StmtKind::Continue => self
+                .leave(Way::Continue, None)
+                .ok_or_else(|| format!("line {}: 'continue' outside a loop", s.line)),
             StmtKind::UnpackAssign { targets, value } => self.emit_unpack(targets, value, s.line),
             StmtKind::Raise { class, message } => {
-                // Uncaught (there is no `try` yet): the runtime prints and
-                // halts, so nothing is released; the program ends here.
+                // With nothing catching, the program ends in the call. In a
+                // function a `try` can reach, the check after it leaves.
                 let name = Expr {
                     kind: ExprKind::Str(class.clone()),
                     line: s.line,
@@ -3033,6 +3338,226 @@ impl<'a> FuncEmitter<'a> {
             }
             _ => nope("this statement"),
         }
+    }
+
+    /// Go where `way` goes, out of everything in between: `break` to the end of
+    /// its loop, `return` (of `value`, or of what a `finally` kept) out of the
+    /// function. A `finally` on the way runs first, and then carries on from
+    /// here. `None` if there is no such place.
+    fn leave(&mut self, way: Way, value: Option<String>) -> Option<()> {
+        for i in (0..self.around.len()).rev() {
+            match &mut self.around[i] {
+                Around::Loop(cont, brk) => {
+                    let to = match way {
+                        Way::Continue => cont.clone(),
+                        Way::Break => brk.clone(),
+                        Way::Return => continue,
+                    };
+                    self.terminator(&format!("br label %{to}"));
+                    return Some(());
+                }
+                Around::Try => self.line("call void @p2w_try_leave()"),
+                Around::Finally {
+                    label,
+                    next,
+                    ways,
+                    cleanups,
+                } => {
+                    let n = ways.iter().position(|w| *w == way).unwrap_or_else(|| {
+                        ways.push(way);
+                        ways.len() - 1
+                    });
+                    let (label, next, first) = (label.clone(), next.clone(), *cleanups);
+                    // `return` from inside a loop in the body: the loop's own
+                    // values end here.
+                    if way == Way::Return {
+                        let ended = self.cleanups[first..].to_vec();
+                        for c in ended {
+                            self.release(&c);
+                        }
+                    }
+                    self.line(&format!("store i32 {}, ptr {next}", n + 2));
+                    self.terminator(&format!("br label %{label}"));
+                    return Some(());
+                }
+            }
+        }
+        if way != Way::Return {
+            return None;
+        }
+        let ty = llvm_ty(self.ret_repr);
+        let r = value.unwrap_or_else(|| {
+            // Out of its variable, which the exit would release.
+            let r = self.call_value(&format!("load {ty}, ptr %v_{RETURNED}"));
+            self.line(&format!(
+                "store {ty} {}, ptr %v_{RETURNED}",
+                zero_init(self.ret_repr)
+            ));
+            r
+        });
+        self.emit_exit_releases();
+        self.terminator(&format!("ret {ty} {r}"));
+        Some(())
+    }
+
+    /// Is this point in a `try` body? An error here leaves the variables to be
+    /// read afterwards, so nothing may reuse a list it has not finished with.
+    fn in_try(&self) -> bool {
+        self.around
+            .iter()
+            .any(|a| matches!(a, Around::Try | Around::Finally { .. }))
+    }
+
+    /// A place to keep an error, empty from the start.
+    fn saved_slot(&mut self, n: usize) -> String {
+        let p = format!("%saved{n}");
+        self.allocas.push_str(&format!(
+            "  {p} = alloca [18 x ptr]\n  store ptr null, ptr {p}\n"
+        ));
+        self.saved.push(p.clone());
+        p
+    }
+
+    /// A `try` body, between the marks `unwind.rs` reads: an error in it goes
+    /// to `catch`.
+    fn emit_tried(
+        &mut self,
+        n: usize,
+        around: Around,
+        body: &[Stmt],
+        after: &str,
+        catch: &str,
+    ) -> Result<Option<Around>, String> {
+        self.line("call void @p2w_try_enter()");
+        self.body.push_str(&format!("  ; try {n}\n"));
+        self.around.push(around);
+        self.block(body)?;
+        let around = self.around.pop();
+        if !self.terminated {
+            match &around {
+                Some(Around::Finally { next, .. }) => {
+                    self.line(&format!("store i32 0, ptr {next}"));
+                }
+                _ => self.line("call void @p2w_try_leave()"),
+            }
+            self.terminator(&format!("br label %{after}"));
+        }
+        self.body.push_str(&format!("  ; end {n} {catch}\n"));
+        self.place_label(catch);
+        Ok(around)
+    }
+
+    fn emit_try(
+        &mut self,
+        body: &[Stmt],
+        handlers: &[Handler],
+        else_body: &[Stmt],
+    ) -> Result<(), String> {
+        let n = self.next_label;
+        self.next_label += 1;
+        let (end, catch) = (format!("tryend{n}"), format!("catch{n}"));
+        let after = if else_body.is_empty() {
+            end.clone()
+        } else {
+            format!("tryelse{n}")
+        };
+        self.emit_tried(n, Around::Try, body, &after, &catch)?;
+        self.line("call void @p2w_try_leave()");
+        let class = self.call_value("call i32 @p2w_error_class()");
+        for (k, h) in handlers.iter().enumerate() {
+            // A class and those below it are one range of numbers.
+            for c in &h.classes {
+                let first = class_number(c).ok_or_else(|| format!("no error class '{c}'"))?;
+                let from = self.call_value(&format!("sub i32 {class}, {first}"));
+                let hit = self.temp();
+                self.line(&format!(
+                    "{hit} = icmp ule i32 {from}, {}",
+                    CLASSES[first].below
+                ));
+                let no = self.fresh_label("notthis");
+                self.terminator(&format!("br i1 {hit}, label %handle{n}_{k}, label %{no}"));
+                self.place_label(&no);
+            }
+        }
+        self.line("call void @p2w_error_on()");
+        self.terminator("unreachable");
+        for (k, h) in handlers.iter().enumerate() {
+            self.place_label(&format!("handle{n}_{k}"));
+            let mut body = h.body.as_slice();
+            // `as e` first: its text comes from the error.
+            if crate::tries::error_name(h).is_some() {
+                self.stmt(&body[0])?;
+                body = &body[1..];
+            }
+            let again = crate::tries::raises_again(body);
+            if again {
+                let at = self.saved_slot(self.next_label);
+                self.next_label += 1;
+                self.line(&format!("call void @p2w_error_save(ptr {at})"));
+                self.handling.push(at);
+            } else {
+                self.line("call void @p2w_error_clear()");
+            }
+            self.block(body)?;
+            if again
+                && let Some(at) = self.handling.pop()
+                && !self.terminated
+            {
+                self.line(&format!("call void @p2w_error_drop(ptr {at})"));
+            }
+            self.br_to(&end);
+        }
+        if !else_body.is_empty() {
+            self.place_label(&after);
+            self.block(else_body)?;
+        }
+        self.place_label(&end);
+        Ok(())
+    }
+
+    /// One copy of `finally`, which every way out of the body goes to, having
+    /// first written down where it was going.
+    fn emit_try_finally(&mut self, body: &[Stmt], finally: &[Stmt]) -> Result<(), String> {
+        let n = self.next_label;
+        self.next_label += 1;
+        let (label, catch) = (format!("finally{n}"), format!("catch{n}"));
+        let next = format!("%next{n}");
+        self.allocas.push_str(&format!("  {next} = alloca i32\n"));
+        let saved = self.saved_slot(n);
+        let around = Around::Finally {
+            label: label.clone(),
+            next: next.clone(),
+            ways: Vec::new(),
+            cleanups: self.cleanups.len(),
+        };
+        let around = self.emit_tried(n, around, body, &label, &catch)?;
+        self.line(&format!("call void @p2w_error_save(ptr {saved})"));
+        self.line(&format!("store i32 1, ptr {next}"));
+        self.place_label(&label);
+        self.line("call void @p2w_try_leave()");
+        // `raise` alone is refused in here, so nothing is being handled.
+        let handling = std::mem::take(&mut self.handling);
+        self.block(finally)?;
+        self.handling = handling;
+        let ways = match around {
+            Some(Around::Finally { ways, .. }) => ways,
+            _ => Vec::new(),
+        };
+        let go = self.call_value(&format!("load i32, ptr {next}"));
+        let arms: String = (1..ways.len() + 2)
+            .map(|i| format!(" i32 {i}, label %go{n}_{i}"))
+            .collect();
+        self.terminator(&format!("switch i32 {go}, label %tryend{n} [{arms} ]"));
+        self.place_label(&format!("go{n}_1"));
+        self.line(&format!("call void @p2w_error_again(ptr {saved})"));
+        self.terminator("unreachable");
+        for (i, way) in ways.into_iter().enumerate() {
+            self.place_label(&format!("go{n}_{}", i + 2));
+            self.leave(way, None)
+                .ok_or("a jump out of `finally` with nowhere to go")?;
+        }
+        self.place_label(&format!("tryend{n}"));
+        Ok(())
     }
 
     /// `a, b = value` (and `a, b = b, a`): evaluate the right-hand tuple/list once
@@ -3208,9 +3733,9 @@ impl<'a> FuncEmitter<'a> {
         let cv = self.cond_i1(cond)?;
         self.terminator(&format!("br i1 {cv}, label %{body_l}, label %{end}"));
         self.place_label(&body_l);
-        self.loops.push((head.clone(), end.clone()));
+        self.around.push(Around::Loop(head.clone(), end.clone()));
         self.block(body)?;
-        self.loops.pop();
+        self.around.pop();
         self.br_to(&head);
         self.place_label(&end);
         Ok(())
@@ -3230,72 +3755,15 @@ impl<'a> FuncEmitter<'a> {
             return Err("range() step must not be zero".to_string());
         }
         // A counted range loop is fully native: a raw i32 counter, an `icmp`
-        // guard, and a raw `add` increment — no boxing, no runtime calls. The
-        // bound is a raw i32 held across the loop (no refcount, so no cleanup).
+        // guard, and a raw `add` increment. The bound is a raw i32 held across
+        // the loop (no refcount, so no cleanup). The counter is the loop's
+        // own: the student's variable is set from it each time round, so
+        // changing the variable doesn't change the loop, and after the loop
+        // it holds the last value, or what it held before if the loop never
+        // ran. As raw ints the two cost one after optimisation.
         let start_v = self.expr_int(start)?;
         let end_v = self.expr_int(end_expr)?;
-        if self.global_slots.contains(var) {
-            return self.emit_for_global(var, &start_v, &end_v, step_lit, body);
-        }
-        // Only an existing boxed binding of this name needs releasing before we
-        // repurpose the slot as a native int counter; a fresh counter does not.
-        let existed = self.vars.iter().any(|v| v == var);
-        let slot = self.var_slot(var);
-        if existed && self.slot_repr(var) == Repr::Boxed {
-            let old = self.temp();
-            self.line(&format!("{old} = load i32, ptr {slot}"));
-            self.release(&old);
-        }
-        self.var_reprs.insert(var.to_string(), Repr::Int);
-        self.line(&format!("store i32 {start_v}, ptr {slot}"));
-
-        let head = self.fresh_label("fhead");
-        let body_l = self.fresh_label("fbody");
-        let cont = self.fresh_label("fcont");
-        let end = self.fresh_label("fend");
-
-        self.br_to(&head);
-        self.place_label(&head);
-        let iv = self.temp();
-        self.line(&format!("{iv} = load i32, ptr {slot}"));
-        // Ascending loops compare with `<`, descending with `>` (Python range).
-        let pred = if step_lit > 0 { "slt" } else { "sgt" };
-        let cond = self.temp();
-        self.line(&format!("{cond} = icmp {pred} i32 {iv}, {end_v}"));
-        self.terminator(&format!("br i1 {cond}, label %{body_l}, label %{end}"));
-
-        self.place_label(&body_l);
-        self.loops.push((cont.clone(), end.clone()));
-        self.block(body)?;
-        self.loops.pop();
-        self.br_to(&cont);
-
-        self.place_label(&cont);
-        let cur = self.temp();
-        self.line(&format!("{cur} = load i32, ptr {slot}"));
-        let inc = self.temp();
-        self.line(&format!("{inc} = add i32 {cur}, {step_lit}"));
-        self.line(&format!("store i32 {inc}, ptr {slot}"));
-        self.br_to(&head);
-
-        self.place_label(&end);
-        Ok(())
-    }
-
-    /// A counted loop whose variable is a module global. Functions read the
-    /// global as a boxed value, so it can't become a raw counter the way a
-    /// local does: the loop counts in a private raw slot and stores each
-    /// value, boxed, into the global, releasing the one before. After the
-    /// loop the global holds the last value, as in Python.
-    fn emit_for_global(
-        &mut self,
-        var: &str,
-        start_v: &str,
-        end_v: &str,
-        step_lit: i64,
-        body: &[Stmt],
-    ) -> Result<(), String> {
-        let slot = self.var_slot(var);
+        let slot = self.ensure_slot(var, self.new_slot_repr(var, Repr::Int));
         let counter = format!("%fc_{}", self.next_label);
         self.next_label += 1;
         self.allocas
@@ -3311,19 +3779,17 @@ impl<'a> FuncEmitter<'a> {
         self.place_label(&head);
         let iv = self.temp();
         self.line(&format!("{iv} = load i32, ptr {counter}"));
+        // Ascending loops compare with `<`, descending with `>` (Python range).
         let pred = if step_lit > 0 { "slt" } else { "sgt" };
         let cond = self.temp();
         self.line(&format!("{cond} = icmp {pred} i32 {iv}, {end_v}"));
         self.terminator(&format!("br i1 {cond}, label %{body_l}, label %{end}"));
 
         self.place_label(&body_l);
-        let boxed = self.call_value(&format!("call i32 @p2w_int(i32 {iv})"));
-        let old = self.call_value(&format!("load i32, ptr {slot}"));
-        self.release(&old);
-        self.line(&format!("store i32 {boxed}, ptr {slot}"));
-        self.loops.push((cont.clone(), end.clone()));
+        self.store_var(var, &slot, iv, Repr::Int);
+        self.around.push(Around::Loop(cont.clone(), end.clone()));
         self.block(body)?;
-        self.loops.pop();
+        self.around.pop();
         self.br_to(&cont);
 
         self.place_label(&cont);
@@ -3348,8 +3814,9 @@ impl<'a> FuncEmitter<'a> {
         body: &[Stmt],
     ) -> Result<(String, Repr, bool), String> {
         if let ExprKind::Name(n) = &iterable.kind
-            && self.vars.iter().any(|v| v == n)
+            && self.has_slot(n)
             && !body_reassigns(body, n)
+            && !self.may_be_replaced(n)
         {
             let (t, repr) = self.load_name(n); // borrowed: no retain
             return Ok((t, repr, false));
@@ -3389,14 +3856,18 @@ impl<'a> FuncEmitter<'a> {
 
         self.place_label(&body_l);
         // Drop the previous element before binding the next (iter_next is owned).
+        // Where the variable can be seen if that fails, only once it hasn't.
+        let after = self.in_try() || self.global_slots.contains(var);
+        let next = format!("call i32 @p2w_iter_next(i32 {it})");
+        let early = after.then(|| self.call_value(&next));
         let prev = self.temp();
         self.line(&format!("{prev} = load i32, ptr {slot}"));
         self.release(&prev);
-        let cur = self.call_value(&format!("call i32 @p2w_iter_next(i32 {it})"));
+        let cur = early.unwrap_or_else(|| self.call_value(&next));
         self.line(&format!("store i32 {cur}, ptr {slot}"));
-        self.loops.push((head.clone(), end.clone()));
+        self.around.push(Around::Loop(head.clone(), end.clone()));
         self.block(body)?;
-        self.loops.pop();
+        self.around.pop();
         self.br_to(&head);
 
         self.place_label(&end);
@@ -3438,19 +3909,7 @@ impl<'a> FuncEmitter<'a> {
         // `b = [x + 1 for x in a]` inside `while` built [] on iteration 2.
         self.allocas.push_str(&format!("  {ix} = alloca i32\n"));
         self.line(&format!("store i32 0, ptr {ix}"));
-        let existed = self.vars.iter().any(|v| v == var);
-        let slot = self.ensure_slot(var, elem); // typed loop-var slot (i32 / double)
-        if existed && llvm_ty(self.slot_repr(var)) != llvm_ty(elem) {
-            return Err(format!(
-                "the loop variable '{var}' is reused with an incompatible type"
-            ));
-        }
-        if existed && is_heap_repr(self.slot_repr(var)) {
-            let old = self.temp();
-            self.line(&format!("{old} = load i32, ptr {slot}"));
-            self.release(&old);
-        }
-        self.var_reprs.insert(var.to_string(), elem); // loop var is an unboxed scalar
+        let slot = self.ensure_slot(var, self.new_slot_repr(var, elem));
 
         let head = self.fresh_label("ahead");
         let body_l = self.fresh_label("abody");
@@ -3477,10 +3936,10 @@ impl<'a> FuncEmitter<'a> {
         self.line(&format!("{iv} = load i32, ptr {ix}"));
         let ety = llvm_ty(elem);
         let e = self.call_value(&format!("call {ety} @{get_fn}(i32 {seq}, i32 {iv})"));
-        self.line(&format!("store {ety} {e}, ptr {slot}")); // unboxed scalar: no RC
-        self.loops.push((cont.clone(), end.clone()));
+        self.store_var(var, &slot, e, elem);
+        self.around.push(Around::Loop(cont.clone(), end.clone()));
         self.block(body)?;
-        self.loops.pop();
+        self.around.pop();
         self.br_to(&cont);
 
         self.place_label(&cont);
@@ -3573,7 +4032,7 @@ impl<'a> FuncEmitter<'a> {
                 Ok((v, Repr::Boxed))
             }
             ExprKind::Name(name) => {
-                if !self.vars.iter().any(|v| v == name) {
+                if !self.has_slot(name) {
                     return Err(format!("line {}: name '{name}' is not defined", e.line));
                 }
                 let (t, repr) = self.load_name(name);
@@ -3623,6 +4082,9 @@ impl<'a> FuncEmitter<'a> {
                 // (`def str(x): ...`), as in the browser: every builtin below
                 // applies only when the program defines no such function.
                 let builtin = !self.funcs.contains(name);
+                if name == crate::parser::ERROR_TEXT {
+                    return Ok((self.call_value("call i32 @p2w_error_text()"), Repr::Boxed));
+                }
                 // len() is the one builtin lowered to the runtime so far.
                 if builtin && name == "len" {
                     if args.len() != 1 {
@@ -3666,7 +4128,8 @@ impl<'a> FuncEmitter<'a> {
                     return Ok((r, Repr::Boxed));
                 }
                 // set() / set(iterable). `{1, 2}` desugars to set([1, 2]).
-                if builtin && name == "set" {
+                // frozenset(...) is the same set, then frozen.
+                if builtin && (name == "set" || name == "frozenset") {
                     let r = match args.len() {
                         0 => self.call_value("call i32 @p2w_set_new()"),
                         1 => {
@@ -3676,6 +4139,11 @@ impl<'a> FuncEmitter<'a> {
                             r
                         }
                         _ => return nope("set() with more than one argument"),
+                    };
+                    let r = if name == "frozenset" {
+                        self.call_value(&format!("call i32 @p2w_frozenset(i32 {r})"))
+                    } else {
+                        r
                     };
                     return Ok((r, Repr::Boxed));
                 }
@@ -3801,6 +4269,14 @@ impl<'a> FuncEmitter<'a> {
                 if builtin && name == "sum" && args.len() == 1 {
                     let (v, o) = self.seq_arg(&args[0])?;
                     let r = self.call_value(&format!("call i32 @p2w_sum(i32 {v})"));
+                    self.release_if_owned(&v, o);
+                    return Ok((r, Repr::Boxed));
+                }
+                if builtin && name == "sum" && args.len() == 2 {
+                    let (v, o) = self.seq_arg(&args[0])?;
+                    let (st, so) = self.expr_borrow(crate::ast::sum_start(&args[1]))?;
+                    let r = self.call_value(&format!("call i32 @p2w_sum_from(i32 {v}, i32 {st})"));
+                    self.release_if_owned(&st, so);
                     self.release_if_owned(&v, o);
                     return Ok((r, Repr::Boxed));
                 }
@@ -4314,8 +4790,12 @@ impl<'a> FuncEmitter<'a> {
                         // value isn't a tagged heap word, so it must be BOXED
                         // for the Boxed param — the box is a fresh temp the
                         // caller releases after the call (the callee borrows).
-                        let (v, vr, _) = self.expr_borrow_typed(a)?;
+                        // And one the function could replace is held meanwhile.
+                        let (v, vr, held) = self.expr_borrow_typed(a)?;
                         if is_heap_repr(vr) {
+                            if held {
+                                to_release.push(v.clone());
+                            }
                             ops.push(format!("i32 {v}"));
                         } else {
                             let b = self.as_boxed(v, vr);
@@ -5098,15 +5578,25 @@ impl<'a> FuncEmitter<'a> {
     /// unboxed scalar are not owned.
     fn expr_borrow_typed(&mut self, e: &Expr) -> Result<(String, Repr, bool), String> {
         if let ExprKind::Name(name) = &e.kind {
-            if !self.vars.iter().any(|v| v == name) {
+            if !self.has_slot(name) {
                 return Err(format!("line {}: name '{name}' is not defined", e.line));
             }
             let (t, repr) = self.load_name(name); // borrowed: no retain
-            return Ok((t, repr, false));
+            let held = is_heap_repr(repr) && self.may_be_replaced(name);
+            if held {
+                self.retain(&t);
+            }
+            return Ok((t, repr, held));
         }
         let (op, repr) = self.expr_typed(e)?;
         let owned = is_heap_repr(repr); // a fresh heap ref (Boxed/IntArray) is owned
         Ok((op, repr, owned))
+    }
+
+    /// Could a call made while a value of `name` is in use give `name` a new
+    /// one, and so free it? Then the value has to be held, not borrowed.
+    fn may_be_replaced(&self, name: &str) -> bool {
+        self.global_slots.contains(name) && self.replaced.contains(name)
     }
 
     /// Release a borrowed operand only if it was actually an owned temp.
@@ -5652,6 +6142,19 @@ fn expr_uses_name(e: &Expr, name: &str) -> bool {
     }
 }
 
+/// Can working this out run none of the program's functions?
+fn is_plain(e: &Expr) -> bool {
+    matches!(
+        e.kind,
+        ExprKind::Int(_)
+            | ExprKind::Float(_)
+            | ExprKind::Bool(_)
+            | ExprKind::Str(_)
+            | ExprKind::NoneLit
+            | ExprKind::Name(_)
+    )
+}
+
 /// Whether any statement in `body` rebinds the variable `name` (a plain or
 /// annotated assignment, a loop variable, or — conservatively — any construct we
 /// don't recognize as binding-neutral). Used to decide whether a for-each can
@@ -5722,7 +6225,7 @@ mod tests {
     use super::*;
 
     fn ir(src: &str) -> String {
-        emit_llvm_ir(&parse(src)).unwrap()
+        emit_llvm_ir(&parse(src), Unwind::Tries).unwrap()
     }
 
     #[test]
@@ -6230,14 +6733,19 @@ mod tests {
     #[test]
     fn unsupported_constructs_are_clean_errors() {
         // A class variable now compiles: a cv_* global + the classvar lookup.
-        let out = emit_llvm_ir(&parse("class C:\n    x = 1\nc = C()\nprint(c.x)\n")).unwrap();
+        let out = emit_llvm_ir(
+            &parse("class C:\n    x = 1\nc = C()\nprint(c.x)\n"),
+            Unwind::Tries,
+        )
+        .unwrap();
         assert!(out.contains("@cv_C_x = internal global i32 0"), "{out}");
         assert!(out.contains("define i32 @p2w_classvar"), "{out}");
         // A still-unsupported dunder remains a clean error.
         assert!(
-            emit_llvm_ir(&parse(
-                "class D:\n    def __delitem__(self, k):\n        return 0\n"
-            ))
+            emit_llvm_ir(
+                &parse("class D:\n    def __delitem__(self, k):\n        return 0\n"),
+                Unwind::Tries
+            )
             .unwrap_err()
             .contains("__delitem__")
         );

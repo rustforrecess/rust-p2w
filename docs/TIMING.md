@@ -55,6 +55,59 @@ wheel encoders counted by hardware, the IR link's carrier and framing
 reach. This is the split industry uses: the control loop in firmware, the
 logic on top.
 
+**The real-time layer (starting point, 2026-12-16; not final, nothing
+built).** The board's software is in two parts, so that a student's program
+never has to be real-time:
+
+| | Real-time layer | The program |
+|---|---|---|
+| Runs | from a hardware timer, every few milliseconds | in between |
+| Owns | motors, the arbiter's rules, sensor readings, wheel counts | decisions |
+| If it is late | must not happen | reported to the student (part 1) |
+
+They exchange only latest values. `robot.set_motor(60, 60)` records what the
+program wants; the next tick reads it, applies the rules and drives the
+motors. Sensor readings come back the same way. Neither side waits for the
+other, so a slow or stuck program can't delay safety.
+
+How heavy should it be? Three weights:
+
+| | 1. Timer interrupt | 2. Interrupts with priorities | 3. Real-time operating system |
+|---|---|---|---|
+| What it is | one tick runs a fixed list of jobs | urgent jobs interrupt others; the chip schedules them | a kernel switches between tasks |
+| Memory | almost none | almost none | a stack for every task |
+| Good for | motors, safety, sensors | also wheel counts, IR framing | radio, many jobs that each wait |
+| Main risk | one slow job delays the rest | shared data needs care | timing bugs that are hard to repeat |
+
+The starting choice is 1, arranged so that 2 is only "give this job its own
+interrupt". Flash is not the reason (a robot program is about 120 KB, and the
+Pico 2 has 4 MB); complexity is.
+
+| Budget | Limit, to be measured |
+|---|---|
+| Tick | every 5 ms |
+| Time in a tick | under 100 µs: 2% of the processor, and 1,200 cycles at the Pico's present 12 MHz |
+| Flash, memory | under 8 KB, under 1 KB fixed at build time |
+| In a tick | no allocation, printing, waiting or student code |
+| Program silent for | 250 ms, then motors off; a robot call or a finished handler is a sign of life |
+
+What would change the choice:
+
+- **Lighter:** PWM and encoder hardware may do enough by themselves that the
+  tick is needed only for the silence limit and the arbiter.
+- **Heavier, 2:** IR framing or wheel counts miss edges at a 5 ms tick.
+- **Heavier, 3:** a radio whose software needs a task scheduler (check this
+  for Wi-Fi on the ESP32). Then it goes on the second core, so that motor
+  safety doesn't depend on it.
+- **Different numbers:** 100 µs is tight at 12 MHz and easy at 150 MHz. 250 ms
+  may stop a robot that is only working out something long.
+
+The arbiter's rules should be written once, in a Rust library the simulator
+and every board use. Today `src/sim.rs` has them in Rust and `device/boot.c`
+repeats some of them in C. A page can be split the same way: the program in a
+worker, the page in control, so a stuck program can be ended without
+freezing the tab.
+
 ### 3. A checked timer for student control loops
 
 A guarantee needs every handler to have a known worst case. Arbitrary

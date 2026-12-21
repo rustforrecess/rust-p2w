@@ -1,0 +1,17 @@
+open outer
+slam outer
+caught ZeroDivisionError
+open outer
+open inner
+close inner
+slam outer
+caught inner sticks
+open inside a clause
+slam inside a clause
+caught first
+open calm
+5
+skipped 0
+2
+close calm
+5

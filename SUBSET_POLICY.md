@@ -276,7 +276,7 @@ words. Not yet decided: how to name errors from the standard library, such
 as NumPy's `LinAlgError`: a table of standard-library errors, or allowing
 the one form `class LinAlgError(Exception): pass`.
 
-**Step B, `try` / `except`: not started.** The review found the cleanup
+**Step B, `try` / `except`: SHIPPED 2026-12-17 on native, in the browser and in the Stepper.** The review found the cleanup
 cost understated and named what must come before any compiler code:
 
 1. Write the semantics down: the catchable classes and their hierarchy,
@@ -284,14 +284,20 @@ cost understated and named what must come before any compiler code:
    internal errors and the subset refusals stay uncatchable), what
    `except ... as e` shows, and what an uncaught error in a callback does.
    Refuse `except Exception:` as well as a bare `except:`.
+   **Written 2026-12-15: `docs/EXCEPTIONS.md`**, including how errors cross
+   a WASI 0.3 boundary.
 2. Write the CPython oracle programs first: nesting, re-raise, `else`,
    `finally` ordering, `return` inside `try`, `with` plus raise.
+   **Written 2026-12-15: `tests/exceptions/`.**
 3. A Wasm exceptions spike: one tag carrying the error, `try_table` only
    around `try` regions (no `exnref`, never `catch_all`, so fuel traps pass
    through), under wasmtime and in Chrome, Firefox and Safari.
+   **Done 2026-12-15: it works** (`docs/EXCEPTIONS.md`, "The Wasm
+   exceptions spike"); Safari's engine was tested, not Safari.
 4. Measure the Pico's code size on a program that uses `try`. A program
    without one compiles exactly as today, so the robot programs would
-   measure nothing.
+   measure nothing. **Done 2026-12-17: 5.6 KB more on a robot program**
+   (`docs/EXCEPTIONS.md`).
 5. Audit the runtime's roughly 141 error sites and the five places it
    calls back into compiled code (a user `__repr__` that raises).
 6. Native cleanup: a raise happens mid-expression, so live temporaries
@@ -301,8 +307,9 @@ cost understated and named what must come before any compiler code:
    overwrite the old list before all fallible work is done, so a caught
    error would leave it half rewritten. Turn them off inside `try` (and for
    globals in a program with `try`).
-8. `with` must run `__exit__` when its body raises.
-9. The Stepper's errors become structured (class and message).
+8. `with` must run `__exit__` when its body raises. **Done 2026-12-17.**
+9. The Stepper's errors become structured (class and message). **Done
+   2026-12-17**, from the message's own class (`catchable_class`).
 
 ### First-class functions — passes, and is aligned; the monomorphic case SHIPPED
 

@@ -3,9 +3,10 @@
 //! (`if`, `for`, `while`) consume indented blocks delimited by INDENT/DEDENT;
 //! simple statements consume their trailing NEWLINE.
 
-use crate::ast::{BinOp, CompClause, Expr, ExprKind, Method, Span, Stmt, StmtKind, UnOp};
+use crate::ast::{BinOp, CompClause, Expr, ExprKind, Handler, Method, Span, Stmt, StmtKind, UnOp};
 use crate::error::CompileError;
 use crate::lexer::{Tok, Token};
+use crate::messages::CLASSES;
 
 type Result<T> = std::result::Result<T, CompileError>;
 
@@ -25,8 +26,12 @@ pub fn parse(tokens: &[Token]) -> Result<Vec<Stmt>> {
         suppress_ternary: false,
         pending: Vec::new(),
         in_class: false,
+        in_handler: false,
+        error_names: Vec::new(),
     };
-    p.program()
+    let program = p.program()?;
+    crate::tries::check(&program)?;
+    Ok(program)
 }
 
 /// Parse as much as possible, never bailing on the first error. Returns the
@@ -47,8 +52,12 @@ pub fn parse_recovering(tokens: &[Token]) -> (Vec<Stmt>, Vec<CompileError>) {
         suppress_ternary: false,
         pending: Vec::new(),
         in_class: false,
+        in_handler: false,
+        error_names: Vec::new(),
     };
-    p.program_recovering()
+    let (stmts, mut errors) = p.program_recovering();
+    errors.extend(crate::tries::check(&stmts).err());
+    (stmts, errors)
 }
 
 /// Parse a single expression (no trailing statement/newline) — used by the
@@ -63,6 +72,8 @@ pub fn parse_expression(tokens: &[Token]) -> Result<Expr> {
         suppress_ternary: false,
         pending: Vec::new(),
         in_class: false,
+        in_handler: false,
+        error_names: Vec::new(),
     };
     let e = p.expr(0)?;
     // Allow a trailing newline/EOF (the lexer appends one), but nothing else —
@@ -101,12 +112,27 @@ struct Parser<'a> {
     /// Parsing the statements directly inside a class body (not a method's
     /// body): the only place `@property` may stand.
     in_class: bool,
+    /// Is `raise` alone allowed here: directly in an `except` clause?
+    in_handler: bool,
+    /// The names `as` has given errors in the clauses around this point.
+    error_names: Vec<String>,
 }
+
+/// `as e` in an `except` clause sets `e` to this call: the text of the error
+/// being handled. No program can write the name.
+pub(crate) const ERROR_TEXT: &str = ".error_text";
 
 /// The mark the parser puts on a `def` under `@property`; `class_stmt`
 /// turns it into `Method { property: true }`. Only ever set on a def in a
 /// class body, so it never reaches anything else.
 const PROPERTY_MARK: &str = "@property ";
+
+/// The name the parser gives a decorator's lambda: `@ensures(lambda n,
+/// result: ...)` above a `def` becomes a `def` named `@decorator ensures`
+/// holding the lambda, placed just before the decorated `def`. No program
+/// can write the name; `contracts.rs` resolves it against the table of known
+/// decorators and refuses any it doesn't know.
+pub(crate) const DECORATOR_MARK: &str = "@decorator ";
 
 impl<'a> Parser<'a> {
     fn peek(&self) -> &Tok {
@@ -385,6 +411,9 @@ impl<'a> Parser<'a> {
                     self.toks.get(self.pos + 2).map(|t| &t.tok),
                     Some(Tok::Newline)
                 );
+            if !is_property && !self.in_class && self.decorator_with_lambda() {
+                return self.decorator(line);
+            }
             if is_property && self.in_class {
                 self.advance(); // @
                 self.advance(); // property
@@ -406,22 +435,21 @@ impl<'a> Parser<'a> {
                     "`@property` only goes on a method, inside a class"
                 } else {
                     "decorators (an `@name` line above a `def`) aren't supported yet, \
-                     except `@property` on a method: call the function yourself instead, \
-                     like `g = d(g)` after the `def`"
+                     except `@property` on a method and `@ensures(lambda ...)` from \
+                     contracts: call the function yourself instead, like `g = d(g)` after \
+                     the `def`"
                 },
             )
             .with_kind(crate::error::ErrorKind::NotSupported));
         }
         if self.is_keyword("try") {
-            return Err(CompileError::at(
-                line,
-                "`try` / `except` isn't supported yet: a program here stops at its first \
-                 error. You can stop it yourself with `raise ValueError(\"...\")`",
-            )
-            .with_kind(crate::error::ErrorKind::NotSupported));
+            return self.try_stmt();
         }
         if self.is_keyword("raise") {
             return self.raise_stmt();
+        }
+        if self.is_keyword("assert") {
+            return self.assert_stmt();
         }
         if self.is_keyword("if") {
             return self.if_stmt();
@@ -643,8 +671,9 @@ impl<'a> Parser<'a> {
             ));
         }
         // Augmented assignment `target OP= rhs` desugars to `target = target OP
-        // rhs` (the target is read once textually; a side-effecting index is
-        // re-evaluated — a documented v1 simplification). `+=`, `*=`, `-=`,
+        // rhs`. Python works out the parts of the target once, before `rhs`;
+        // `target_once` stores them where reading them again could differ.
+        // `+=`, `*=`, `-=`,
         // `|=`, `&=`, `^=` keep their own in-place operators (IAdd, ...): on
         // a list or set they change that object, which `target = target OP
         // rhs` must not.
@@ -673,39 +702,47 @@ impl<'a> Parser<'a> {
                         span: (0, 0),
                     })
                 }
-                ExprKind::Index(target, index) => {
+                ExprKind::Index(mut target, mut index) => {
+                    let stored = self.target_once([&mut *target, &mut *index], &rhs);
                     let read = Expr {
                         kind: ExprKind::Index(target.clone(), index.clone()),
                         line,
                         span: (0, 0),
                         full_span: (0, 0),
                     };
-                    Ok(Stmt {
-                        kind: StmtKind::SetIndex {
-                            target: *target,
-                            index: *index,
-                            value: combined(read, rhs),
+                    Ok(self.after(
+                        stored,
+                        Stmt {
+                            kind: StmtKind::SetIndex {
+                                target: *target,
+                                index: *index,
+                                value: combined(read, rhs),
+                            },
+                            line,
+                            span: (0, 0),
                         },
-                        line,
-                        span: (0, 0),
-                    })
+                    ))
                 }
-                ExprKind::Attr(obj, attr) => {
+                ExprKind::Attr(mut obj, attr) => {
+                    let stored = self.target_once([&mut *obj], &rhs);
                     let read = Expr {
                         kind: ExprKind::Attr(obj.clone(), attr.clone()),
                         line,
                         span: (0, 0),
                         full_span: (0, 0),
                     };
-                    Ok(Stmt {
-                        kind: StmtKind::SetAttr {
-                            obj: *obj,
-                            attr,
-                            value: combined(read, rhs),
+                    Ok(self.after(
+                        stored,
+                        Stmt {
+                            kind: StmtKind::SetAttr {
+                                obj: *obj,
+                                attr,
+                                value: combined(read, rhs),
+                            },
+                            line,
+                            span: (0, 0),
                         },
-                        line,
-                        span: (0, 0),
-                    })
+                    ))
                 }
                 _ => Err(CompileError::at(
                     line,
@@ -886,12 +923,20 @@ impl<'a> Parser<'a> {
         let line = self.line();
         self.eat_keyword("raise")?;
         if matches!(self.peek(), Tok::Newline) {
-            return Err(CompileError::at(
+            self.advance();
+            if !self.in_handler {
+                return Err(CompileError::at(
+                    line,
+                    "`raise` on its own repeats the error being handled, so it only works \
+                     inside `except`. Name an error, like `raise ValueError(\"too big\")`.",
+                )
+                .with_kind(NotSupported));
+            }
+            return Ok(Stmt {
+                kind: StmtKind::Reraise,
                 line,
-                "a bare `raise` repeats the error being handled, and there is no \
-                 `try` here yet: name the error, like `raise ValueError(\"...\")`",
-            )
-            .with_kind(NotSupported));
+                span: (0, 0),
+            });
         }
         let what = self.expr(0)?;
         if self.is_keyword("from") {
@@ -912,7 +957,14 @@ impl<'a> Parser<'a> {
                 ));
             }
         };
-        if !BUILTIN_ERRORS.contains(&class.as_str()) {
+        if args.is_empty() && self.error_names.contains(&class) {
+            return Err(CompileError::at(
+                line,
+                "To raise the same error again, write `raise` on its own.",
+            )
+            .with_kind(NotSupported));
+        }
+        if !CLASSES.iter().any(|c| c.raised && c.name == class) {
             return Err(CompileError::at(
                 line,
                 format!(
@@ -961,6 +1013,238 @@ impl<'a> Parser<'a> {
             kind: StmtKind::Raise { class, message },
             line,
             span: (0, 0),
+        })
+    }
+
+    /// `assert test` and `assert test, message`: what it means, which is
+    /// `if not test: raise AssertionError(message)`. The message is only
+    /// worked out when the test fails, as in CPython. `Stmt::assert_parts`
+    /// tells this `if` from one the program wrote, by the `not` having no
+    /// place in the source.
+    fn assert_stmt(&mut self) -> Result<Stmt> {
+        let line = self.line();
+        self.eat_keyword("assert")?;
+        let test = self.expr(0)?;
+        let message = if matches!(self.peek(), Tok::Comma) {
+            self.advance();
+            Some(self.expr(0)?)
+        } else {
+            None
+        };
+        if message.is_none() && matches!(test.kind, ExprKind::Tuple(_)) {
+            return Err(CompileError::at(
+                line,
+                "this `assert` can never fail: the brackets make the test and its message \
+                 one tuple, and a tuple with something in it counts as true. Write it \
+                 without them, like `assert speed > 0, \"speed must be positive\"`.",
+            )
+            .with_kind(crate::error::ErrorKind::NotSupported));
+        }
+        self.expect(&Tok::Newline, "a new line")?;
+        let made = |kind: ExprKind| Expr {
+            kind,
+            line,
+            span: (0, 0),
+            full_span: (0, 0),
+        };
+        let message = match message {
+            Some(m) => made(ExprKind::Call("str".into(), vec![m])),
+            None => made(ExprKind::Str(String::new())),
+        };
+        let failed = Stmt {
+            kind: StmtKind::Raise {
+                class: "AssertionError".into(),
+                message,
+            },
+            line,
+            span: (0, 0),
+        };
+        Ok(Stmt {
+            kind: StmtKind::If {
+                cond: made(ExprKind::Unary(UnOp::Not, Box::new(test))),
+                body: vec![failed],
+                elifs: Vec::new(),
+                else_body: None,
+            },
+            line,
+            span: (0, 0),
+        })
+    }
+
+    /// `try:` with its `except`, `else` and `finally` parts
+    /// (docs/EXCEPTIONS.md). `try/except/finally` is a `try/except` inside a
+    /// `try/finally`, which is what it means.
+    fn try_stmt(&mut self) -> Result<Stmt> {
+        let line = self.line();
+        let lo = self.byte();
+        self.eat_keyword("try")?;
+        self.expect_colon()?;
+        self.expect(&Tok::Newline, "a new line")?;
+        let body = self.block()?;
+        let mut handlers = Vec::new();
+        while self.is_keyword("except") {
+            handlers.push(self.except_clause()?);
+        }
+        let mut else_body = Vec::new();
+        if self.is_keyword("else") {
+            if handlers.is_empty() {
+                return Err(
+                    self.err("`else` runs when nothing went wrong, so it comes after an `except`")
+                );
+            }
+            self.advance();
+            self.expect_colon()?;
+            self.expect(&Tok::Newline, "a new line")?;
+            else_body = self.block()?;
+        }
+        let end = self.prev_end();
+        let stmt = |kind, span| Stmt { kind, line, span };
+        let whole = |body, handlers, else_body| StmtKind::Try {
+            body,
+            handlers,
+            else_body,
+        };
+        if !self.is_keyword("finally") {
+            if handlers.is_empty() {
+                return Err(self.err(
+                    "a `try:` needs an `except` after it, at the same indentation, like \
+                     `except ValueError:`",
+                ));
+            }
+            return Ok(stmt(whole(body, handlers, else_body), (0, 0)));
+        }
+        self.advance();
+        self.expect_colon()?;
+        self.expect(&Tok::Newline, "a new line")?;
+        let was_in_handler = std::mem::replace(&mut self.in_handler, false);
+        let finally = self.block();
+        self.in_handler = was_in_handler;
+        let finally = finally?;
+        let body = if handlers.is_empty() {
+            body
+        } else {
+            vec![stmt(whole(body, handlers, else_body), (lo, end))]
+        };
+        Ok(stmt(StmtKind::TryFinally { body, finally }, (0, 0)))
+    }
+
+    /// One `except` clause.
+    fn except_clause(&mut self) -> Result<Handler> {
+        let line = self.line();
+        let refuse = |words: String| {
+            Err(CompileError::at(line, words).with_kind(crate::error::ErrorKind::NotSupported))
+        };
+        self.eat_keyword("except")?;
+        if matches!(self.peek(), Tok::Colon) {
+            return refuse(CATCH_ALL.into());
+        }
+        if matches!(self.peek(), Tok::Star) {
+            return refuse("`except*` isn't supported: use `except` and one error".into());
+        }
+        let what = self.expr(0)?;
+        if matches!(self.peek(), Tok::Comma) {
+            return refuse(
+                "To catch either error, put them in brackets: \
+                 `except (ValueError, KeyError):`."
+                    .into(),
+            );
+        }
+        let named = match what.kind {
+            ExprKind::Tuple(items) if !items.is_empty() => items,
+            _ => vec![what],
+        };
+        let mut classes = Vec::new();
+        for e in named {
+            let name = match &e.kind {
+                ExprKind::Name(n) => n.clone(),
+                ExprKind::Attr(_, n) => n.clone(),
+                _ => {
+                    return refuse(
+                        "`except` needs the name of an error, like `except ValueError:`".into(),
+                    );
+                }
+            };
+            match CLASSES.iter().find(|c| c.name == name) {
+                Some(c) if c.caught && matches!(e.kind, ExprKind::Name(_)) => classes.push(name),
+                Some(c) if c.name == "AssertionError" => {
+                    return refuse(
+                        "This error means a promise in the program was broken. Fix the line it \
+                         names; catching it would hide the mistake."
+                            .into(),
+                    );
+                }
+                Some(c) if !c.caught => return refuse(CATCH_ALL.into()),
+                _ if name == "BaseException" => return refuse(CATCH_ALL.into()),
+                _ => {
+                    let names: Vec<&str> = CLASSES
+                        .iter()
+                        .filter(|c| c.caught)
+                        .map(|c| c.name)
+                        .collect();
+                    let hint = did_you_mean(&name, &names)
+                        .map(|n| format!(" Did you mean `{n}`?"))
+                        .unwrap_or_default();
+                    return refuse(format!(
+                        "`{name}` isn't one of Python's built-in errors that `except` can use \
+                         here.{hint}"
+                    ));
+                }
+            }
+        }
+        let name = if self.is_keyword("as") {
+            self.advance();
+            match self.peek().clone() {
+                Tok::Name(n) if !STMT_KEYWORDS.contains(&n.as_str()) => {
+                    self.advance();
+                    Some(n)
+                }
+                other => {
+                    return Err(self.err(format!(
+                        "expected a name after `as`, found {}",
+                        describe(&other)
+                    )));
+                }
+            }
+        } else {
+            None
+        };
+        self.expect_colon()?;
+        self.expect(&Tok::Newline, "a new line")?;
+        let was_in_handler = std::mem::replace(&mut self.in_handler, true);
+        self.error_names.extend(name.clone());
+        let body = self.block();
+        self.in_handler = was_in_handler;
+        if name.is_some() {
+            self.error_names.pop();
+        }
+        let mut body = body?;
+        if !body.is_empty() && body.iter().all(|s| matches!(s.kind, StmtKind::Pass)) {
+            return refuse(
+                "If this goes wrong, your program will carry on as if it had worked. Show a \
+                 message, use another value, or try again."
+                    .into(),
+            );
+        }
+        if let Some(n) = name {
+            let text = Expr {
+                kind: ExprKind::Call(ERROR_TEXT.into(), Vec::new()),
+                line,
+                span: (0, 0),
+                full_span: (0, 0),
+            };
+            body.insert(
+                0,
+                Stmt {
+                    kind: StmtKind::Assign(n, text),
+                    line,
+                    span: (0, 0),
+                },
+            );
+        }
+        Ok(Handler {
+            classes,
+            body,
+            line,
         })
     }
 
@@ -1074,7 +1358,9 @@ impl<'a> Parser<'a> {
         self.expect_colon()?;
         self.expect(&Tok::Newline, "a new line")?;
         let was_in_class = std::mem::replace(&mut self.in_class, false);
+        let was_in_handler = std::mem::replace(&mut self.in_handler, false);
         let body = self.block();
+        self.in_handler = was_in_handler;
         self.in_class = was_in_class;
         let body = body?;
         Ok(Stmt {
@@ -1234,19 +1520,29 @@ impl<'a> Parser<'a> {
         })
     }
 
-    /// `with EXPR as NAME: BODY` desugars to:
-    /// `.with0 = EXPR; NAME = .with0.__enter__(); BODY; .with0.__exit__(None, None, None)`
-    /// — real Python desugars through `try`/`finally` so `__exit__` still runs
-    /// if the body raises, but this subset has no `raise`/`try` yet (nothing
-    /// can trap and keep running afterward regardless), so the plain
-    /// sequential form is faithful to everything p2w can currently do; this
-    /// is worth revisiting the day exceptions land. `__enter__`/`__exit__`
-    /// are ordinary method calls here — whatever dispatches `.append()` to a
-    /// builtin list or a user class's own method handles these the same way,
-    /// so this works for any object implementing the protocol, not just a
-    /// compiler-special-cased one. `as NAME` is required for now (every
-    /// context manager this subset ships wants the bound value); bare
-    /// `with EXPR:` can be added if a real case needs it.
+    /// `with EXPR as NAME: BODY` means, as in Python:
+    ///
+    /// ```python
+    /// .u0 = EXPR
+    /// NAME = .u0.__enter__()
+    /// .u1 = None
+    /// try:
+    ///     try:
+    ///         BODY
+    ///     except Exception:      # any error
+    ///         .u1 = True
+    ///         raise
+    /// finally:
+    ///     .u0.__exit__(.u1, .u1, .u1)
+    /// ```
+    ///
+    /// `__exit__` may only ask whether its arguments are `None`, and can't
+    /// hide the error (`tries.rs`). `__enter__`/`__exit__` are ordinary
+    /// method calls here: whatever dispatches `.append()` to a builtin list
+    /// or a user class's own method handles these the same way, so this works
+    /// for any object implementing the protocol. `as NAME` is required for
+    /// now (every context manager this subset ships wants the bound value);
+    /// bare `with EXPR:` can be added if a real case needs it.
     fn with_stmt(&mut self) -> Result<Stmt> {
         let line = self.line();
         self.eat_keyword("with")?;
@@ -1265,57 +1561,47 @@ impl<'a> Parser<'a> {
         self.expect(&Tok::Newline, "a new line")?;
         let body = self.block()?;
 
-        let tmp = self.fresh_tmp();
-        let none = || Expr {
-            kind: ExprKind::NoneLit,
+        let expr = |kind| Expr {
+            kind,
             line,
             span: (0, 0),
             full_span: (0, 0),
         };
-        let tmp_ref = || Expr {
-            kind: ExprKind::Name(tmp.clone()),
-            line,
-            span: (0, 0),
-            full_span: (0, 0),
-        };
-
-        let primary = Stmt {
-            kind: StmtKind::Assign(tmp.clone(), ctx_expr),
+        let stmt = |kind| Stmt {
+            kind,
             line,
             span: (0, 0),
         };
-
-        let enter_call = Expr {
-            kind: ExprKind::MethodCall(Box::new(tmp_ref()), "__enter__".into(), Vec::new()),
-            line,
-            span: (0, 0),
-            full_span: (0, 0),
+        let manager = self.fresh_tmp();
+        let failed = self.fresh_tmp();
+        let call = |method: &str, args| {
+            expr(ExprKind::MethodCall(
+                Box::new(expr(ExprKind::Name(manager.clone()))),
+                method.into(),
+                args,
+            ))
         };
-        self.pending.push(Stmt {
-            kind: StmtKind::Assign(name, enter_call),
-            line,
-            span: (0, 0),
+        let set_failed = |v| stmt(StmtKind::Assign(failed.clone(), expr(v)));
+        let told = || expr(ExprKind::Name(failed.clone()));
+        let watched = stmt(StmtKind::Try {
+            body,
+            handlers: vec![Handler {
+                classes: vec![CLASSES[0].name.to_string()],
+                body: vec![set_failed(ExprKind::Bool(true)), stmt(StmtKind::Reraise)],
+                line,
+            }],
+            else_body: Vec::new(),
         });
-
-        self.pending.extend(body);
-
-        let exit_call = Expr {
-            kind: ExprKind::MethodCall(
-                Box::new(tmp_ref()),
-                "__exit__".into(),
-                vec![none(), none(), none()],
-            ),
-            line,
-            span: (0, 0),
-            full_span: (0, 0),
-        };
-        self.pending.push(Stmt {
-            kind: StmtKind::Expr(exit_call),
-            line,
-            span: (0, 0),
-        });
-
-        Ok(primary)
+        let exit = call("__exit__", vec![told(), told(), told()]);
+        self.pending.extend([
+            stmt(StmtKind::Assign(name, call("__enter__", Vec::new()))),
+            set_failed(ExprKind::NoneLit),
+            stmt(StmtKind::TryFinally {
+                body: vec![watched],
+                finally: vec![stmt(StmtKind::Expr(exit))],
+            }),
+        ]);
+        Ok(stmt(StmtKind::Assign(manager.clone(), ctx_expr)))
     }
 
     fn for_stmt(&mut self) -> Result<Stmt> {
@@ -1429,6 +1715,84 @@ impl<'a> Parser<'a> {
             }
             other => Err(self.err(format!("expected a loop variable, found {other:?}"))),
         }
+    }
+
+    /// Store the parts of an augmented assignment's target in temporaries,
+    /// returning the assignments, when reading a part a second time could do
+    /// something again or give something else: it makes a call, or `rhs` makes
+    /// one that could change what it reads (an attribute, an item, a variable
+    /// some function declares `global`). All parts are stored or none, so they
+    /// keep their order. Plain targets such as `xs[i] += 1` are left as they
+    /// are, the shape the block view and the native fast paths look for.
+    fn target_once<const N: usize>(&mut self, parts: [&mut Expr; N], rhs: &Expr) -> Vec<Stmt> {
+        let rhs_calls = contains_call(rhs);
+        if !parts
+            .iter()
+            .any(|p| contains_call(p) || (rhs_calls && self.a_call_could_change(p)))
+        {
+            return Vec::new();
+        }
+        let mut stored = Vec::new();
+        for part in parts {
+            if matches!(part.kind, ExprKind::Int(_) | ExprKind::Str(_)) {
+                continue;
+            }
+            let tmp = self.fresh_tmp();
+            let name = Expr {
+                kind: ExprKind::Name(tmp.clone()),
+                line: part.line,
+                span: part.span,
+                full_span: part.full_span,
+            };
+            let line = part.line;
+            stored.push(Stmt {
+                kind: StmtKind::Assign(tmp, std::mem::replace(part, name)),
+                line,
+                span: (0, 0),
+            });
+        }
+        stored
+    }
+
+    /// Could a call made between two readings of `e` change its value? Not
+    /// for a literal, nor for a variable no function declares `global`.
+    fn a_call_could_change(&self, e: &Expr) -> bool {
+        match &e.kind {
+            ExprKind::Int(_)
+            | ExprKind::Float(_)
+            | ExprKind::Bool(_)
+            | ExprKind::NoneLit
+            | ExprKind::Str(_) => false,
+            ExprKind::Name(n) => self.declared_global(n),
+            ExprKind::Unary(_, a) => self.a_call_could_change(a),
+            ExprKind::Bin(_, a, b) => self.a_call_could_change(a) || self.a_call_could_change(b),
+            _ => true,
+        }
+    }
+
+    /// Is `name` listed in a `global` statement anywhere in the program?
+    fn declared_global(&self, name: &str) -> bool {
+        let mut in_global = false;
+        self.toks.iter().any(|t| {
+            match &t.tok {
+                Tok::Newline => in_global = false,
+                Tok::Name(n) if n == "global" => in_global = true,
+                Tok::Name(n) => return in_global && n == name,
+                _ => {}
+            }
+            false
+        })
+    }
+
+    /// `last` as one statement's result, after the statements in `first`.
+    fn after(&mut self, mut first: Vec<Stmt>, last: Stmt) -> Stmt {
+        if first.is_empty() {
+            return last;
+        }
+        let primary = first.remove(0);
+        self.pending.extend(first);
+        self.pending.push(last);
+        primary
     }
 
     fn fresh_tmp(&mut self) -> String {
@@ -1984,10 +2348,76 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// At `@`: is this `@name(lambda ...` or `@module.name(lambda ...`?
+    fn decorator_with_lambda(&self) -> bool {
+        let tok = |i: usize| self.toks.get(self.pos + i).map(|t| &t.tok);
+        let mut i = 1;
+        if !matches!(tok(i), Some(Tok::Name(_))) {
+            return false;
+        }
+        i += 1;
+        while matches!(tok(i), Some(Tok::Dot)) && matches!(tok(i + 1), Some(Tok::Name(_))) {
+            i += 2;
+        }
+        matches!(tok(i), Some(Tok::LParen))
+            && matches!(tok(i + 1), Some(Tok::Name(n)) if n == "lambda")
+    }
+
+    /// `@name(lambda params: expr)` on its own line above a `def` (or above
+    /// another such decorator): the lambda becomes a `def` named
+    /// `DECORATOR_MARK + name`, returned now, with the decorated `def`
+    /// queued after it.
+    fn decorator(&mut self, line: usize) -> Result<Stmt> {
+        self.advance(); // @
+        let Tok::Name(first) = self.peek().clone() else {
+            unreachable!("checked by decorator_with_lambda")
+        };
+        self.advance();
+        let mut name = first;
+        while matches!(self.peek(), Tok::Dot) {
+            self.advance();
+            let Tok::Name(part) = self.peek().clone() else {
+                unreachable!("checked by decorator_with_lambda")
+            };
+            self.advance();
+            name = format!("{name}.{part}");
+        }
+        self.expect(&Tok::LParen, "'('")?;
+        let (params, defaults, body) = self.lambda_parts(line)?;
+        self.expect(
+            &Tok::RParen,
+            "')' after the lambda: a decorator here takes one lambda, like @ensures(lambda n, result: result >= 0)",
+        )?;
+        self.expect(&Tok::Newline, "a new line after the decorator")?;
+        if !(self.is_keyword("def") || matches!(self.peek(), Tok::At)) {
+            return Err(CompileError::at(
+                line,
+                format!("`@{name}` goes on the line just above a `def`"),
+            ));
+        }
+        let next = self.statement()?;
+        self.pending.insert(0, next);
+        Ok(Self::lambda_as_def(
+            format!("{DECORATOR_MARK}{name}"),
+            params,
+            defaults,
+            body,
+            line,
+        ))
+    }
+
     /// `name = lambda [params]: expr` — parse from the `lambda` keyword and
     /// build the equivalent `def` (untyped params, optional defaults, a
     /// single-expression `return` body).
     fn lambda_def(&mut self, name: String, line: usize) -> Result<Stmt> {
+        let (params, defaults, body_expr) = self.lambda_parts(line)?;
+        self.expect(&Tok::Newline, "a new line")?;
+        Ok(Self::lambda_as_def(name, params, defaults, body_expr, line))
+    }
+
+    /// `lambda [params]: expr`, from the `lambda` keyword through the
+    /// expression.
+    fn lambda_parts(&mut self, line: usize) -> Result<(Vec<String>, Vec<Expr>, Expr)> {
         self.advance(); // the `lambda` keyword
         let mut params = Vec::new();
         let mut defaults = Vec::new();
@@ -2016,9 +2446,18 @@ impl<'a> Parser<'a> {
         }
         self.expect(&Tok::Colon, "':' after the lambda parameters")?;
         let body_expr = self.expr(0)?;
-        self.expect(&Tok::Newline, "a new line")?;
+        Ok((params, defaults, body_expr))
+    }
+
+    fn lambda_as_def(
+        name: String,
+        params: Vec<String>,
+        defaults: Vec<Expr>,
+        body_expr: Expr,
+        line: usize,
+    ) -> Stmt {
         let n = params.len();
-        Ok(Stmt {
+        Stmt {
             kind: StmtKind::Def {
                 name,
                 params,
@@ -2033,7 +2472,7 @@ impl<'a> Parser<'a> {
             },
             line,
             span: (0, 0),
-        })
+        }
     }
 
     /// Parse an atom, then stamp its full source span — but only if the inner
@@ -2600,6 +3039,8 @@ fn parse_fragment(src: &str, line: usize) -> Result<Expr> {
         suppress_ternary: false,
         pending: Vec::new(),
         in_class: false,
+        in_handler: false,
+        error_names: Vec::new(),
     };
     let mut e = p.expr(0).map_err(|e| CompileError::at(line, e.message))?;
     if !matches!(p.peek(), Tok::Newline | Tok::Eof) {
@@ -2658,6 +3099,33 @@ fn set_lines(e: &mut Expr, line: usize) {
 }
 
 /// Whether the expression contains a function call (side effects possible).
+/// Does control never get past `s`? It jumps away, or loops forever.
+pub(crate) fn never_finishes(s: &Stmt) -> bool {
+    match &s.kind {
+        StmtKind::Return(_) | StmtKind::Break | StmtKind::Continue => true,
+        StmtKind::If {
+            body,
+            elifs,
+            else_body: Some(else_body),
+            ..
+        } => {
+            let ends = |b: &[Stmt]| b.iter().any(never_finishes);
+            ends(body) && elifs.iter().all(|(_, b)| ends(b)) && ends(else_body)
+        }
+        // The clauses guard the body, so each way past it must end.
+        StmtKind::Try {
+            body,
+            handlers,
+            else_body,
+        } => {
+            let ends = |b: &[Stmt]| b.iter().any(never_finishes);
+            (ends(body) || ends(else_body)) && handlers.iter().all(|h| ends(&h.body))
+        }
+        StmtKind::TryFinally { body, finally } => body.iter().chain(finally).any(never_finishes),
+        _ => crate::check::diverges(s),
+    }
+}
+
 fn contains_call(e: &Expr) -> bool {
     match &e.kind {
         ExprKind::Call(..) | ExprKind::MethodCall(..) => true,
@@ -2694,29 +3162,12 @@ fn contains_call(e: &Expr) -> bool {
 /// Statement-starting keywords we offer "did you mean" suggestions for.
 const STMT_KEYWORDS: &[&str] = &[
     "if", "elif", "else", "for", "while", "def", "class", "return", "import", "from", "pass",
-    "break", "continue", "del", "global", "raise",
+    "break", "continue", "del", "global", "raise", "try", "except", "finally", "assert",
 ];
 
-/// The errors `raise` accepts: built-in exception classes, named as CPython
-/// prints them. (User-defined error classes and a `try` to catch them come
-/// later; see SUBSET_POLICY.md, "Exceptions".)
-pub const BUILTIN_ERRORS: &[&str] = &[
-    "Exception",
-    "ArithmeticError",
-    "AssertionError",
-    "AttributeError",
-    "FileNotFoundError",
-    "IndexError",
-    "KeyError",
-    "LookupError",
-    "NotImplementedError",
-    "OSError",
-    "OverflowError",
-    "RuntimeError",
-    "TypeError",
-    "ValueError",
-    "ZeroDivisionError",
-];
+/// What `except:` and `except Exception:` are told.
+const CATCH_ALL: &str = "Which error do you expect here? Name it, like `except ValueError:`. \
+                         Catching everything would also hide mistakes you didn't expect.";
 
 /// Closest candidate within an edit-distance threshold that scales with word
 /// length (short words must match almost exactly, to avoid wild guesses).
@@ -3076,57 +3527,43 @@ mod tests {
     }
 
     #[test]
-    fn with_statement_desugars_to_enter_body_exit() {
-        // `with ctx() as x: body` -> `.u0 = ctx(); x = .u0.__enter__(); body;
-        // .u0.__exit__(None, None, None)` — no try/finally (this subset has
-        // no raise/try yet, so nothing can trap and keep running afterward
-        // regardless; see the doc comment on `with_stmt`).
+    fn with_statement_is_a_try_finally() {
         let stmts = parse_src("with ctx() as x:\n    use(x)\n").unwrap();
-        assert_eq!(stmts.len(), 4, "{stmts:?}");
-        // .u0 = ctx()
-        let StmtKind::Assign(tmp, ctx_call) = &stmts[0].kind else {
-            panic!("expected .u0 = ctx(), got {:?}", stmts[0].kind);
+        let name = |e: &Expr| match &e.kind {
+            ExprKind::Name(n) => n.clone(),
+            other => panic!("expected a name, got {other:?}"),
         };
-        assert!(tmp.starts_with(".u"));
-        assert_eq!(ctx_call.kind, ExprKind::Call("ctx".into(), vec![]));
-        // x = .u0.__enter__()
-        let StmtKind::Assign(name, enter) = &stmts[1].kind else {
-            panic!("expected x = .u0.__enter__(), got {:?}", stmts[1].kind);
+        // .u0 = ctx(); x = .u0.__enter__(); .u1 = None; the try
+        let [made, entered, unfailed, rest] = stmts.as_slice() else {
+            panic!("{stmts:?}");
         };
-        assert_eq!(name, "x");
-        let ExprKind::MethodCall(recv, m, args) = &enter.kind else {
-            panic!("expected a method call");
+        let StmtKind::Assign(manager, _) = &made.kind else {
+            panic!("{made:?}");
         };
-        assert_eq!(m, "__enter__");
-        assert_eq!(recv.kind, ExprKind::Name(tmp.clone()));
-        assert!(args.is_empty());
-        // use(x) — the body, verbatim
-        let StmtKind::Expr(body_call) = &stmts[2].kind else {
-            panic!("expected the body statement");
+        let StmtKind::Assign(x, enter) = &entered.kind else {
+            panic!("{entered:?}");
         };
-        assert_eq!(
-            body_call.kind,
-            ExprKind::Call(
-                "use".into(),
-                vec![Expr {
-                    kind: ExprKind::Name("x".into()),
-                    line: 0,
-                    span: (0, 0),
-                    full_span: (0, 0),
-                }]
-            )
-        );
-        // .u0.__exit__(None, None, None)
-        let StmtKind::Expr(exit) = &stmts[3].kind else {
-            panic!("expected the exit call");
+        assert_eq!(x, "x");
+        assert!(matches!(&enter.kind, ExprKind::MethodCall(m, f, a)
+            if name(m) == *manager && f == "__enter__" && a.is_empty()));
+        let StmtKind::Assign(failed, none) = &unfailed.kind else {
+            panic!("{unfailed:?}");
         };
-        let ExprKind::MethodCall(recv, m, args) = &exit.kind else {
-            panic!("expected a method call");
+        assert_eq!(none.kind, ExprKind::NoneLit);
+        // The body is as written, and __exit__ is told by the variable.
+        assert_eq!(rest.with_body().map(Vec::len), Some(1));
+        let StmtKind::TryFinally { finally, .. } = &rest.kind else {
+            panic!("{rest:?}");
         };
-        assert_eq!(m, "__exit__");
-        assert_eq!(recv.kind, ExprKind::Name(tmp.clone()));
-        assert_eq!(args.len(), 3);
-        assert!(args.iter().all(|a| a.kind == ExprKind::NoneLit));
+        let StmtKind::Expr(exit) = &finally[0].kind else {
+            panic!("{finally:?}");
+        };
+        assert!(matches!(&exit.kind, ExprKind::MethodCall(m, f, a)
+            if name(m) == *manager && f == "__exit__" && a.len() == 3
+                && a.iter().all(|e| name(e) == *failed)));
+        // A `try` the program wrote isn't taken for one.
+        let own = parse_src("try:\n    f()\nfinally:\n    g()\n").unwrap();
+        assert!(own[0].with_body().is_none());
         // `as NAME` is required for now.
         assert!(parse_src("with ctx():\n    pass\n").is_err());
     }

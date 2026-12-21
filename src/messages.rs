@@ -26,16 +26,103 @@
 //! test hosts.
 
 /// One diagnostic: a stable key and the canonical message template.
+#[derive(Debug)]
 pub struct Msg {
     /// Stable identity — never changes once shipped.
     pub key: &'static str,
     /// Canonical English text; `{slot}` marks a runtime value.
     pub text: &'static str,
+    /// Can `except` catch it? Only an error CPython raises too: what the
+    /// subset refuses, its own limits and compiler bugs stop the program
+    /// (docs/EXCEPTIONS.md, "The layers").
+    pub catchable: bool,
 }
 
 const fn m(key: &'static str, text: &'static str) -> Msg {
-    Msg { key, text }
+    Msg {
+        key,
+        text,
+        catchable: true,
+    }
 }
+
+/// A message `except` can't catch.
+pub const fn fatal(key: &'static str, text: &'static str) -> Msg {
+    Msg {
+        key,
+        text,
+        catchable: false,
+    }
+}
+
+/// One of Python's error classes.
+pub struct Class {
+    pub name: &'static str,
+    /// How many classes are below it: they come right after it in [`CLASSES`],
+    /// so a class and everything it catches are one range of numbers.
+    pub below: usize,
+    /// May a program `raise` it?
+    pub raised: bool,
+    /// May `except` name it?
+    pub caught: bool,
+}
+
+const fn class(name: &'static str, below: usize) -> Class {
+    Class {
+        name,
+        below,
+        raised: true,
+        caught: true,
+    }
+}
+
+/// Only the language raises it.
+const fn ours(name: &'static str) -> Class {
+    Class {
+        raised: false,
+        ..class(name, 0)
+    }
+}
+
+const fn uncaught(name: &'static str, below: usize) -> Class {
+    Class {
+        caught: false,
+        ..class(name, below)
+    }
+}
+
+/// The error classes, each before the ones below it; a class's number is its
+/// place here. Parents are CPython's (docs/EXCEPTIONS.md, "The classes").
+pub const CLASSES: [Class; 18] = [
+    uncaught("Exception", 17),
+    class("ArithmeticError", 2),
+    class("OverflowError", 0),
+    class("ZeroDivisionError", 0),
+    uncaught("AssertionError", 0),
+    class("AttributeError", 0),
+    ours("EOFError"),
+    class("LookupError", 2),
+    class("IndexError", 0),
+    class("KeyError", 0),
+    ours("NameError"),
+    class("OSError", 1),
+    class("FileNotFoundError", 0),
+    class("RuntimeError", 1),
+    class("NotImplementedError", 0),
+    ours("StopIteration"),
+    class("TypeError", 0),
+    class("ValueError", 0),
+];
+
+/// The number of the class called `name`.
+pub fn class_number(name: &str) -> Option<usize> {
+    CLASSES.iter().position(|c| c.name == name)
+}
+
+/// The program's own `raise Name(message)`, and `raise Name` with no message.
+/// Not diagnostics: the words are the program's, so they have no code.
+pub const RAISED: Msg = m("raised", "{class}: {text}");
+pub const RAISED_BARE: Msg = m("raised-bare", "{class}");
 
 // --- NameError ---------------------------------------------------------------
 
@@ -82,7 +169,7 @@ pub const TYPE_INDEX_NOT_INT: Msg = m(
 /// through another name, now holds something else, and the declared name
 /// reads it. CPython and the browser do not check the annotation and print
 /// the value; the board needs the declared kind.
-pub const TYPE_PACKED_ELEMENT: Msg = m(
+pub const TYPE_PACKED_ELEMENT: Msg = fatal(
     "type.packed-element",
     "TypeError: this list was declared {ann}, but the item read here is a '{type}'",
 );
@@ -102,22 +189,19 @@ pub const TYPE_IN_STRING_LEFT: Msg = m(
     "TypeError: 'in <string>' requires string as left operand, not '{type}'",
 );
 
-pub const TYPE_STR_UNSUPPORTED: Msg = m(
+pub const TYPE_STR_UNSUPPORTED: Msg = fatal(
     "type.str-unsupported",
     "TypeError: str() of '{type}' values isn't supported yet",
 );
 
-pub const TYPE_UNHASHABLE: Msg = m(
-    "type.unhashable",
-    "TypeError: unhashable type: '{type}' (a set can't contain it — use a tuple)",
-);
+pub const TYPE_UNHASHABLE: Msg = m("type.unhashable", "TypeError: unhashable type: '{type}'");
 
 pub const TYPE_FOR_NOT_ITERABLE: Msg = m(
     "type.for-not-iterable",
     "TypeError: a '{type}' is one single value, so a for loop has nothing to go through. A loop needs a list, some text, a dict or a set — or use range(n) to count.",
 );
 
-pub const TYPE_METHOD_AS_VALUE: Msg = m(
+pub const TYPE_METHOD_AS_VALUE: Msg = fatal(
     "type.method-as-value",
     "TypeError: method '{name}' can't be used as a value yet (call it with parentheses)",
 );
@@ -132,7 +216,7 @@ pub const TYPE_METHOD_ARITY: Msg = m(
     "TypeError: method called with the wrong number of arguments",
 );
 
-pub const TYPE_POW_FRACTIONAL: Msg = m(
+pub const TYPE_POW_FRACTIONAL: Msg = fatal(
     "type.pow-fractional",
     "TypeError: ** can raise to a whole number, or to 0.5 — a square root, which the machine does in one step. Other fractional powers need a maths library this program does not have; try math.sqrt() or a whole-number power.",
 );
@@ -173,7 +257,7 @@ pub const ATTR_NO_SLOT: Msg = m(
 );
 
 /// A compiler bug, never a student's: a slot index past the object's slots.
-pub const ATTR_SLOT_RANGE: Msg = m(
+pub const ATTR_SLOT_RANGE: Msg = fatal(
     "attr.slot-range",
     "internal error: attribute slot out of range",
 );
@@ -216,6 +300,10 @@ pub const VALUE_NOT_IN_SEQUENCE: Msg = m(
     "ValueError: value is not in the sequence",
 );
 
+/// `input()` with nothing left to read, not even an empty line: CPython's
+/// words.
+pub const INPUT_END: Msg = m("input.end", "EOFError: EOF when reading a line");
+
 /// `xs.remove(x)` with no element equal to `x`: CPython's own words.
 pub const VALUE_LIST_REMOVE: Msg = m(
     "value.list-remove",
@@ -251,7 +339,7 @@ pub const FILE_NOT_FOUND: Msg = m(
     "FileNotFoundError: can't open '{name}' — it isn't one of this program's available files",
 );
 
-pub const INT_OVERFLOW: Msg = m(
+pub const INT_OVERFLOW: Msg = fatal(
     "arith.int-overflow",
     "OverflowError: this calculation went outside the range of whole numbers we can store (-2147483648 to 2147483647)",
 );
@@ -284,7 +372,7 @@ pub const TYPE_OBJ_NOT_ITERABLE: Msg = m(
 /// can't raise or catch yet: its __iter__ gives an object with __next__
 /// (ended by StopIteration), or it has only __getitem__ (ended by
 /// IndexError). CPython runs these; p2w says why it can't, and what works.
-pub const ITER_NEEDS_EXCEPTIONS: Msg = m(
+pub const ITER_NEEDS_EXCEPTIONS: Msg = fatal(
     "iter.needs-exceptions",
     "TypeError: going through a '{type}' would end with an exception (StopIteration or IndexError), which p2w can't catch yet; give the class an __iter__ that returns iter(...) of a list",
 );
@@ -306,6 +394,76 @@ pub const TYPE_FILL_CHAR: Msg = m(
 /// `s.strip(5)`: the characters to strip must be a string (or None).
 /// CPython's words.
 pub const TYPE_STRIP_ARG: Msg = m("type.strip-arg", "TypeError: strip arg must be None or str");
+
+/// A `math` function given a number it has no answer for (`math.sqrt(-1.0)`,
+/// `math.log(0.0)`). CPython's words before 3.14, which names the input.
+pub const MATH_DOMAIN: Msg = m("math.domain", "ValueError: math domain error");
+
+/// A `math` function or a float `**` whose answer is past the largest float.
+pub const MATH_RANGE: Msg = m("math.range", "OverflowError: math range error");
+
+/// `int()`, `round()`, `math.floor()`... of an infinite float: CPython's words.
+pub const INT_FROM_INFINITY: Msg = m(
+    "value.int-from-infinity",
+    "OverflowError: cannot convert float infinity to integer",
+);
+
+/// The same of a float that is not a number: CPython's words.
+pub const INT_FROM_NAN: Msg = m(
+    "value.int-from-nan",
+    "ValueError: cannot convert float NaN to integer",
+);
+
+/// `x << n` or `x >> n` with `n` below 0: CPython's words.
+pub const SHIFT_NEGATIVE: Msg = m("value.negative-shift", "ValueError: negative shift count");
+
+/// `(-8.0) ** 0.5`: CPython answers with a complex number, which p2w has no
+/// type for.
+pub const POW_COMPLEX: Msg = fatal(
+    "arith.pow-complex",
+    "ValueError: a negative number to a fractional power is a complex number, which isn't supported here",
+);
+
+/// `text.split("")`: CPython's words.
+pub const VALUE_EMPTY_SEPARATOR: Msg = m("value.empty-separator", "ValueError: empty separator");
+
+/// `",".join(xs)` with an item that isn't text: CPython's words.
+pub const TYPE_JOIN_ITEM: Msg = m(
+    "type.join-item",
+    "TypeError: sequence item {index}: expected str instance, {type} found",
+);
+
+/// A whole number was needed (`range(x)`, `xs.insert(i, x)`, `__len__`) and
+/// this isn't one: CPython's words.
+pub const TYPE_NOT_AN_INTEGER: Msg = m(
+    "type.not-an-integer",
+    "TypeError: '{type}' object cannot be interpreted as an integer",
+);
+
+/// The native runtime's form of `type.unsupported-operand` for an instance: it
+/// has neither the operator nor the class name at hand.
+pub const TYPE_OPERANDS: Msg = m(
+    "type.operands",
+    "TypeError: these two values can't be combined with this operator",
+);
+
+/// A file's name, its mode or what is written to it isn't text.
+pub const TYPE_FILE_TEXT: Msg = m(
+    "type.file-text",
+    "TypeError: {what} must be text, not {type}",
+);
+
+/// `d.update([(k, v)])`: CPython takes the pairs.
+pub const TYPE_UPDATE_PAIRS: Msg = fatal(
+    "type.update-pairs",
+    "TypeError: update() needs a dict here; a list of pairs isn't supported yet",
+);
+
+/// `a.union(b, c)`: CPython takes several sets at once.
+pub const TYPE_SET_ONE_ARGUMENT: Msg = fatal(
+    "type.set-one-argument",
+    "TypeError: a set method takes one argument here; call it once for each, or use | & - ^",
+);
 
 /// Every message above, in order: the registry (`codes.rs`) and its tests
 /// check each is registered with a stable number.
@@ -359,4 +517,18 @@ pub const ALL: &[&Msg] = &[
     &TYPE_ITER_NON_ITERATOR,
     &TYPE_FILL_CHAR,
     &TYPE_STRIP_ARG,
+    &INPUT_END,
+    &MATH_DOMAIN,
+    &MATH_RANGE,
+    &INT_FROM_INFINITY,
+    &INT_FROM_NAN,
+    &SHIFT_NEGATIVE,
+    &POW_COMPLEX,
+    &VALUE_EMPTY_SEPARATOR,
+    &TYPE_JOIN_ITEM,
+    &TYPE_NOT_AN_INTEGER,
+    &TYPE_OPERANDS,
+    &TYPE_FILE_TEXT,
+    &TYPE_UPDATE_PAIRS,
+    &TYPE_SET_ONE_ARGUMENT,
 ];

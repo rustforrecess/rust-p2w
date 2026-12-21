@@ -16,6 +16,7 @@ fn engine() -> &'static Engine {
         let mut config = Config::new();
         config.wasm_gc(true);
         config.wasm_function_references(true);
+        config.wasm_exceptions(true);
         config.cranelift_opt_level(wasmtime::OptLevel::None);
         Engine::new(&config).expect("engine")
     })
@@ -646,15 +647,15 @@ pub fn groups() -> Vec<Group> {
         },
         Group {
             title: "Trigonometry",
-            note: "sin/cos/tan/asin/acos/atan/atan2/hypot/tanh through the same \
-                   vendored libm as exp/log (bit-identical on WASM and \
-                   native); radians/degrees are CPython's own one multiply \
+            note: "sin/cos/tan/asin/acos/atan/atan2/hypot/tanh, correctly \
+                   rounded, from the same CORE-MATH port as exp/log \
+                   (bit-identical on WASM, native and the Stepper); \
+                   radians/degrees are CPython's own one multiply \
                    by pi/180. Robots need these for heading and distance to \
                    x/y, the bearing to a target, and latitude/longitude to \
                    metres. `from math import pi` binds a float where the \
-                   import runs, as in CPython. Known gap: outside a \
-                   function's domain (asin(2.0), log(-1.0)) CPython raises \
-                   ValueError; p2w returns nan.",
+                   import runs, as in CPython. Outside a function's domain \
+                   see \"Numbers with no answer\".",
             probes: vec![
                 p(
                     "math.sin(math.radians(30))",
@@ -1171,6 +1172,270 @@ pub fn groups() -> Vec<Group> {
                     "a = 0\nb = 0\ndef swap():\n    global a, b\n    a, b = 1, 2\nswap()\nprint(a, b)\n",
                 ),
                 p("toplevel", "global q\nq = 3\nprint(q)\n"),
+            ],
+        },
+        Group {
+            title: "Leaving a with",
+            note: "`__exit__` runs once on every way out of the body, after a `return`'s value is worked out, as in CPython (docs/EXCEPTIONS.md, rule 19). The parser places the calls, so both backends agree by construction.",
+            probes: vec![
+                p(
+                    "break and continue",
+                    "class G:\n    def __init__(self, n):\n        self.n = n\n    def __enter__(self):\n        print('in', self.n)\n        return self\n    def __exit__(self, a, b, c):\n        print('out', self.n)\nfor i in range(4):\n    with G(i) as g:\n        if i == 1:\n            continue\n        if i == 2:\n            break\n        print('body', i)\nprint('end')\n",
+                ),
+                p(
+                    "return t(5): the value, then __exit__",
+                    "class G:\n    def __init__(self, n):\n        self.n = n\n    def __enter__(self):\n        print('in', self.n)\n        return self\n    def __exit__(self, a, b, c):\n        print('out', self.n)\ndef t(x):\n    print('t', x)\n    return x\ndef f():\n    with G('a') as g:\n        return t(5)\nprint(f())\n",
+                ),
+                p(
+                    "nested, inner first",
+                    "class G:\n    def __init__(self, n):\n        self.n = n\n    def __enter__(self):\n        print('in', self.n)\n        return self\n    def __exit__(self, a, b, c):\n        print('out', self.n)\ndef f(n):\n    for i in range(2):\n        with G('a') as a:\n            with G('b') as b:\n                if n == 0:\n                    break\n                if n == 1:\n                    return 'r'\n            print('between')\n    return 'end'\nfor n in range(3):\n    print(f(n))\n",
+                ),
+                p(
+                    "a loop inside keeps its own break",
+                    "class G:\n    def __init__(self, n):\n        self.n = n\n    def __enter__(self):\n        print('in', self.n)\n        return self\n    def __exit__(self, a, b, c):\n        print('out', self.n)\nwith G('a') as a:\n    for i in range(5):\n        if i == 2:\n            break\n        print(i)\n    print('body')\n",
+                ),
+                p(
+                    "returns a list[int]",
+                    "class G:\n    def __init__(self, n):\n        self.n = n\n    def __enter__(self):\n        print('in', self.n)\n        return self\n    def __exit__(self, a, b, c):\n        print('out', self.n)\ndef f(n: int) -> list[int]:\n    xs: list[int] = [n]\n    with G('a') as g:\n        return xs\na = f(3)\nb = [9, 9]\nprint(a, b)\n",
+                ),
+            ],
+        },
+        Group {
+            title: "Augmented assignment works out its target once",
+            note: "`xs[f()] += g()` calls `f` once, before `g`, as in CPython. The parser stores the parts of the target whenever reading them again could differ.",
+            probes: vec![
+                p(
+                    "xs[t(1)] += t(5)",
+                    "def t(x):\n    print('t', x)\n    return x\nxs = [1, 2]\nxs[t(1)] += t(5)\nprint(xs)\n",
+                ),
+                p(
+                    "b[t(1)][t(0)] += t(10)",
+                    "def t(x):\n    print('t', x)\n    return x\nb = [[1, 2], [3, 4]]\nb[t(1)][t(0)] += t(10)\nprint(b)\n",
+                ),
+                p(
+                    "c[q.pop()] += 1",
+                    "q = [0, 1, 1]\nc = [0, 0]\nwhile len(q) > 0:\n    c[q.pop()] += 1\nprint(c, q)\n",
+                ),
+                p(
+                    "the right side changes self.i",
+                    "class P:\n    def __init__(self):\n        self.i = 0\n        self.xs = [10, 20]\n    def step(self):\n        self.i = 1\n        return 5\n    def go(self):\n        self.xs[self.i] += self.step()\np = P()\np.go()\nprint(p.xs, p.i)\n",
+                ),
+                p(
+                    "the right side changes a global index",
+                    "i = 0\nxs = [10, 20]\ndef step():\n    global i\n    i = 1\n    return 5\nxs[i] += step()\nprint(xs)\n",
+                ),
+            ],
+        },
+        Group {
+            title: "Loop variables",
+            note: "The loop keeps its own counter, so changing the variable doesn't change the loop. Afterwards it holds the last value, or what it held before if the loop never ran, as in CPython.",
+            probes: vec![
+                p(
+                    "after a loop",
+                    "def f():\n    for i in range(3):\n        pass\n    for j in range(10, 0, -3):\n        pass\n    return i, j\nprint(f())\n",
+                ),
+                p(
+                    "changed in the body",
+                    "def f():\n    for i in range(4):\n        i += 1\n        print(i)\n    return i\nprint(f())\n",
+                ),
+                p(
+                    "a loop that never runs",
+                    "def f():\n    i = 7\n    for i in range(0):\n        pass\n    return i\nprint(f())\n",
+                ),
+                p(
+                    "a nested loop on the same variable",
+                    "def f():\n    for i in range(2):\n        for i in range(3):\n            pass\n        print(i)\nf()\n",
+                ),
+                p(
+                    "reused for text",
+                    "def f():\n    i = 'a'\n    for i in range(2):\n        print(i)\n    i = 'b'\n    return i\nprint(f())\n",
+                ),
+                p(
+                    "over a list[int]",
+                    "def f(xs: list[int]):\n    v = 9\n    for v in xs:\n        v = v * 2\n    return v\nprint(f([]), f([4]))\n",
+                ),
+            ],
+        },
+        Group {
+            title: "Variables with no value yet",
+            note: "Reading one is a NameError wherever it happens, even when the value is only passed on. The analysis (src/unset.rs) is shared: a variable that could be read too early is checked at each read, and every other one is proved set and costs nothing.",
+            probes: vec![
+                p(
+                    "set in one branch",
+                    "def f(a):\n    if a:\n        x = 1\n    return x\nprint(f(True))\nprint(f(False))\n",
+                ),
+                p(
+                    "typed, set in one branch",
+                    "def f(a: bool) -> float:\n    if a:\n        x: float = 1.5\n    return x\nprint(f(True))\nprint(f(False))\n",
+                ),
+                p(
+                    "a loop variable",
+                    "def f(n):\n    for i in range(n):\n        pass\n    return i\nprint(f(3))\nprint(f(0))\n",
+                ),
+                p(
+                    "only passed on",
+                    "def g(v):\n    return 1\ndef f(a):\n    if a:\n        n = 0\n    return g(n)\nprint(f(True))\nprint(f(False))\n",
+                ),
+                p(
+                    "only copied",
+                    "def f(a):\n    if a:\n        s = [1]\n    t = s\n    return 5\nprint(f(True))\nprint(f(False))\n",
+                ),
+                p(
+                    "added to",
+                    "def f(a):\n    if a:\n        s = 'a'\n    s += 'b'\n    return s\nprint(f(True))\nprint(f(False))\n",
+                ),
+                p(
+                    "a global read too early",
+                    "def f():\n    return g\nprint('start')\nprint(f())\ng = 5\n",
+                ),
+                p(
+                    "a global read too early by a method",
+                    "class A:\n    def m(self):\n        return g + 1\na = A()\nprint('start')\nprint(a.m())\ng = 5\n",
+                ),
+                p(
+                    "every branch sets it",
+                    "def f(a):\n    if a == 1:\n        x = 'one'\n    elif a == 2:\n        x = 'two'\n    else:\n        return 'none'\n    return x\nprint(f(1), f(2), f(3))\n",
+                ),
+            ],
+        },
+        Group {
+            title: "Numbers with no answer",
+            note: "CPython's errors, not nan or a wrapped number: a math function asked for an answer it doesn't have, a float with no whole number, a shift by a negative amount. A whole number past 32 bits is an overflow however it was made. nan and infinity that go in still come out. Float powers are correctly rounded on every surface.",
+            probes: vec![
+                p(
+                    "float powers, to the last digit",
+                    "for b in [2.45, 13.1, 9.81, 0.6]:\n    print(b ** 2, b ** 21, b ** -3)\nprint(10.0 ** -320, 2 ** -3)\n",
+                ),
+                p(
+                    "0, 1 and -1 to a huge power",
+                    "n = 2000000001\nprint(1 ** n, (-1) ** n, (-1) ** (n + 1), 0 ** n)\n",
+                ),
+                p(
+                    "inf and nan pass through",
+                    "import math\nx = 1e308 * 10\nn = x - x\nprint(math.sqrt(x), math.exp(-x), math.log(x), math.sqrt(n), x ** 2, math.hypot(1.7e308, 1.7e308))\n",
+                ),
+                p(
+                    "shifts",
+                    "print(1 << 30, -1 << 31, 0 << 99, 5 >> 40, -5 >> 40)\n",
+                ),
+                p(
+                    "math.sqrt(-1.0)",
+                    "import math\nx = -1.0\nprint(math.sqrt(x))\n",
+                ),
+                p("math.log(0)", "import math\nx = 0\nprint(math.log(x))\n"),
+                p("math.asin(2)", "import math\nx = 2\nprint(math.asin(x))\n"),
+                p(
+                    "math.exp(1000)",
+                    "import math\nx = 1000\nprint(math.exp(x))\n",
+                ),
+                p(
+                    "math.pow(0, -1)",
+                    "import math\nx = 0\nprint(math.pow(x, -1))\n",
+                ),
+                p("0 ** -1", "x = 0\nn = -1\nprint(x ** n)\n"),
+                p("2 ** 31", "n = 31\nprint(2 ** n)\n"),
+                p("int(inf)", "x = 1e308 * 10\nprint(int(x))\n"),
+                p("round(nan)", "x = 1e308 * 10\nprint(round(x - x))\n"),
+                p(
+                    "nan compares as False",
+                    "inf = 1e308 * 10\nnan = inf - inf\nprint(nan < 1.0, nan > 1.0, nan <= nan, nan >= nan, 1 < nan, nan == nan, nan != nan)\nprint(max(2.0, inf), min(-inf, 0), inf > 1e308)\n",
+                ),
+                p("int(3e9)", "x = 3e9\nprint(int(x))\n"),
+                p("1 << 31", "n = 31\nprint(1 << n)\n"),
+                p("1 << -1", "n = -1\nprint(1 << n)\n"),
+                p("(-8.0) ** 0.5", "x = -8.0\nprint(x ** 0.5)\n"),
+            ],
+        },
+        Group {
+            title: "Keys, and errors that name their class",
+            note: "A dict key or set member can't be a list, a dict, a set, or a tuple holding one, whether storing or looking up. Every runtime error a program can cause starts with CPython's class, on both backends, because `except` will match on it (docs/EXCEPTIONS.md).",
+            probes: vec![
+                p(
+                    "tuple keys and set lookups",
+                    "d = {}\nk = (1, (2, 'a'))\nd[k] = 1\ns = {1, (2, 3)}\nprint(d[k], k in d, (2, 3) in s, {1} in s)\n",
+                ),
+                p(
+                    "a dict literal, pair by pair",
+                    "def t(x):\n    print(x)\n    return x\nd = {t('a'): t(1), t('b'): t(2), t('a'): t(3)}\nprint(d, len(d))\n",
+                ),
+                p(
+                    "d.pop(key, default)",
+                    "d = {1: 'a', 2: [5]}\nprint(d.pop(9, 0), d.pop(1, 0), d)\nx = d.pop(2, [])\nprint(x, d, d.pop(2, [7]))\n",
+                ),
+                p(
+                    "set methods take any iterable",
+                    "s = {1, 2}\nprint(sorted(s.union([2, 3])), s.issubset([1, 2, 3]), s.issuperset((1,)))\n",
+                ),
+                p("d[[2]] = 1", "d = {}\nk = [2]\nd[k] = 1\n"),
+                p("{(1, [2]): 1}", "k = (1, [2])\nprint({k: 1})\n"),
+                p("[2] in d", "d = {1: 1}\nk = [2]\nprint(k in d)\n"),
+                p("[2] in a set", "s = {1}\nk = [2]\nprint(k in s)\n"),
+                p("text.split('')", "s = ''\nprint('ab'.split(s))\n"),
+                p(
+                    "join() of a number",
+                    "def f(a):\n    return ','.join(a)\nprint(f(['a', 2]))\n",
+                ),
+                p(
+                    "a method text doesn't have",
+                    "def f(a):\n    return a.pop()\nprint(f([[1], 'ab'][0]))\nprint(f([[1], 'ab'][1]))\n",
+                ),
+                p(
+                    "a method with too few arguments",
+                    "class A:\n    def m(self, x):\n        return x\ndef f(o):\n    return o.m()\nprint(f([1, A()][1]))\n",
+                ),
+                p(
+                    "d.update(5)",
+                    "d = {1: 1}\ndef f(a):\n    d.update(a)\nf([{2: 2}, 5][1])\n",
+                ),
+            ],
+        },
+        Group {
+            title: "repr() and str() ask once",
+            note: "A class's `__repr__` runs once each time its text is wanted, as in CPython. Native used to ask twice, once for the length and once for the text, and wrote past its memory when the second was longer.",
+            probes: vec![
+                p(
+                    "repr runs once",
+                    "class R:\n    def __init__(self):\n        self.n = 0\n    def __repr__(self):\n        print('asked')\n        self.n = self.n + 1\n        return 'R' * self.n\nr = R()\nprint(str([r]), repr(r), f'{(r, 1)}')\nprint([r])\n",
+                ),
+                p(
+                    "a container's text comes whole",
+                    "class R:\n    def __repr__(self):\n        print('asked')\n        return 'R'\nr = R()\nprint({'a': r})\nprint('x', [r, (r, 1)], {1: [r]}, 'y')\nclass B:\n    def __repr__(self):\n        raise ValueError('no repr')\nprint('before', [1, B()])\n",
+                ),
+                p(
+                    "repr that grows",
+                    "class G:\n    def __init__(self):\n        self.n = 1\n    def __repr__(self):\n        self.n = self.n * 40\n        return 'g' * self.n\ng = G()\nkeep = ['before']\ns = str([g])\nafter = ['after']\nprint(len(s), len(repr(g)), keep, after)\n",
+                ),
+                p(
+                    "str of text is itself",
+                    "a = 'hi'\nb = str(a)\nb += '!'\nprint(a, b, str(12), str('é' * 40) == 'é' * 40)\n",
+                ),
+            ],
+        },
+        Group {
+            title: "sum() of floats",
+            note: "Adding floats one at a time loses a little at each step. `sum()` keeps what was lost and puts it back at the end, as CPython does from 3.12 on, so ten 0.1s come to 1.0. A loop with `+=` still gives 0.9999999999999999, in CPython too.",
+            probes: vec![
+                p(
+                    "ten tenths",
+                    "steps = [0.1] * 10\ntotal = 0.0\nfor s in steps:\n    total += s\nprint(total, sum(steps))\n",
+                ),
+                p(
+                    "a big number in the middle",
+                    "print(sum([1e16, 1.0, -1e16]), sum([3.3, 1e17, 4.4, -1e17, 0.1]))\n",
+                ),
+                p(
+                    "ints among the floats",
+                    "print(sum([1, 0.1, 0.2, 0.3]), sum([0.1, 0.2, 1, 0.3, True, 0.4]), sum([1, 2, 3]))\n",
+                ),
+                p(
+                    "a place to start",
+                    "print(sum([0.1, 0.2], 10), sum([0.1, 0.2], start=0.3), sum([4, 5], 6), sum([], 2.5))\n",
+                ),
+                p(
+                    "past the largest float",
+                    "print(sum([1e308, 1e308, -1e308]), sum([-0.0]))\n",
+                ),
+                p("start must be a number", "print(sum([1, 2], 'a'))\n"),
             ],
         },
     ]

@@ -37,11 +37,41 @@ Differences:
   **tuple** is allowed (tuples are immutable). We don't yet check a tuple's
   *contents*, so `{(1, [2])}` is accepted here though CPython rejects it — a minor
   leniency.
-- **Set methods take a set argument.** `.add()`, `.remove()`, `.discard()`,
-  `.pop()`, `.clear()`, `.copy()`, `.union()`, `.intersection()`, `.difference()`,
-  `.symmetric_difference()`, `.issubset()`, `.issuperset()` all work; the
-  binary-operation methods require a *set* argument, whereas CPython also accepts
-  any iterable (`s.union([1, 2])`). Use a set literal or `set(...)` for the arg.
+- **An object as a dict key or set member follows Python's rule.** A class
+  that defines `__eq__` and no `__hash__` of its own can't be one
+  (`TypeError: unhashable type: 'Reading'`), even if a parent class has a
+  `__hash__`; a class with both, or with neither, can. `__hash__` is called
+  when the object is used as a key, and that is all it is for: with no hash
+  table behind a dict (see above), the key is then found by `==` against each
+  key already there. So two things differ from CPython. How many times
+  `__hash__` runs isn't CPython's count. And `__eq__` may be asked about a
+  key CPython would have skipped because the hashes differ: an `__eq__` that
+  only works on its own class (`other.number`) fails when the same dict also
+  holds a different kind of key.
+- **Lists and tuples are ordered item by item**, as in CPython: `<` `<=` `>`
+  `>=` between two lists or two tuples, and so `sorted`, `.sort()`, `min` and
+  `max` over them (a list of `(score, name)` pairs sorts by score, then
+  name). The first pair of items that isn't equal decides; a tie-break
+  between things that can't be ordered is a TypeError, in our wording. A
+  list against a tuple is a TypeError too.
+- **Sets and frozensets have Python's set theory.** The operators need a
+  set on both sides, as in CPython: `|` `&` `-` `^` and their in-place forms,
+  `==` `!=`, and `<` `<=` `>` `>=` for (proper) subset and superset. The
+  methods take anything a loop takes (a list, tuple, range, string, dict,
+  iterator, or an instance with `__iter__` such as an ndarray): `.union()`,
+  `.intersection()`, `.difference()`, `.symmetric_difference()`,
+  `.issubset()`, `.issuperset()`, `.isdisjoint()`, and the in-place
+  `.update()`, `.intersection_update()`, `.difference_update()`,
+  `.symmetric_difference_update()`. Each takes one argument: where CPython
+  also allows several (`a.union(b, c)`), write `a | b | c` or chain the
+  calls. `.add()`, `.remove()`,
+  `.discard()`, `.pop()`, `.clear()`, `.copy()` work too. A `frozenset`
+  is the same thing with nothing that changes it, so it can be a member of
+  a set or a key of a dict (sets of sets); a set operation gives the kind
+  on its left, and `fs |= x` rebinds the name to a new frozenset. Display
+  order is ours (sorted when the members can be ordered), not CPython's
+  hash order, which matters most for a set of frozensets: print `sorted`
+  or `len` of it.
 
 ## Integers
 
@@ -139,9 +169,6 @@ therefore leak-free). The browser backend uses WASM-GC and is unaffected.
   default (`def f(xs=[])`) CPython shares ONE list across calls (the classic
   footgun); we give each call a fresh one. Deliberately kinder; noted for
   honesty.
-- **`input()` at end-of-input returns `""`** instead of raising `EOFError`
-  (no exceptions in the subset; friendlier on a device stream). The reference
-  p2w has no `input()` at all.
 
 ## Classes (native v1)
 
@@ -168,7 +195,9 @@ semantics and leak-freedom are oracle-gated). Differences:
   device — CPython's form isn't reproducible anyway).
 - **Operator dunders are dispatched**: `__add__`/`__sub__`/`__mul__`,
   `__eq__` (direct, then reflected, then identity — so `!=`, `in`, and
-  dict-key lookups all use it, and `obj == 5` is `False` like CPython),
+  dict-key lookups all use it, and `obj == 5` is `False` like CPython; a
+  list, tuple, dict or set that meets the very same object again takes it
+  as equal without asking, also like CPython),
   `__lt__`/`__le__`/`__gt__`/`__ge__`, `__len__`, `__getitem__`. A dunder the
   backend doesn't dispatch (e.g. `__setitem__`) is a clean compile error, as
   is a dispatched dunder with the wrong parameter count. No reflected
@@ -244,7 +273,10 @@ semantics and leak-freedom are oracle-gated). Differences:
 - **Numeric builtins on native:** `abs`, `round` (1- and 2-arg), `sum`, `min`,
   `max`, `sorted` (incl. `reverse=`), `bool()`, and `float()` all work on the
   native backend now (matching the browser), with `min`/`max` over an iterable
-  or several positional args and CPython's ties-to-even `round`. `float("1.5")`
+  or several positional args and CPython's ties-to-even `round`. `sum()` of floats
+  puts back what each addition lost to rounding, as CPython does from 3.12 on
+  (`sum([0.1] * 10)` is `1.0`), and takes a number to start from
+  (`sum(xs, 10)`, `sum(xs, start=0.5)`); a list or text to start from is refused. `float("1.5")`
   parses through `core`'s correctly-rounded `dec2flt`, so the resulting `f64` is
   bit-identical to CPython on every input. `enumerate`, `zip`, and `range` **as
   a first-class value**
@@ -288,12 +320,13 @@ semantics and leak-freedom are oracle-gated). Differences:
   ...` for functions and constants (`from math import pi` binds a float
   where the import runs, as in CPython). A variable named `math` or `random`
   shadows the module, like CPython.
-  **Known gap:** outside a function's domain (`math.asin(2.0)`,
-  `math.log(-1.0)`, `math.sqrt(-1.0)`) CPython raises `ValueError: math
-  domain error`; p2w returns `nan`. The transcendentals come from the same
-  pinned libm on WASM and native (bit-identical); the debugger uses Rust's
-  std maths, which can differ in the last digit on some inputs, as two
-  CPythons on different platforms can.
+  Outside a function's domain (`math.asin(2.0)`, `math.log(-1.0)`,
+  `math.sqrt(-1.0)`) it is `ValueError: math domain error`, as in CPython
+  before 3.14 (which names the input instead). The transcendentals are correctly
+  rounded and come from one source, the CORE-MATH port
+  (src/crmath_core.rs), on WASM, native and in the debugger, so all three
+  agree to the last bit. CPython uses its platform's maths library, so a
+  last digit can differ from a given computer's CPython.
 - **Nested functions and closures** work on both backends and in the debugger.
   A nested `def` is **lifted to module level**, and any variable it captures
   from the enclosing function becomes a leading parameter passed at each call

@@ -34,15 +34,18 @@ mod check;
 mod codegen;
 pub mod codes;
 mod component;
+mod contracts;
 mod crmath;
 mod debug;
 mod decimal;
 mod emit;
 mod enums;
 mod error;
+pub mod every_input;
 mod evidence;
 mod floatfmt;
 mod fnval;
+mod hashing;
 mod hoist;
 mod hostmod;
 mod lexer;
@@ -55,6 +58,10 @@ mod repr;
 mod reuse;
 mod roles;
 pub mod sim;
+mod throws;
+mod tries;
+mod unset;
+mod unwind;
 
 pub use ast::{BinOp, Expr, ExprKind, Span, Stmt, StmtKind, UnOp};
 pub use blockly::{BlocksOutcome, to_blockly_json, to_blocks};
@@ -99,7 +106,7 @@ pub fn compile_to_wat(source: &str) -> Result<String, String> {
 pub fn try_compile(source: &str) -> Result<String, CompileError> {
     let tokens = lexer::lex(source)?;
     let stmts = parser::parse(&tokens)?;
-    let mut stmts = hoist::hoist_nested_functions(stmts)?;
+    let mut stmts = hoist::hoist_nested_functions(stmts, source)?;
     // First-class functions (monomorphic case): resolves and desugars away
     // before either backend sees the AST, so neither needs to know it exists.
     fnval::resolve(&mut stmts)?;
@@ -188,9 +195,23 @@ pub fn capabilities(wat: &str) -> Vec<String> {
 /// (the integer subset; see `PICO_BACKEND.md`). Text only: turning this into an
 /// RP2350 binary is a later, toolchain-gated phase.
 pub fn compile_to_llvm_ir(source: &str) -> Result<String, String> {
+    llvm_ir(source, llvm::Unwind::Tries)
+}
+
+/// The same, with every function able to pass an error on (`unwind.rs`), as
+/// those a `try` can reach will be. For tests: with nothing catching, a
+/// program must behave just as it does without. `inject` also lets the test
+/// host make any call fail.
+#[doc(hidden)]
+pub fn compile_to_llvm_ir_unwinding(source: &str, inject: bool) -> Result<String, String> {
+    use llvm::Unwind::{Inject, On};
+    llvm_ir(source, if inject { Inject } else { On })
+}
+
+fn llvm_ir(source: &str, unwind: llvm::Unwind) -> Result<String, String> {
     let tokens = lexer::lex(source).map_err(|e| e.to_string())?;
     let stmts = parser::parse(&tokens).map_err(|e| e.to_string())?;
-    let mut stmts = hoist::hoist_nested_functions(stmts).map_err(|e| e.to_string())?;
+    let mut stmts = hoist::hoist_nested_functions(stmts, source).map_err(|e| e.to_string())?;
     fnval::resolve(&mut stmts).map_err(|e| e.to_string())?;
     check::gate(&stmts).map_err(|e| e.to_string())?;
     // Run the WASM generator as a CHECKER first, discarding its output. The
@@ -202,7 +223,7 @@ pub fn compile_to_llvm_ir(source: &str) -> Result<String, String> {
     // those checks, and this call disappears with them. The cost is one extra
     // compile of a kid-sized program on the offline path.
     codegen::generate(&stmts).map_err(|e| e.to_string())?;
-    llvm::emit_llvm_ir(&stmts)
+    llvm::emit_llvm_ir(&stmts, unwind)
 }
 
 /// Whether `source` could create a reference cycle — and so leak under plain
@@ -336,7 +357,7 @@ pub fn type_findings(source: &str) -> Vec<TypeFinding> {
         return Vec::new();
     };
     let (stmts, _) = parser::parse_recovering(&toks);
-    let Ok(stmts) = hoist::hoist_nested_functions(stmts) else {
+    let Ok(stmts) = hoist::hoist_nested_functions(stmts, source) else {
         return Vec::new();
     };
     check::type_findings(&stmts)

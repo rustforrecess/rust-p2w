@@ -99,9 +99,9 @@ fn build_staticlib(target: &Path) -> Option<PathBuf> {
 
 /// Compile one program through the LLVM/linear-memory path and run it.
 ///
-/// A trap on that side spin-loops by design (it is device behaviour — there is
-/// no process to exit on bare metal), so every run is capped. A timeout is
-/// therefore reported as a trap, not as a failure of the harness.
+/// A program that stops on an error exits with 70, from this host's
+/// `p2w_host_stopped`. Anything else that isn't a clean finish, a crash or a
+/// hang, is a failure of its own kind, so it can't pass for an error.
 fn probe_native(src: &str, dir: &Path, lib: &Path, n: usize) -> Outcome {
     let ir = match rust_p2w::compile_to_llvm_ir(src) {
         Ok(ir) => ir,
@@ -146,8 +146,6 @@ fn probe_native(src: &str, dir: &Path, lib: &Path, n: usize) -> Outcome {
         Err(e) => return Outcome::CompileError(format!("run: {e}")),
     };
 
-    // A native trap spin-loops by design — there is no process to exit on bare
-    // metal — so cap every run and report a hang as the trap it is.
     let started = std::time::Instant::now();
     let status = loop {
         match child.try_wait() {
@@ -168,8 +166,9 @@ fn probe_native(src: &str, dir: &Path, lib: &Path, n: usize) -> Outcome {
     };
     match status {
         Some(s) if s.success() => Outcome::Value(out.trim_end().to_string()),
-        Some(_) => Outcome::Trap(out.trim().to_string()),
-        None => Outcome::Trap(format!("{} [hung]", out.trim())),
+        Some(s) if s.code() == Some(70) => Outcome::Trap(out.trim().to_string()),
+        Some(s) => Outcome::CompileError(format!("crashed ({s}) after: {}", out.trim())),
+        None => Outcome::CompileError(format!("hung after: {}", out.trim())),
     }
 }
 
@@ -241,9 +240,8 @@ fn backends_agree_or_the_differences_are_written_down() {
     let dir = target.join("backend-diff");
     std::fs::create_dir_all(&dir).expect("scratch dir");
     // The byte sink the runtime links against, same as tools/native_run.sh.
-    // Flush every byte. A native trap halts in a spin loop by design, so the
-    // process never exits and a block-buffered stdout would take the trap's
-    // message to the grave with it — the run would look silent when it was not.
+    // Flush every byte, so a crash or a hang can't take what was printed with
+    // it and make the run look silent.
     // The runtime crate is one compilation unit, so any probe that pulls in
     // p2w_print (i.e. every probe) also pulls in p2w_open/p2w_method0/1's
     // undefined externs for these 5 symbols — they must be defined here
@@ -255,6 +253,9 @@ fn backends_agree_or_the_differences_are_written_down() {
     std::fs::write(
         dir.join("putc.c"),
         "#include <stdio.h>\n\
+         #include <stdlib.h>\n\
+         void p2w_host_make_safe(void) { }\n\
+         void p2w_host_stopped(void) { exit(70); }\n\
          void p2w_putc(unsigned char c) { putchar(c); fflush(stdout); }\n\
          int p2w_getc(void) { return getchar(); }\n\
          int p2w_host_seed(void) { return 42; }\n\
@@ -325,8 +326,10 @@ fn backends_agree_or_the_differences_are_written_down() {
          - **WASM-GC** — `compile_to_wat`. The browser IDE path. No linear \
          memory; the engine owns memory.\n\
          - **Linear memory** — `compile_to_llvm_ir` + `runtime/`. The Pico \
-         target, and what the component/jco path runs. Reference counted, and \
-         it links `libm`.\n\n\
+         target, and what the component/jco path runs. Reference counted. \
+         No C math library: transcendentals are the CORE-MATH port both \
+         backends share, and the Rust `libm` crate supplies only the exact \
+         operations (sqrt, fma, floor, ceil, trunc, rint, fabs).\n\n\
          Error WORDING is not compared — the two have always phrased things \
          differently. A row appears only when a program **works on one and not \
          the other**, or produces a **different value**.\n\n\
