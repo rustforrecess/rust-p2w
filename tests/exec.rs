@@ -460,6 +460,16 @@ fn a_set_method_takes_one_argument() {
     );
 }
 
+/// A promise on a function that has a docstring: the checks the promise
+/// adds go after the docstring, which must stay the first line.
+#[test]
+fn ensures_on_a_function_with_a_docstring() {
+    assert_output(
+        "from contracts import ensures\n\n\n@ensures(lambda n, result: result >= 0)\ndef square(n: int) -> int:\n    \"\"\"The square of n.\"\"\"\n    return n * n\n\n\nprint(square(-3))\n",
+        "9\n",
+    );
+}
+
 // --- pass: an explicit no-op statement ---
 
 /// `**` on an instance: __pow__, else the right operand's __rpow__

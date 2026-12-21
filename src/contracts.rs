@@ -361,7 +361,12 @@ impl Cx<'_> {
                 span: (0, 0),
             })
             .collect();
-        body.splice(0..0, entry);
+        // After a docstring, which has to stay the first line to be one.
+        let after_doc = usize::from(matches!(
+            body.first().map(|s| &s.kind),
+            Some(StmtKind::Expr(e)) if matches!(e.kind, ExprKind::Str(_))
+        ));
+        body.splice(after_doc..after_doc, entry);
         Ok(())
     }
 }

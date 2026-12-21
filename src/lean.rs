@@ -38,6 +38,131 @@ pub struct LeanTranslation {
     pub translated: Vec<String>,
     /// The functions not translated: (name, line, reason).
     pub refused: Vec<(String, usize, String)>,
+    /// Each translated function's `ensures`, as a theorem to prove.
+    pub promises: Vec<Promise>,
+    /// The promises that couldn't be stated: (function, the decorator's
+    /// line, reason). The function wasn't translated, or the condition
+    /// uses something outside the slice.
+    pub unstated: Vec<(String, usize, String)>,
+}
+
+/// What a function promises, `@ensures(lambda args..., result: c)`, as a
+/// Lean theorem (docs/CONTRACTS.md, "In Lean"): `result` is the function's
+/// call, and each `requires(c)` at the top of its body is a hypothesis.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Promise {
+    pub function: String,
+    /// The function's parameters, as written.
+    pub params: Vec<String>,
+    /// The decorator's line.
+    pub line: usize,
+    /// The promised condition, as the student wrote it.
+    pub python: String,
+    /// The function's `requires` conditions, as written.
+    pub requires: Vec<String>,
+    /// The theorem's name: `f_ensures`, then `f_ensures2`, ...
+    pub name: String,
+    /// The theorem up to its proof:
+    /// `theorem f_ensures (n : Int) (h : n ≥ 0) : f n ≥ 0`.
+    pub statement: String,
+}
+
+/// What the built-in checker makes of a promise by itself.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Verdict {
+    /// It holds for every input that meets `requires`.
+    Proved,
+    /// It is false for these values, which meet `requires`: `x = -1`.
+    False(String),
+    /// Unfolding the function and linear arithmetic don't settle it: it
+    /// needs a proof written by hand (a loop's needs induction).
+    Undecided,
+}
+
+/// A promise, and what came of trying to prove it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PromiseCheck {
+    pub promise: Promise,
+    pub verdict: Verdict,
+    /// The checker's steps: the derivation, or how the values were found.
+    pub steps: String,
+}
+
+/// Try each promise of `source`'s functions with the built-in checker:
+/// unfold the function, then `omega`. A promise about a function with no
+/// loop or recursion, over `+ -`, comparisons and `* // %` by a number, is
+/// decided this way: proved for every input, or false with the values.
+pub fn check_promises(source: &str) -> Result<(LeanTranslation, Vec<PromiseCheck>), CompileError> {
+    let t = to_lean(source)?;
+    let checks = t
+        .promises
+        .iter()
+        .map(|p| {
+            let theorem = format!(
+                "{} := by\n  unfold {}\n  omega\n",
+                p.statement,
+                ident(&p.function)
+            );
+            let c = crate::prove::check_theorems(&t.lean, &theorem);
+            const FALSE_WHEN: &str = "it is false when ";
+            let verdict = if c.ok() {
+                Verdict::Proved
+            } else if let Some(values) = c
+                .errors
+                .iter()
+                .find_map(|e| e.split_once(FALSE_WHEN).map(|(_, v)| v.trim().to_string()))
+                // Real values only: the checker also gives a value to what
+                // it can't see into (a loop's helper, `a * b`), and those
+                // are guesses about the function, not runs of it.
+                .filter(|values| {
+                    values.split(", ").all(|pair| {
+                        pair.split_once(" = ")
+                            .is_some_and(|(name, _)| p.params.iter().any(|q| ident(q) == name))
+                    })
+                })
+            {
+                Verdict::False(values)
+            } else {
+                Verdict::Undecided
+            };
+            PromiseCheck {
+                promise: p.clone(),
+                verdict,
+                steps: c.steps,
+            }
+        })
+        .collect();
+    Ok((t, checks))
+}
+
+/// `requires(c)`, `invariant(c)` or `decreases(e)` on a line of its own:
+/// the name and the argument.
+fn contract_call(s: &Stmt) -> Option<(&str, &Expr)> {
+    match &s.kind {
+        StmtKind::Expr(e) => match &e.kind {
+            ExprKind::Call(name, args) if args.len() == 1 => Some((name.as_str(), &args[0])),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// A function's body after its opening `requires(c)` lines (a docstring may
+/// come first), and those conditions.
+fn split_requires(body: &[Stmt]) -> (Vec<&Expr>, &[Stmt]) {
+    let mut conditions = Vec::new();
+    let mut start = 0;
+    for (i, s) in body.iter().enumerate() {
+        let docstring =
+            i == 0 && matches!(&s.kind, StmtKind::Expr(e) if matches!(e.kind, ExprKind::Str(_)));
+        match contract_call(s) {
+            Some(("requires", c)) => conditions.push(c),
+            _ if docstring => {}
+            _ => break,
+        }
+        start = i + 1;
+    }
+    (conditions, &body[start..])
 }
 
 /// Translate every top-level function of `source` that the first slice
@@ -56,6 +181,23 @@ pub fn to_lean(source: &str) -> Result<LeanTranslation, CompileError> {
         })
         .collect();
     let names: BTreeSet<String> = defs.iter().map(|s| def_name(s).to_string()).collect();
+    // Each function's `@ensures` lambdas: the parser puts a decorator's
+    // lambda just before the `def` it is on.
+    let mut ensures: BTreeMap<String, Vec<&Stmt>> = BTreeMap::new();
+    let mut waiting: Vec<&Stmt> = Vec::new();
+    for s in &program {
+        if let StmtKind::Def { name, .. } = &s.kind {
+            match name.strip_prefix(crate::parser::DECORATOR_MARK) {
+                Some("ensures") => waiting.push(s),
+                Some(_) => {}
+                None => {
+                    ensures.insert(name.clone(), std::mem::take(&mut waiting));
+                }
+            }
+        }
+    }
+    let mut promises: Vec<Promise> = Vec::new();
+    let mut unstated: Vec<(String, usize, String)> = Vec::new();
 
     // Translate each on its own, noting what it calls.
     let mut done: BTreeMap<String, (String, BTreeSet<String>, usize)> = BTreeMap::new();
@@ -70,14 +212,32 @@ pub fn to_lean(source: &str) -> Result<LeanTranslation, CompileError> {
             helpers: Vec::new(),
             built: BTreeMap::new(),
             divisors: Vec::new(),
+            requires: Vec::new(),
+            source,
         };
+        let promised = ensures.get(&name).map(Vec::as_slice).unwrap_or(&[]);
         match t.def(s) {
             Ok(text) => {
+                for (k, lambda) in promised.iter().enumerate() {
+                    match t.promise(s, lambda, k) {
+                        Ok(p) => promises.push(p),
+                        Err(reason) => unstated.push((name.clone(), lambda.line, reason)),
+                    }
+                }
                 let mut calls = t.calls;
                 calls.remove(&name);
                 done.insert(name, (text, calls, s.line));
             }
-            Err(reason) => refused.push((name, s.line, reason)),
+            Err(reason) => {
+                for lambda in promised {
+                    unstated.push((
+                        name.clone(),
+                        lambda.line,
+                        "the function isn't translated".to_string(),
+                    ));
+                }
+                refused.push((name, s.line, reason));
+            }
         }
     }
 
@@ -133,6 +293,20 @@ pub fn to_lean(source: &str) -> Result<LeanTranslation, CompileError> {
         }
     }
     refused.sort_by_key(|r| r.1);
+    // A promise about a function that was dropped after all (it calls one
+    // that isn't translated) can't be stated either.
+    promises.retain(|p| {
+        let kept = done.contains_key(&p.function);
+        if !kept {
+            unstated.push((
+                p.function.clone(),
+                p.line,
+                "the function isn't translated".to_string(),
+            ));
+        }
+        kept
+    });
+    unstated.sort_by_key(|u| u.1);
 
     let mut lean = String::from(HEADER);
     for (name, line, reason) in &refused {
@@ -145,12 +319,19 @@ pub fn to_lean(source: &str) -> Result<LeanTranslation, CompileError> {
     }
     for name in &order {
         lean.push_str(&done[name].0);
+        // What it promises, as the theorem to prove (a comment here: the
+        // proof is the student's, or `check_promises`').
+        for p in promises.iter().filter(|p| &p.function == name) {
+            lean.push_str(&format!("-- promised (line {}): {}\n", p.line, p.statement));
+        }
         lean.push('\n');
     }
     Ok(LeanTranslation {
         lean,
         translated: order,
         refused,
+        promises,
+        unstated,
     })
 }
 
@@ -366,6 +547,11 @@ struct Translator<'a> {
     built: BTreeMap<usize, (String, Vec<String>)>,
     /// Divisors, as Lean text: each must not be 0, where Python raises.
     divisors: Vec<String>,
+    /// The function's `requires` conditions: as a Lean proposition, and as
+    /// written.
+    requires: Vec<(String, String)>,
+    /// The program's text, for a condition's own words.
+    source: &'a str,
 }
 
 /// Binding strength of a printed Lean expression, for parentheses.
@@ -411,6 +597,14 @@ impl Translator<'_> {
         }
         if !is_int(return_type.as_ref()) {
             return Err("its result isn't annotated `-> int`".to_string());
+        }
+        // Contracts are read as data, not translated as statements
+        // (docs/CONTRACTS.md, "In Lean"): `requires` becomes a hypothesis
+        // of the function's theorems.
+        let (conditions, body) = split_requires(body);
+        for c in conditions {
+            let lean = self.prop(c)?;
+            self.requires.push((lean, self.text(c)));
         }
         let body_stmts = body;
         let mut all_loops = 0;
@@ -780,6 +974,9 @@ impl Translator<'_> {
             match &s.kind {
                 StmtKind::Pass => {}
                 StmtKind::Expr(e) if matches!(e.kind, ExprKind::Str(_)) => {}
+                // A loop's contracts are data too. (They become theorems
+                // about the loop's helper in a later step.)
+                _ if matches!(contract_call(s), Some(("invariant" | "decreases", _))) => {}
                 StmtKind::Assign(..) | StmtKind::AnnAssign { .. } => {
                     let (n, e) =
                         assignment(s).ok_or(format!("line {}: isn't annotated `int`", s.line))?;
@@ -1106,6 +1303,106 @@ impl Translator<'_> {
         })
     }
 
+    /// An expression as the student wrote it.
+    fn text(&self, e: &Expr) -> String {
+        let (a, b) = e.full_span;
+        self.source.get(a..b).unwrap_or("?").to_string()
+    }
+
+    /// The theorem for one `@ensures(lambda args..., result: c)` of the
+    /// function `s`, which `def` has translated: `c` with the lambda's
+    /// names standing for the function's parameters and `result` for its
+    /// call, under the function's `requires` conditions.
+    fn promise(&mut self, s: &Stmt, lambda: &Stmt, k: usize) -> Result<Promise, String> {
+        let (
+            StmtKind::Def { name, params, .. },
+            StmtKind::Def {
+                params: lambda_params,
+                body,
+                ..
+            },
+        ) = (&s.kind, &lambda.kind)
+        else {
+            unreachable!("only defs are passed")
+        };
+        let [
+            Stmt {
+                kind: StmtKind::Return(Some(condition)),
+                ..
+            },
+        ] = body.as_slice()
+        else {
+            unreachable!("a lambda is one expression")
+        };
+        if lambda_params.len() != params.len() + 1 {
+            return Err(format!(
+                "its lambda takes {} names, and `{name}` has {} parameters and a result",
+                lambda_params.len(),
+                params.len()
+            ));
+        }
+        let call = if params.is_empty() {
+            (ident(name), P_ATOM)
+        } else {
+            (
+                format!(
+                    "{} {}",
+                    ident(name),
+                    params
+                        .iter()
+                        .map(|p| ident(p))
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                ),
+                P_APP,
+            )
+        };
+        self.inline.clear();
+        for (theirs, ours) in lambda_params.iter().zip(params) {
+            self.inline.insert(theirs.clone(), (ident(ours), P_ATOM));
+        }
+        if let Some(result) = lambda_params.last() {
+            self.inline.insert(result.clone(), call);
+        }
+        let goal = self.prop(condition);
+        self.inline.clear();
+        let goal = goal?;
+
+        let mut statement = format!("theorem {}_ensures", name);
+        if k > 0 {
+            statement.push_str(&(k + 1).to_string());
+        }
+        if !params.is_empty() {
+            statement.push_str(&format!(" {}", typed(params)));
+        }
+        for (i, (lean, _)) in self.requires.iter().enumerate() {
+            // `h`, `h2`, ...: out of the way of a parameter of that name.
+            let mut h = if i == 0 {
+                "h".to_string()
+            } else {
+                format!("h{}", i + 1)
+            };
+            while params.contains(&h) {
+                h.push('_');
+            }
+            statement.push_str(&format!(" ({h} : {lean})"));
+        }
+        statement.push_str(&format!(" : {goal}"));
+        Ok(Promise {
+            function: name.clone(),
+            params: params.clone(),
+            line: lambda.line,
+            python: self.text(condition),
+            requires: self.requires.iter().map(|(_, py)| py.clone()).collect(),
+            name: statement
+                .split_whitespace()
+                .nth(1)
+                .unwrap_or_default()
+                .to_string(),
+            statement,
+        })
+    }
+
     /// A condition: a Lean proposition, and its binding strength.
     fn prop(&mut self, e: &Expr) -> Result<String, String> {
         Ok(self.prop_p(e)?.0)
@@ -1199,6 +1496,127 @@ mod tests {
 
     fn lean(src: &str) -> LeanTranslation {
         to_lean(src).expect("parses")
+    }
+
+    const CONTRACTS: &str = include_str!("../tests/lean/contracts.py");
+
+    /// `requires` is a hypothesis and `ensures` the goal, with `result` the
+    /// function's call (docs/CONTRACTS.md, "In Lean"). The body is
+    /// translated without them.
+    #[test]
+    fn a_promise_is_a_theorem_with_requires_as_hypotheses() {
+        let t = lean(CONTRACTS);
+        assert!(t.refused.is_empty() && t.unstated.is_empty(), "{t:?}");
+        let stated = |name: &str| {
+            t.promises
+                .iter()
+                .find(|p| p.name == name)
+                .unwrap_or_else(|| panic!("no {name}"))
+                .statement
+                .clone()
+        };
+        assert_eq!(
+            stated("keep_within_ensures"),
+            "theorem keep_within_ensures (reading low high : Int) (h : low ≤ high) : \
+             low ≤ keep_within reading low high ∧ keep_within reading low high ≤ high"
+        );
+        // Two requires lines after a docstring, and two promises on one function.
+        assert_eq!(
+            stated("after_trip_ensures"),
+            "theorem after_trip_ensures (battery drain : Int) (h : battery ≥ 0) (h2 : drain ≥ 0) : \
+             after_trip battery drain ≥ 0 ∧ after_trip battery drain ≤ battery"
+        );
+        assert_eq!(
+            stated("throttle_ensures2"),
+            "theorem throttle_ensures2 (speed : Int) : throttle speed ≤ 100"
+        );
+        let p = &t.promises[0];
+        assert_eq!((p.function.as_str(), p.line), ("throttle", 8));
+        assert_eq!(p.python, "result >= 0");
+        // The definition has no trace of the contract, and the theorem is
+        // written under it as a comment.
+        assert!(
+            t.lean.contains(
+                "def there_and_back (steps : Int) : Int :=\n  2 * steps\n\
+                 -- promised (line 35): theorem there_and_back_ensures (steps : Int) : there_and_back steps % 2 = 0\n"
+            ),
+            "{}",
+            t.lean
+        );
+        assert!(!t.lean.contains("requires") && !t.lean.contains("invariant"));
+    }
+
+    /// The proofs file states each theorem exactly as the translator does:
+    /// tools/lean_prove_diff.py checks that file in real Lean.
+    #[test]
+    fn the_proofs_file_states_the_promises_as_the_translator_does() {
+        let proofs = include_str!("../tests/lean/contracts.proofs.lean");
+        let (_, checks) = check_promises(CONTRACTS).expect("parses");
+        for c in checks.iter().filter(|c| c.verdict == Verdict::Proved) {
+            let proof = format!(
+                "{} := by\n  unfold {}\n  omega\n",
+                c.promise.statement, c.promise.function
+            );
+            assert!(proofs.contains(&proof), "missing:\n{proof}");
+        }
+        assert_eq!(
+            proofs.matches("theorem ").count(),
+            checks
+                .iter()
+                .filter(|c| c.verdict == Verdict::Proved)
+                .count()
+        );
+    }
+
+    /// Proved for every input; false, with values that meet `requires`;
+    /// or, for a loop, left for a written proof: never a guess about what
+    /// the loop returns.
+    #[test]
+    fn each_promise_is_proved_refuted_or_left() {
+        let (_, checks) = check_promises(CONTRACTS).expect("parses");
+        let verdict = |f: &str| {
+            checks
+                .iter()
+                .find(|c| c.promise.function == f)
+                .unwrap_or_else(|| panic!("no {f}"))
+                .verdict
+                .clone()
+        };
+        assert_eq!(verdict("keep_within"), Verdict::Proved);
+        assert_eq!(verdict("after_trip"), Verdict::Proved);
+        assert_eq!(verdict("there_and_back"), Verdict::Proved);
+        assert_eq!(
+            verdict("double_turn"),
+            Verdict::False("turn = -1".to_string())
+        );
+        assert_eq!(verdict("handshakes"), Verdict::Undecided);
+
+        // Without its `requires`, the same promise is false, and the values
+        // say where.
+        let loose = "from contracts import ensures\n\n\n@ensures(lambda battery, drain, result: result >= 0 and result <= battery)\ndef after_trip(battery: int, drain: int) -> int:\n    if drain > battery:\n        return 0\n    return battery - drain\n";
+        let (_, checks) = check_promises(loose).expect("parses");
+        assert!(
+            matches!(&checks[0].verdict, Verdict::False(v) if v.contains("battery = ") && v.contains("drain = ")),
+            "{:?}",
+            checks[0].verdict
+        );
+    }
+
+    /// A promise that can't be stated says why, and names the function.
+    #[test]
+    fn a_promise_outside_the_slice_is_unstated() {
+        let t = lean(
+            "from contracts import ensures\n\n\n@ensures(lambda xs, result: result >= 0)\ndef count(xs: list) -> int:\n    return len(xs)\n",
+        );
+        assert!(t.promises.is_empty());
+        assert_eq!(
+            t.unstated,
+            [(
+                "count".to_string(),
+                4,
+                "the function isn't translated".to_string()
+            )]
+        );
     }
 
     /// The docs/VERIFY.md example: this text compiled in Lean 4.36.0.

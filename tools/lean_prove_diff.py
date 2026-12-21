@@ -41,7 +41,10 @@ def p2w(*args: str) -> subprocess.CompletedProcess:
 
 
 def lean(path: Path) -> tuple[int, str]:
-    cmd = f"lean --version && lean '{wsl_path(path)}'"
+    # The pinned toolchain by name (elan's `+`): the machine's default
+    # moves on when a new Lean is released.
+    pinned = f"lean +leanprover/lean4:v{LEAN_VERSION}"
+    cmd = f"{pinned} --version && {pinned} '{wsl_path(path)}'"
     out = subprocess.run(WSL + [cmd], capture_output=True, text=True, encoding="utf-8")
     return out.returncode, out.stdout
 

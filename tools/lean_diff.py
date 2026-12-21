@@ -5,7 +5,9 @@ Lean version; then every translated function runs on the same inputs in
 CPython, in p2w and in Lean (`#eval`), and the three must agree. Inputs where
 Python raises ZeroDivisionError are counted, not compared: there Lean's
 division returns a value by design, which is why the translation states a
-not-zero obligation.
+not-zero obligation. The same for inputs a contract stops (AssertionError):
+the translation reads `requires` and `ensures` as a theorem's hypothesis and
+goal, and the definition itself is total.
 
 Lean runs in WSL (Ubuntu-26.04), installed with elan; see docs/VERIFY.md.
 
@@ -43,7 +45,10 @@ def p2w(*args: str) -> str:
 
 
 def lean(path: Path) -> tuple[int, str]:
-    cmd = f"lean --version && lean '{wsl_path(path)}'"
+    # The pinned toolchain by name (elan's `+`): the machine's default
+    # moves on when a new Lean is released.
+    pinned = f"lean +leanprover/lean4:v{LEAN_VERSION}"
+    cmd = f"{pinned} --version && {pinned} '{wsl_path(path)}'"
     out = subprocess.run(WSL + [cmd], capture_output=True, text=True, encoding="utf-8")
     return out.returncode, out.stdout + out.stderr
 
@@ -73,9 +78,12 @@ def check(file: Path) -> int:
         return 1
 
     space: dict = {}
+    if str(ROOT / "stdlib") not in sys.path:
+        sys.path.insert(0, str(ROOT / "stdlib"))  # `from contracts import ...`
     exec(compile(source, str(file), "exec"), space)
     cases = []  # (function, args, CPython's answer or None when it raises)
     raised = 0
+    stopped = 0
     for name in names:
         fn = space[name.strip("«»")]
         for args in inputs(len(inspect.signature(fn).parameters)):
@@ -83,6 +91,8 @@ def check(file: Path) -> int:
                 cases.append((name, args, fn(*args)))
             except ZeroDivisionError:
                 raised += 1
+            except AssertionError:
+                stopped += 1
 
     OUT.mkdir(parents=True, exist_ok=True)
     stem = file.stem
@@ -115,6 +125,8 @@ def check(file: Path) -> int:
     print(
         f"{file.name}: {len(names)} functions, {len(cases)} cases, {bad} disagree; "
         f"{raised} inputs where Python raises ZeroDivisionError (not compared); "
+        + (f"{stopped} inputs a contract stops (not compared); " if stopped else "")
+        +
         f"{len(refused)} functions not translated"
     )
     return 1 if bad else 0

@@ -32,6 +32,70 @@
 use rust_p2w::codes::{family_code, lint_code};
 use std::io::Read;
 
+/// `p2w prove FILE.py`: one line for each promise, and the exit code: 1 if
+/// a promise is false or the file doesn't compile, else 0.
+fn prove_promises(source: &str, steps: bool) -> i32 {
+    use rust_p2w::lean::Verdict;
+    let (translation, checks) = match rust_p2w::lean::check_promises(source) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("p2w: {e}");
+            return 1;
+        }
+    };
+    if checks.is_empty() && translation.unstated.is_empty() {
+        println!("No function here makes a promise (`@ensures(lambda ..., result: ...)`).");
+    }
+    let mut code = 0;
+    for c in &checks {
+        let p = &c.promise;
+        let every = match p.params.as_slice() {
+            [] => String::new(),
+            [one] => format!(" for every {one}"),
+            [first @ .., last] => format!(" for every {} and {last}", first.join(", ")),
+        };
+        let meets = match (p.requires.is_empty(), p.params.len()) {
+            (true, _) => "",
+            (false, 1) => " that meets `requires`",
+            (false, _) => " that meet `requires`",
+        };
+        match &c.verdict {
+            Verdict::Proved => println!(
+                "`{}`: `{}` holds{every}{meets}. Proved.",
+                p.function, p.python
+            ),
+            Verdict::False(values) => {
+                code = 1;
+                let meets = if p.requires.is_empty() {
+                    ""
+                } else {
+                    ", which meets `requires`"
+                };
+                println!(
+                    "`{}`: `{}` is false when {values}{meets}.",
+                    p.function, p.python
+                );
+            }
+            Verdict::Undecided => println!(
+                "`{}`: `{}` is not decided here: it needs a proof written out. In Lean:\n  {}",
+                p.function, p.python, p.statement
+            ),
+        }
+        if steps {
+            print!("{}", c.steps);
+        }
+    }
+    for (function, line, reason) in &translation.unstated {
+        let why = translation
+            .refused
+            .iter()
+            .find(|(name, ..)| name == function)
+            .map_or(reason, |(_, _, why)| why);
+        println!("`{function}`: its promise on line {line} can't be checked here yet: {why}");
+    }
+    code
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let (cmd, rest) = match args.split_first() {
@@ -108,6 +172,11 @@ fn main() {
                     std::process::exit(2);
                 }
             };
+            // A Python file: its functions' promises (`@ensures`), each
+            // tried by unfolding the function and `omega`.
+            if files.first().is_some_and(|f| f.ends_with(".py")) {
+                std::process::exit(prove_promises(&source, steps));
+            }
             let c = rust_p2w::prove::check(&source);
             print!("{}", c.output);
             if steps {
@@ -259,6 +328,9 @@ USAGE:
                             (docs/VERIFY.md); the rest listed with reasons
     p2w prove [FILE]        check a reduced-Lean file's theorems; prints what
                             Lean would (trace_state, #eval), errors to stderr
+                            FILE.py: each function's promise (`@ensures`),
+                            proved for every input, or false with the values,
+                            or left for a written proof; exit 1 if one is false
                             --steps  the goals after every tactic, and why
                             omega holds or a counterexample
                             --pictures  each theorem's A and B as squares

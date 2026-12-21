@@ -447,8 +447,20 @@ Each step's gate is a run, not a review.
 2. **`decreases` in the translator**, replacing the search when present.
    Gate: lean_diff and lean_prove_diff, including a loop the search can't
    do.
-3. **`requires` and `ensures` as theorems.** Gate: lean_prove_diff on
-   generated theorems and their proofs.
+3. **`requires` and `ensures` as theorems** (built: `src/lean.rs`,
+   `Promise` and `check_promises`; `p2w prove FILE.py`). Each promise is
+   stated as above and written under its function in `p2w lean`'s output.
+   `p2w prove FILE.py` then tries each one by itself, unfolding the
+   function and `omega`, and says one of three things: *proved* for every
+   input that meets `requires`; *false*, with the values (`turn = -1`);
+   or *not decided here*, with the theorem to prove, which is every
+   promise about a loop until step 4. A value the checker gave to
+   something it can't see into (a loop's helper, `a * b`) is never shown
+   as a counterexample. Gate: lean_prove_diff on
+   generated theorems and their proofs (tests/lean/contracts.py and
+   contracts.proofs.lean: real Lean 4.36.0 and `p2w prove` accept the
+   same theorems with the same output), and lean_diff on the same file
+   (CPython, p2w and Lean agree on every input the contracts let through).
 4. **`invariant` as loop theorems.** Gate: the same, on the loops corpus.
 5. **The bidirectional Math view** (acornstem-ide): the rule pairs, Lean's
    abbreviations, the glosses. Gate: the round-trip census at zero misses
