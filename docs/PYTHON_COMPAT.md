@@ -48,11 +48,20 @@ Differences:
   key CPython would have skipped because the hashes differ: an `__eq__` that
   only works on its own class (`other.number`) fails when the same dict also
   holds a different kind of key.
-- **Set methods take a set argument.** `.add()`, `.remove()`, `.discard()`,
-  `.pop()`, `.clear()`, `.copy()`, `.union()`, `.intersection()`, `.difference()`,
-  `.symmetric_difference()`, `.issubset()`, `.issuperset()` all work; the
-  binary-operation methods require a *set* argument, whereas CPython also accepts
-  any iterable (`s.union([1, 2])`). Use a set literal or `set(...)` for the arg.
+- **Sets have Python's set theory, and no `frozenset`.** The operators need a
+  set on both sides, as in CPython: `|` `&` `-` `^` and their in-place forms,
+  `==` `!=`, and `<` `<=` `>` `>=` for (proper) subset and superset. The
+  methods take anything a loop takes (a list, tuple, range, string, dict,
+  iterator, or an instance with `__iter__` such as an ndarray): `.union()`,
+  `.intersection()`, `.difference()`, `.symmetric_difference()`,
+  `.issubset()`, `.issuperset()`, `.isdisjoint()`, and the in-place
+  `.update()`, `.intersection_update()`, `.difference_update()`,
+  `.symmetric_difference_update()`. Those that CPython lets take several
+  arguments do (`a.union(b, c)`, `a.update(b, c)`, ...; `src/setargs.rs`),
+  except in a program where a class defines a method of the same name: there
+  the several-argument call is left for that class. `.add()`, `.remove()`,
+  `.discard()`, `.pop()`, `.clear()`, `.copy()` work too. With no
+  `frozenset` a set cannot be a member of a set.
 
 ## Integers
 

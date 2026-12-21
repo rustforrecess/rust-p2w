@@ -1857,6 +1857,18 @@ fn contains(haystack: &Value, needle: &Value) -> Result<bool, String> {
 }
 
 fn compare(op: BinOp, l: &Value, r: &Value) -> Result<Value, String> {
+    // Two sets: (proper) subset and superset.
+    if let (Value::Set(x), Value::Set(y)) = (l, r) {
+        let (x, y) = (x.borrow(), y.borrow());
+        let within = |a: &[Value], b: &[Value]| a.iter().all(|e| b.iter().any(|f| py_eq(f, e)));
+        return Ok(Value::Bool(match op {
+            BinOp::Lt => x.len() < y.len() && within(&x, &y),
+            BinOp::Le => within(&x, &y),
+            BinOp::Gt => y.len() < x.len() && within(&y, &x),
+            BinOp::Ge => within(&y, &x),
+            _ => unreachable!(),
+        }));
+    }
     let ord = match (l, r) {
         (Value::Str(x), Value::Str(y)) => x.cmp(y),
         _ => {
@@ -2553,6 +2565,27 @@ fn key_objects(v: &Value, out: &mut Vec<Value>) {
         Value::Tuple(items) => items.iter().for_each(|x| key_objects(x, out)),
         _ => {}
     }
+}
+
+/// Whether `recv.method(x)` is a set method that walks `x`, handed an
+/// instance: its `__iter__` has to run first.
+fn walks_an_instance(recv: &Value, method: &str, args: &[Value]) -> bool {
+    matches!(recv, Value::Set(_))
+        && matches!(args, [Value::Object(_)])
+        && matches!(
+            method,
+            "union"
+                | "intersection"
+                | "difference"
+                | "symmetric_difference"
+                | "issubset"
+                | "issuperset"
+                | "isdisjoint"
+                | "update"
+                | "intersection_update"
+                | "difference_update"
+                | "symmetric_difference_update"
+        )
 }
 
 /// A dict's keys or a set's items.
@@ -4565,6 +4598,10 @@ impl Vm {
                     // A function can call a method on a module variable. A
                     // list, dict or set is shared, so a copy changes it too.
                     let mut recv = self.lookup(&name).ok_or_else(|| self.unbound(&name))?;
+                    if walks_an_instance(&recv, &method, &args) {
+                        self.walk_then(Task::MethodOnName(name, method, argc), args);
+                        return Ok(());
+                    }
                     if !keys_ready
                         && let Some((new, held, then)) = self.keyed_method(&recv, &method, &args)
                     {
@@ -4802,6 +4839,12 @@ impl Vm {
                     // Not an instance: a literal/temporary receiver (e.g.
                     // `"abc".upper()`, `[3, 1].sort()`) — mutation is
                     // harmless since the value is discarded after.
+                    if walks_an_instance(&recv, &method, &args) {
+                        let mut operands = vec![recv];
+                        operands.extend(args);
+                        self.walk_then(Task::CallMethodValue(method, argc), operands);
+                        return Ok(());
+                    }
                     if !keys_ready
                         && let Some((new, held, then)) = self.keyed_method(&recv, &method, &args)
                     {
@@ -4861,6 +4904,14 @@ impl Vm {
                     self.call_method_frame(&owner, &method, recv.clone(), args)?;
                 } else {
                     let held = o.attrs.borrow().get(&attr).cloned();
+                    if let Some(recv) = &held
+                        && walks_an_instance(recv, &method, &args)
+                    {
+                        let mut operands = vec![basev.clone()];
+                        operands.extend(args);
+                        self.walk_then(Task::CallMethodOnAttr(attr, method, argc), operands);
+                        return Ok(());
+                    }
                     if !keys_ready
                         && let Some(recv) = &held
                         && let Some((new, keys, then)) = self.keyed_method(recv, &method, &args)
@@ -5811,6 +5862,17 @@ impl Vm {
             || (!keys.is_empty() && held.iter().any(|h| self.has_own_eq(h)))
     }
 
+    /// Put `operands` back and run `again` after the operand on top, an
+    /// instance, has been walked through its `__iter__` into a list (as
+    /// `list(x)` does, each call a frame).
+    fn walk_then(&mut self, again: Task, operands: Vec<Value>) {
+        for v in operands {
+            self.push_op(v);
+        }
+        self.push_task(again);
+        self.push_task(Task::Call("list".to_string(), 1));
+    }
+
     /// Put `operands` back and run `again` after the `new` keys are asked.
     fn ask_keys(
         &mut self,
@@ -5860,6 +5922,11 @@ impl Vm {
                         | "symmetric_difference"
                         | "issubset"
                         | "issuperset"
+                        | "isdisjoint"
+                        | "update"
+                        | "intersection_update"
+                        | "difference_update"
+                        | "symmetric_difference_update"
                 ),
             ),
             _ => (false, false),
@@ -7377,6 +7444,8 @@ fn set_method_val(recv: &Value, method: &str, args: &[Value]) -> Option<Result<V
         ("symmetric_difference", [o]) => set_binop(BinOp::BitXor, recv, o),
         ("issubset", [o]) => set_subset(recv, o).map(Value::Bool),
         ("issuperset", [o]) => set_subset(o, recv).map(Value::Bool),
+        ("isdisjoint", [o]) => set_binop(BinOp::BitAnd, recv, o)
+            .map(|both| Value::Bool(matches!(&both, Value::Set(s) if s.borrow().is_empty()))),
         ("copy", []) => match recv {
             Value::Set(items) => Ok(Value::set(items.borrow().clone())),
             _ => unreachable!("guarded by the matches! check above"),
@@ -7648,6 +7717,27 @@ fn container_method(recv: &mut Value, method: &str, args: Vec<Value>) -> Result<
         Value::Set(items) => {
             if let Some(res) = set_method_mut(items, method, &args) {
                 return res;
+            }
+            // The in-place forms: the operator, and the set takes the result.
+            let in_place = match method {
+                "update" => Some(BinOp::BitOr),
+                "intersection_update" => Some(BinOp::BitAnd),
+                "difference_update" => Some(BinOp::Sub),
+                "symmetric_difference_update" => Some(BinOp::BitXor),
+                _ => None,
+            };
+            if let (Some(op), [o]) = (in_place, args.as_slice()) {
+                let other = match o {
+                    Value::Set(_) => o.clone(),
+                    _ => make_set(o)?,
+                };
+                let result = set_binop(op, &Value::Set(items.clone()), &other)?;
+                let Value::Set(result) = result else {
+                    unreachable!("set_binop makes a set")
+                };
+                let result = result.borrow().clone();
+                *items.borrow_mut() = result;
+                return Ok(Value::None);
             }
             // Non-mutating methods need the value; clone the set and dispatch.
             let recv = Value::Set(items.clone());

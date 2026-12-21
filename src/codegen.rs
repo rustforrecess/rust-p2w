@@ -2762,20 +2762,25 @@ fn runtime_helpers(uses_math: bool) -> Vec<Func> {
     });
 
     // $set_method: set.union/intersection/symmetric_difference/difference
-    // (modes 0/1/2/3 — like the operators but accepting any iterable) and
-    // issubset/issuperset (modes 4/5 -> bool). Non-set falls back to dispatch.
+    // (modes 0/1/2/3 — like the operators but accepting any iterable),
+    // issubset/issuperset/isdisjoint (modes 4/5/6 -> bool), and the in-place
+    // update/intersection_update/symmetric_difference_update/
+    // difference_update (modes 7..10: modes 0..3, with the set taking the
+    // result as `|=` does). The argument is anything a loop takes ($as_seq).
+    // Non-set falls back to dispatch.
     let mut b = Body::new();
     b.push("(if (i32.eqz (ref.test (ref $SET) (local.get $r))) (then (return (call $call_method (local.get $r) (local.get $name) (local.get $args)))))");
-    b.push("(if (i32.lt_s (local.get $mode) (i32.const 4)) (then (return (call $py_setop (local.get $r) (call $py_set (local.get $o)) (local.get $mode)))))");
+    b.push("(if (i32.lt_s (local.get $mode) (i32.const 4)) (then (return (call $py_setop (local.get $r) (call $py_set (call $as_seq (local.get $o))) (local.get $mode)))))");
+    b.push("(if (i32.ge_s (local.get $mode) (i32.const 7)) (then (drop (call $py_inplace (local.get $r) (call $py_setop (local.get $r) (call $py_set (call $as_seq (local.get $o))) (i32.sub (local.get $mode) (i32.const 7))))) (return (global.get $NONE))))");
     b.push("(local.set $rs (ref.cast (ref $SET) (local.get $r)))");
-    b.push("(local.set $os (ref.cast (ref $SET) (call $py_set (local.get $o))))");
+    b.push("(local.set $os (ref.cast (ref $SET) (call $py_set (call $as_seq (local.get $o)))))");
     // mode 5 = issuperset (swap roles); else issubset. Either way every element
-    // of $rs must then be in $os.
+    // of $rs must then be in $os; for isdisjoint, none may be.
     b.push("(if (i32.eq (local.get $mode) (i32.const 5)) (then (local.set $tmp (local.get $rs)) (local.set $rs (local.get $os)) (local.set $os (local.get $tmp))))");
     b.push("(local.set $n (struct.get $SET 0 (local.get $rs)))");
     b.push("(block $d (loop $l");
     b.push_in(1, "(br_if $d (i32.ge_s (local.get $i) (local.get $n)))");
-    b.push_in(1, "(if (i32.lt_s (call $set_find (local.get $os) (array.get $ITEMS (struct.get $SET 1 (local.get $rs)) (local.get $i))) (i32.const 0)) (then (return (global.get $FALSE))))");
+    b.push_in(1, "(if (i32.eq (i32.lt_s (call $set_find (local.get $os) (array.get $ITEMS (struct.get $SET 1 (local.get $rs)) (local.get $i))) (i32.const 0)) (i32.ne (local.get $mode) (i32.const 6))) (then (return (global.get $FALSE))))");
     b.push_in(
         1,
         "(local.set $i (i32.add (local.get $i) (i32.const 1))) (br $l)))",
@@ -2795,8 +2800,10 @@ fn runtime_helpers(uses_math: bool) -> Vec<Func> {
         body: b,
     });
 
-    // $dict_update: merge another dict's entries (overwriting).
+    // $dict_update: merge another dict's entries (overwriting). `update` on
+    // a set is $set_method's.
     let mut b = Body::new();
+    b.push("(if (ref.test (ref $SET) (local.get $r)) (then (return (call $set_method (local.get $r) (local.get $o) (i32.const 7) (local.get $name) (local.get $args)))))");
     b.push("(if (i32.eqz (ref.test (ref $DICT) (local.get $r))) (then (return (call $call_method (local.get $r) (local.get $name) (local.get $args)))))");
     b.push("(if (i32.eqz (ref.test (ref $DICT) (local.get $o)))");
     b.push_in(1, "(then (if (i32.or (i32.or (call $is_str (local.get $o)) (ref.test (ref $SET) (local.get $o))) (i32.or (ref.test (ref $LIST) (local.get $o)) (ref.test (ref $TUPLE) (local.get $o)))) (then (call $raise_update_pairs))) (call $raise_obj_not_iterable (local.get $o))))");
@@ -4950,7 +4957,34 @@ fn runtime_helpers(uses_math: bool) -> Vec<Func> {
         locals: vec![],
         body: b,
     });
+    // $set_cmp: `<` `<=` `>` `>=` (ops 2..5) on two sets: (proper) subset
+    // and superset. The superset forms are the subset ones with the sides
+    // swapped; the proper ones (even ops) also need the smaller set to be
+    // smaller.
     let mut b = Body::new();
+    b.push("(if (i32.ge_s (local.get $op) (i32.const 4)) (then (local.set $t (local.get $a)) (local.set $a (local.get $b)) (local.set $b (local.get $t))))");
+    b.push("(local.set $n (struct.get $SET 0 (local.get $a)))");
+    b.push("(if (i32.eqz (i32.and (local.get $op) (i32.const 1))) (then (if (i32.ge_s (local.get $n) (struct.get $SET 0 (local.get $b))) (then (return (i32.const 0))))))");
+    b.push("(block $d (loop $l");
+    b.push_in(1, "(br_if $d (i32.ge_s (local.get $i) (local.get $n)))");
+    b.push_in(1, "(if (i32.lt_s (call $set_find (local.get $b) (array.get $ITEMS (struct.get $SET 1 (local.get $a)) (local.get $i))) (i32.const 0)) (then (return (i32.const 0))))");
+    b.push_in(
+        1,
+        "(local.set $i (i32.add (local.get $i) (i32.const 1))) (br $l)))",
+    );
+    b.push("(i32.const 1)");
+    fs.push(Func {
+        signature: "(func $set_cmp (param $a (ref null $SET)) (param $b (ref null $SET)) (param $op i32) (result i32)".into(),
+        locals: vec![
+            "(local $t (ref null $SET))".into(),
+            "(local $n i32)".into(),
+            "(local $i i32)".into(),
+        ],
+        body: b,
+    });
+    let mut b = Body::new();
+    b.push("(if (i32.and (i32.ge_s (local.get $op) (i32.const 2)) (i32.and (ref.test (ref $SET) (local.get $a)) (ref.test (ref $SET) (local.get $b))))");
+    b.push_in(1, "(then (return (call $set_cmp (ref.cast (ref $SET) (local.get $a)) (ref.cast (ref $SET) (local.get $b)) (local.get $op)))))");
     for (k, (_, _, plain)) in cmp_ops.iter().enumerate() {
         b.push(format!(
             "(if (i32.eq (local.get $op) (i32.const {k})) (then (return {plain})))"
@@ -9013,6 +9047,31 @@ impl Gen {
 
     /// Build an `$LIST` from argument expressions (the method-call args
     /// container; same shape as a list literal).
+    /// A built-in method's arguments, each evaluated once: every argument as
+    /// its own expression, and the list of them that the helper hands on
+    /// when the receiver turns out to be an instance with a method of that
+    /// name. The list is built first, into a scratch local; the arguments
+    /// are read back out of it. (The first argument's expression is the one
+    /// that builds the list, so it must come before the others and before
+    /// the list where they are used: every helper takes them in that order.)
+    fn args_once(&mut self, cx: &mut FuncCx, args: &[Expr]) -> Result<(Vec<String>, String)> {
+        let list = self.list_of(cx, args)?;
+        if args.is_empty() {
+            return Ok((Vec::new(), list));
+        }
+        let tmp = cx.scratch_local("(ref null $LIST)");
+        let item = |from: String, i: usize| {
+            format!("(array.get $ITEMS (struct.get $LIST 1 {from}) (i32.const {i}))")
+        };
+        let once = (0..args.len())
+            .map(|i| match i {
+                0 => item(format!("(local.tee ${tmp} {list})"), 0),
+                _ => item(format!("(local.get ${tmp})"), i),
+            })
+            .collect();
+        Ok((once, format!("(local.get ${tmp})")))
+    }
+
     fn list_of(&mut self, cx: &mut FuncCx, args: &[Expr]) -> Result<String> {
         let mut items = String::new();
         for a in args {
@@ -10267,8 +10326,8 @@ impl Gen {
                     }
                     "strip" | "lstrip" | "rstrip" if args.len() == 1 => {
                         let r = self.value_expr(cx, recv)?;
-                        let chars = self.value_expr(cx, &args[0])?;
-                        let argl = self.list_of(cx, args)?;
+                        let (once, argl) = self.args_once(cx, args)?;
+                        let chars = once[0].clone();
                         let mode = match method.as_str() {
                             "lstrip" => 1,
                             "rstrip" => 2,
@@ -10281,12 +10340,12 @@ impl Gen {
                     }
                     "ljust" | "rjust" | "center" if (1..=2).contains(&args.len()) => {
                         let r = self.value_expr(cx, recv)?;
-                        let w = self.value_expr(cx, &args[0])?;
+                        let (once, argl) = self.args_once(cx, args)?;
+                        let w = once[0].clone();
                         let fill = match args.get(1) {
-                            Some(f) => self.value_expr(cx, f)?,
+                            Some(_) => once[1].clone(),
                             None => "(global.get $NONE)".to_string(),
                         };
-                        let argl = self.list_of(cx, args)?;
                         let kind = match method.as_str() {
                             "ljust" => 0,
                             "rjust" => 1,
@@ -10312,8 +10371,8 @@ impl Gen {
                     }
                     "zfill" if args.len() == 1 => {
                         let r = self.value_expr(cx, recv)?;
-                        let w = self.value_expr(cx, &args[0])?;
-                        let argl = self.list_of(cx, args)?;
+                        let (once, argl) = self.args_once(cx, args)?;
+                        let w = once[0].clone();
                         return Ok(format!(
                             "(call $str_zfill {r} {w} {} {argl})",
                             str_lit(method)
@@ -10321,12 +10380,12 @@ impl Gen {
                     }
                     "split" if args.len() <= 1 => {
                         let r = self.value_expr(cx, recv)?;
+                        let (once, argl) = self.args_once(cx, args)?;
                         let sep = if args.len() == 1 {
-                            self.value_expr(cx, &args[0])?
+                            once[0].clone()
                         } else {
                             "(global.get $NONE)".to_string()
                         };
-                        let argl = self.list_of(cx, args)?;
                         return Ok(format!(
                             "(call $str_split {r} {sep} {} {argl})",
                             str_lit(method)
@@ -10334,8 +10393,8 @@ impl Gen {
                     }
                     "join" if args.len() == 1 => {
                         let r = self.value_expr(cx, recv)?;
-                        let it = format!("(call $as_seq {})", self.value_expr(cx, &args[0])?);
-                        let argl = self.list_of(cx, args)?;
+                        let (once, argl) = self.args_once(cx, args)?;
+                        let it = format!("(call $as_seq {})", once[0].clone());
                         return Ok(format!(
                             "(call $str_join {r} {it} {} {argl})",
                             str_lit(method)
@@ -10345,8 +10404,8 @@ impl Gen {
                     // substring (str); index: element/substring with ValueError.
                     "count" | "find" | "index" if args.len() == 1 => {
                         let r = self.value_expr(cx, recv)?;
-                        let sub = self.value_expr(cx, &args[0])?;
-                        let argl = self.list_of(cx, args)?;
+                        let (once, argl) = self.args_once(cx, args)?;
+                        let sub = once[0].clone();
                         let helper = match method.as_str() {
                             "count" => "$py_count",
                             "find" => "$str_find",
@@ -10370,8 +10429,8 @@ impl Gen {
                     }
                     "extend" if args.len() == 1 => {
                         let r = self.value_expr(cx, recv)?;
-                        let it = self.value_expr(cx, &args[0])?;
-                        let argl = self.list_of(cx, args)?;
+                        let (once, argl) = self.args_once(cx, args)?;
+                        let it = once[0].clone();
                         return Ok(format!(
                             "(call $list_extend {r} {it} {} {argl})",
                             str_lit(method)
@@ -10379,9 +10438,9 @@ impl Gen {
                     }
                     "insert" if args.len() == 2 => {
                         let r = self.value_expr(cx, recv)?;
-                        let iv = self.value_expr(cx, &args[0])?;
-                        let x = self.value_expr(cx, &args[1])?;
-                        let argl = self.list_of(cx, args)?;
+                        let (once, argl) = self.args_once(cx, args)?;
+                        let iv = once[0].clone();
+                        let x = once[1].clone();
                         return Ok(format!(
                             "(call $list_insert {r} {iv} {x} {} {argl})",
                             str_lit(method)
@@ -10394,18 +10453,26 @@ impl Gen {
                     | "symmetric_difference"
                     | "issubset"
                     | "issuperset"
+                    | "isdisjoint"
+                    | "intersection_update"
+                    | "symmetric_difference_update"
+                    | "difference_update"
                         if args.len() == 1 =>
                     {
                         let r = self.value_expr(cx, recv)?;
-                        let o = self.value_expr(cx, &args[0])?;
-                        let argl = self.list_of(cx, args)?;
+                        let (once, argl) = self.args_once(cx, args)?;
+                        let o = once[0].clone();
                         let mode = match method.as_str() {
                             "union" => 0,
                             "intersection" => 1,
                             "symmetric_difference" => 2,
                             "difference" => 3,
                             "issubset" => 4,
-                            _ => 5,
+                            "issuperset" => 5,
+                            "isdisjoint" => 6,
+                            "intersection_update" => 8,
+                            "symmetric_difference_update" => 9,
+                            _ => 10,
                         };
                         return Ok(format!(
                             "(call $set_method {r} {o} (i32.const {mode}) {} {argl})",
@@ -10415,8 +10482,8 @@ impl Gen {
                     // dict methods.
                     "update" if args.len() == 1 => {
                         let r = self.value_expr(cx, recv)?;
-                        let o = self.value_expr(cx, &args[0])?;
-                        let argl = self.list_of(cx, args)?;
+                        let (once, argl) = self.args_once(cx, args)?;
+                        let o = once[0].clone();
                         return Ok(format!(
                             "(call $dict_update {r} {o} {} {argl})",
                             str_lit(method)
@@ -10429,13 +10496,13 @@ impl Gen {
                     }
                     "setdefault" if (1..=2).contains(&args.len()) => {
                         let r = self.value_expr(cx, recv)?;
-                        let key = self.value_expr(cx, &args[0])?;
+                        let (once, argl) = self.args_once(cx, args)?;
+                        let key = once[0].clone();
                         let default = if args.len() == 2 {
-                            self.value_expr(cx, &args[1])?
+                            once[1].clone()
                         } else {
                             "(global.get $NONE)".to_string()
                         };
-                        let argl = self.list_of(cx, args)?;
                         return Ok(format!(
                             "(call $dict_setdefault {r} {key} {default} {} {argl})",
                             str_lit(method)
@@ -10444,8 +10511,8 @@ impl Gen {
                     // set methods: add / discard / remove.
                     "add" | "discard" | "remove" if args.len() == 1 => {
                         let r = self.value_expr(cx, recv)?;
-                        let v = self.value_expr(cx, &args[0])?;
-                        let argl = self.list_of(cx, args)?;
+                        let (once, argl) = self.args_once(cx, args)?;
+                        let v = once[0].clone();
                         let helper = match method.as_str() {
                             "add" => "$set_add",
                             "discard" => "$set_discard",
@@ -10468,9 +10535,9 @@ impl Gen {
                     }
                     "replace" if args.len() == 2 => {
                         let r = self.value_expr(cx, recv)?;
-                        let old = self.value_expr(cx, &args[0])?;
-                        let new = self.value_expr(cx, &args[1])?;
-                        let argl = self.list_of(cx, args)?;
+                        let (once, argl) = self.args_once(cx, args)?;
+                        let old = once[0].clone();
+                        let new = once[1].clone();
                         return Ok(format!(
                             "(call $str_replace {r} {old} {new} {} {argl})",
                             str_lit(method)
@@ -10478,8 +10545,8 @@ impl Gen {
                     }
                     "startswith" | "endswith" if args.len() == 1 => {
                         let r = self.value_expr(cx, recv)?;
-                        let p = self.value_expr(cx, &args[0])?;
-                        let argl = self.list_of(cx, args)?;
+                        let (once, argl) = self.args_once(cx, args)?;
+                        let p = once[0].clone();
                         let helper = if method == "startswith" {
                             "$str_starts"
                         } else {
@@ -10493,13 +10560,13 @@ impl Gen {
                     // dict.get(key[, default]) — never raises.
                     "get" if (1..=2).contains(&args.len()) => {
                         let r = self.value_expr(cx, recv)?;
-                        let key = self.value_expr(cx, &args[0])?;
+                        let (once, argl) = self.args_once(cx, args)?;
+                        let key = once[0].clone();
                         let default = if args.len() == 2 {
-                            self.value_expr(cx, &args[1])?
+                            once[1].clone()
                         } else {
                             "(global.get $NONE)".to_string()
                         };
-                        let argl = self.list_of(cx, args)?;
                         return Ok(format!(
                             "(call $dict_get_default {r} {key} {default} {} {argl})",
                             str_lit(method)
@@ -10508,17 +10575,17 @@ impl Gen {
                     // dict.pop(key[, default]) and list.pop([index]).
                     "pop" if args.len() <= 2 => {
                         let r = self.value_expr(cx, recv)?;
+                        let (once, argl) = self.args_once(cx, args)?;
                         let arg = if !args.is_empty() {
-                            self.value_expr(cx, &args[0])?
+                            once[0].clone()
                         } else {
                             "(global.get $NONE)".to_string()
                         };
                         let default = if args.len() == 2 {
-                            self.value_expr(cx, &args[1])?
+                            once[1].clone()
                         } else {
                             "(global.get $NONE)".to_string()
                         };
-                        let argl = self.list_of(cx, args)?;
                         return Ok(format!(
                             "(call $py_pop {r} {arg} {default} (i32.const {}) {} {argl})",
                             args.len(),

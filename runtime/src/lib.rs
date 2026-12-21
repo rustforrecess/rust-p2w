@@ -2203,6 +2203,10 @@ fn try_lt(a: Value, b: Value) -> R<Value> {
     if is_obj(a) || is_obj(b) {
         return call_obj_op(OP_LT, a, b);
     }
+    if both_sets(a, b) {
+        let (x, y) = (a as usize, b as usize);
+        return Ok(make_bool(set_subset(x, y)? && coll_len(x) < coll_len(y)));
+    }
     if both_strs(a, b) {
         return Ok(make_bool(str_lt(a, b)));
     }
@@ -2216,6 +2220,10 @@ pub extern "C" fn p2w_le(a: Value, b: Value) -> Value {
 fn try_le(a: Value, b: Value) -> R<Value> {
     if is_obj(a) || is_obj(b) {
         return call_obj_op(OP_LE, a, b);
+    }
+    if both_sets(a, b) {
+        let (x, y) = (a as usize, b as usize);
+        return Ok(make_bool(set_subset(x, y)?));
     }
     if both_strs(a, b) {
         return Ok(make_bool(!str_lt(b, a)));
@@ -2231,6 +2239,10 @@ fn try_gt(a: Value, b: Value) -> R<Value> {
     if is_obj(a) || is_obj(b) {
         return call_obj_op(OP_GT, a, b);
     }
+    if both_sets(a, b) {
+        let (x, y) = (a as usize, b as usize);
+        return Ok(make_bool(set_subset(y, x)? && coll_len(y) < coll_len(x)));
+    }
     if both_strs(a, b) {
         return Ok(make_bool(str_lt(b, a)));
     }
@@ -2244,6 +2256,10 @@ pub extern "C" fn p2w_ge(a: Value, b: Value) -> Value {
 fn try_ge(a: Value, b: Value) -> R<Value> {
     if is_obj(a) || is_obj(b) {
         return call_obj_op(OP_GE, a, b);
+    }
+    if both_sets(a, b) {
+        let (x, y) = (a as usize, b as usize);
+        return Ok(make_bool(set_subset(y, x)?));
     }
     if both_strs(a, b) {
         return Ok(make_bool(!str_lt(a, b)));
@@ -4148,7 +4164,8 @@ fn as_set(v: Value) -> R<Value> {
         return Ok(v);
     }
     let v = Held(v);
-    try_set_of(v.0)
+    let items = Held(try_as_seq(v.0)?); // an iterator's or instance's items
+    try_set_of(items.0)
 }
 
 fn set_remove(o: usize, v: Value) -> R<bool> {
@@ -4895,6 +4912,31 @@ unsafe fn try_method1(recv: Value, name: *const u8, name_len: i32, a: Value) -> 
             let a = Held(as_set(held.give())?);
             let r = f(o, a.0 as usize)?;
             return Ok(r);
+        }
+        // The in-place forms: the same operation, and the set takes the
+        // result's contents, as `|=` does.
+        let op: Option<fn(usize, usize) -> R<Value>> =
+            if unsafe { name_eq(name, name_len, b"update") } {
+                Some(set_union)
+            } else if unsafe { name_eq(name, name_len, b"intersection_update") } {
+                Some(set_intersect)
+            } else if unsafe { name_eq(name, name_len, b"difference_update") } {
+                Some(set_difference)
+            } else if unsafe { name_eq(name, name_len, b"symmetric_difference_update") } {
+                Some(set_symdiff)
+            } else {
+                None
+            };
+        if let Some(f) = op {
+            let a = Held(as_set(held.give())?);
+            let r = f(o, a.0 as usize)?;
+            p2w_release(p2w_inplace(recv, r));
+            return Ok(V_NONE);
+        }
+        if unsafe { name_eq(name, name_len, b"isdisjoint") } {
+            let a = Held(as_set(held.give())?);
+            let common = Held(set_intersect(o, a.0 as usize)?);
+            return Ok(make_bool(coll_len(common.0 as usize) == 0));
         }
         if unsafe { name_eq(name, name_len, b"issubset") } {
             let a = Held(as_set(held.give())?);
