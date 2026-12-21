@@ -1910,6 +1910,26 @@ fn compare(op: BinOp, l: &Value, r: &Value) -> Result<Value, String> {
             _ => unreachable!(),
         }));
     }
+    // Two lists or two tuples, item by item: the first pair that isn't
+    // equal decides, by the same operator; if one runs out, the lengths do.
+    let items = match (l, r) {
+        (Value::List(x), Value::List(y)) => Some((x.borrow().clone(), y.borrow().clone())),
+        (Value::Tuple(x), Value::Tuple(y)) => Some((x.clone(), y.clone())),
+        _ => None,
+    };
+    if let Some((x, y)) = items {
+        if let Some((p, q)) = x.iter().zip(&y).find(|(p, q)| !py_eq(p, q)) {
+            return compare(op, p, q);
+        }
+        let (na, nb) = (x.len(), y.len());
+        return Ok(Value::Bool(match op {
+            BinOp::Lt => na < nb,
+            BinOp::Le => na <= nb,
+            BinOp::Gt => na > nb,
+            BinOp::Ge => na >= nb,
+            _ => unreachable!(),
+        }));
+    }
     let ord = match (l, r) {
         (Value::Str(x), Value::Str(y)) => x.cmp(y),
         _ => {

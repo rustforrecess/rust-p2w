@@ -2233,6 +2233,9 @@ fn try_lt(a: Value, b: Value) -> R<Value> {
     if is_obj(a) || is_obj(b) {
         return call_obj_op(OP_LT, a, b);
     }
+    if same_seq(a, b) {
+        return Ok(make_bool(seq_cmp(a, b, 2)?));
+    }
     if both_sets(a, b) {
         let (x, y) = (a as usize, b as usize);
         return Ok(make_bool(set_subset(x, y)? && coll_len(x) < coll_len(y)));
@@ -2250,6 +2253,9 @@ pub extern "C" fn p2w_le(a: Value, b: Value) -> Value {
 fn try_le(a: Value, b: Value) -> R<Value> {
     if is_obj(a) || is_obj(b) {
         return call_obj_op(OP_LE, a, b);
+    }
+    if same_seq(a, b) {
+        return Ok(make_bool(seq_cmp(a, b, 3)?));
     }
     if both_sets(a, b) {
         let (x, y) = (a as usize, b as usize);
@@ -2269,6 +2275,9 @@ fn try_gt(a: Value, b: Value) -> R<Value> {
     if is_obj(a) || is_obj(b) {
         return call_obj_op(OP_GT, a, b);
     }
+    if same_seq(a, b) {
+        return Ok(make_bool(seq_cmp(a, b, 4)?));
+    }
     if both_sets(a, b) {
         let (x, y) = (a as usize, b as usize);
         return Ok(make_bool(set_subset(y, x)? && coll_len(y) < coll_len(x)));
@@ -2286,6 +2295,9 @@ pub extern "C" fn p2w_ge(a: Value, b: Value) -> Value {
 fn try_ge(a: Value, b: Value) -> R<Value> {
     if is_obj(a) || is_obj(b) {
         return call_obj_op(OP_GE, a, b);
+    }
+    if same_seq(a, b) {
+        return Ok(make_bool(seq_cmp(a, b, 5)?));
     }
     if both_sets(a, b) {
         let (x, y) = (a as usize, b as usize);
@@ -3797,6 +3809,40 @@ fn sum_end(total: f64, lost: f64) -> f64 {
     }
 }
 
+/// Two lists, or two tuples: `<` `<=` `>` `>=` order them item by item.
+fn same_seq(a: Value, b: Value) -> bool {
+    demote(a);
+    demote(b); // packed -> list (see demote)
+    is_heap(a) && is_heap(b) && obj_tag(a) == obj_tag(b) && matches!(obj_tag(a), T_LIST | T_TUPLE)
+}
+
+/// `a OP b` for two lists or two tuples, `op` 2 `<`, 3 `<=`, 4 `>`, 5 `>=`:
+/// the first pair of items that isn't equal decides, by the same operator
+/// (so it may be an instance's own, or fail as that operator does); if one
+/// runs out first, the lengths decide. BORROWS both.
+fn seq_cmp(a: Value, b: Value, op: i32) -> R<bool> {
+    let (oa, ob) = (a as usize, b as usize);
+    let (na, nb) = (coll_len(oa), coll_len(ob));
+    for i in 0..na.min(nb) {
+        let (x, y) = (list_get(oa, i), list_get(ob, i));
+        if !value_eq(x, y)? {
+            let answer = Held(match op {
+                2 => try_lt(x, y)?,
+                3 => try_le(x, y)?,
+                4 => try_gt(x, y)?,
+                _ => try_ge(x, y)?,
+            });
+            return Ok(p2w_truthy(answer.0));
+        }
+    }
+    Ok(match op {
+        2 => na < nb,
+        3 => na <= nb,
+        4 => na > nb,
+        _ => na >= nb,
+    })
+}
+
 fn both_strs(a: Value, b: Value) -> bool {
     is_heap(a) && obj_tag(a) == T_STR && is_heap(b) && obj_tag(b) == T_STR
 }
@@ -3806,6 +3852,9 @@ fn both_strs(a: Value, b: Value) -> bool {
 fn value_lt(a: Value, b: Value) -> R<bool> {
     if both_strs(a, b) {
         return Ok(str_lt(a, b));
+    }
+    if same_seq(a, b) {
+        return seq_cmp(a, b, 2);
     }
     Ok(match (fnum(a), fnum(b)) {
         (Some(x), Some(y)) => x < y,

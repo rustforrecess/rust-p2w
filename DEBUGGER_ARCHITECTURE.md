@@ -170,6 +170,9 @@ under the same `DebugAdapter`.
    asked for their hash again. Debugger-only narrowing: a frozenset that
    holds such instances, itself used as a key or member, is matched by the
    identity of its instances (the compiled backends call `__eq__`).
+   Likewise two lists or tuples ordered with `<`: the item that decides is
+   compared as a number or text, so an instance's own `__lt__` inside a
+   list is not called there (the compiled backends call it).
    Remaining niceties: writing globals from a function
    (`global`), and calling user functions inside a watch expression.
 2. Native LLVM backend — ✅ **exists** (textual-IR emitter + `no_std` RC

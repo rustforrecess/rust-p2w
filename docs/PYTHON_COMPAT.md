@@ -48,6 +48,12 @@ Differences:
   key CPython would have skipped because the hashes differ: an `__eq__` that
   only works on its own class (`other.number`) fails when the same dict also
   holds a different kind of key.
+- **Lists and tuples are ordered item by item**, as in CPython: `<` `<=` `>`
+  `>=` between two lists or two tuples, and so `sorted`, `.sort()`, `min` and
+  `max` over them (a list of `(score, name)` pairs sorts by score, then
+  name). The first pair of items that isn't equal decides; a tie-break
+  between things that can't be ordered is a TypeError, in our wording. A
+  list against a tuple is a TypeError too.
 - **Sets and frozensets have Python's set theory.** The operators need a
   set on both sides, as in CPython: `|` `&` `-` `^` and their in-place forms,
   `==` `!=`, and `<` `<=` `>` `>=` for (proper) subset and superset. The

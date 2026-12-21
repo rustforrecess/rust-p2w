@@ -1,0 +1,19 @@
+True False True True
+True False True False True
+True True True True
+True True True
+True True True
+[(1, 'dock'), (2, 'yard'), (3, 'bay'), (3, 'ramp')]
+[(3, 'ramp'), (3, 'bay'), (2, 'yard'), (1, 'dock')]
+(1, 'dock') (3, 'ramp')
+[[], [1], [1, 5], [1, 5, 0], [2, 1]]
+[[], [1], [1, 5], [1, 5, 0], [2, 1]] [] [2, 1]
+[[2, 1], [1, 5, 0], [1, 5], [1], []]
+[(1, [9]), (2, [0]), (2, [1])]
+[('dock', 1), ('bay', 4), ('ramp', 4)]
+True True True
+TypeError
+TypeError
+TypeError
+TypeError
+False

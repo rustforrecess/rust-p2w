@@ -5049,7 +5049,47 @@ fn runtime_helpers(uses_math: bool) -> Vec<Func> {
         ],
         body: b,
     });
+    // $seq_cmp: `<` `<=` `>` `>=` (ops 2..5) on two lists or two tuples,
+    // item by item as CPython does: the first pair that isn't equal decides,
+    // by the same operator ($cmp_cond, so it may be an instance's own); if
+    // one runs out first, the lengths decide.
     let mut b = Body::new();
+    b.push("(local.set $na (call $py_len (local.get $a)))");
+    b.push("(local.set $nb (call $py_len (local.get $b)))");
+    b.push("(block $d (loop $l");
+    b.push_in(1, "(br_if $d (i32.or (i32.ge_s (local.get $i) (local.get $na)) (i32.ge_s (local.get $i) (local.get $nb))))");
+    b.push_in(
+        1,
+        "(local.set $x (call $py_index (local.get $a) (local.get $i)))",
+    );
+    b.push_in(
+        1,
+        "(local.set $y (call $py_index (local.get $b) (local.get $i)))",
+    );
+    b.push_in(1, "(if (i32.eqz (call $item_eq (local.get $x) (local.get $y))) (then (return (call $cmp_cond (local.get $x) (local.get $y) (local.get $op)))))");
+    b.push_in(
+        1,
+        "(local.set $i (i32.add (local.get $i) (i32.const 1))) (br $l)))",
+    );
+    b.push("(if (i32.eq (local.get $op) (i32.const 2)) (then (return (i32.lt_s (local.get $na) (local.get $nb)))))");
+    b.push("(if (i32.eq (local.get $op) (i32.const 3)) (then (return (i32.le_s (local.get $na) (local.get $nb)))))");
+    b.push("(if (i32.eq (local.get $op) (i32.const 4)) (then (return (i32.gt_s (local.get $na) (local.get $nb)))))");
+    b.push("(i32.ge_s (local.get $na) (local.get $nb))");
+    fs.push(Func {
+        signature: "(func $seq_cmp (param $a (ref null any)) (param $b (ref null any)) (param $op i32) (result i32)".into(),
+        locals: vec![
+            "(local $na i32)".into(),
+            "(local $nb i32)".into(),
+            "(local $i i32)".into(),
+            "(local $x (ref null any))".into(),
+            "(local $y (ref null any))".into(),
+        ],
+        body: b,
+    });
+    let mut b = Body::new();
+    b.push(format!(
+        "(if (i32.and (i32.ge_s (local.get $op) (i32.const 2)) {SAME_SEQ}) (then (return (call $seq_cmp (local.get $a) (local.get $b) (local.get $op)))))"
+    ));
     b.push("(if (i32.and (i32.ge_s (local.get $op) (i32.const 2)) (i32.and (ref.test (ref $SET) (local.get $a)) (ref.test (ref $SET) (local.get $b))))");
     b.push_in(1, "(then (return (call $set_cmp (ref.cast (ref $SET) (local.get $a)) (ref.cast (ref $SET) (local.get $b)) (local.get $op)))))");
     for (k, (_, _, plain)) in cmp_ops.iter().enumerate() {
@@ -5543,9 +5583,12 @@ fn runtime_helpers(uses_math: bool) -> Vec<Func> {
         body: b,
     });
 
-    // $sort_lt: `a < b` for sorting — lexicographic for two strings, numeric
-    // otherwise.
+    // $sort_lt: `a < b` for sorting — lexicographic for two strings, item by
+    // item for two lists or two tuples ($seq_cmp), numeric otherwise.
     let mut b = Body::new();
+    b.push(format!(
+        "(if {SAME_SEQ} (then (return (call $seq_cmp (local.get $a) (local.get $b) (i32.const 2)))))"
+    ));
     b.push("(if (i32.and (call $is_str (local.get $a)) (call $is_str (local.get $b)))");
     b.push_in(
         1,
@@ -12036,6 +12079,9 @@ thread_local! {
 /// A string literal as a VALUE: interned to an imported JS-string global
 /// (the quote-module mechanism — the import NAME is the literal), read back
 /// internalized so it lives in the (ref null any) universal value.
+/// Are `$a` and `$b` two lists, or two tuples?
+const SAME_SEQ: &str = "(i32.or (i32.and (ref.test (ref $LIST) (local.get $a)) (ref.test (ref $LIST) (local.get $b))) (i32.and (ref.test (ref $TUPLE) (local.get $a)) (ref.test (ref $TUPLE) (local.get $b))))";
+
 /// The first thing a helper that would change a set does: a frozenset has
 /// no such method, which the ordinary dispatch reports as CPython does.
 const FROZEN_HAS_NO_SUCH_METHOD: &str = "(if (call $is_frozen (local.get $r)) (then (return (call $call_method (local.get $r) (local.get $name) (local.get $args)))))";
