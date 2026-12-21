@@ -177,7 +177,8 @@ fn effect(name: &str, ret: &str, n: usize, program: &Program) -> Effect {
         "int" | "float" | "bool" | "none" | "str" | "list_new" | "dict_new" | "set_new"
         | "tuple_new" | "iarray_new" | "farray_new" | "obj_new" | "random" | "not"
         | "range_list" => (&[], true, Never),
-        "freeze" => (&[0], true, Never),
+        // Take a fresh list or set and give the same object back, frozen.
+        "freeze" | "frozenset" => (&[0], true, Never),
         // Answer a question, or do something that can't fail. `slot_peek`'s
         // value is borrowed from the object, and its 0 means "not set".
         "try_enter" | "try_leave" | "error_class" | "error_clear" | "error_save" | "error_drop"
