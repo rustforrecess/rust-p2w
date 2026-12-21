@@ -100,7 +100,7 @@ The kinds are resolved at compile time (a built-in type, a class the program def
 | `isinstance(Wheel(), (int, Tag, Part))` | value | `True` |
 | `isinstance(3, Part)` | value | `False` |
 | `xs: list[int] = [1, 2]; isinstance(xs, list)` | value | `True` |
-| `isinstance(3, Robot)` | compile error | `line 1: isinstance(..., Robot): `Robot` isn't a kind of value. Use a class you wrote, or one of int, float, str, bool, list, tuple, set, dict` |
+| `isinstance(3, Robot)` | compile error | `line 1: isinstance(..., Robot): `Robot` isn't a kind of value. Use a class you wrote, or one of int, float, str, bool, list, tuple, set, dict, frozenset` |
 
 ## float() through __float__
 

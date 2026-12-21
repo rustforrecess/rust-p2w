@@ -202,6 +202,7 @@ declare i32 @p2w_method_not_value(i32)
 ; sets + set/bitwise operators + membership
 declare i32 @p2w_set_new()
 declare i32 @p2w_set_of(i32)
+declare i32 @p2w_frozenset(i32)
 declare i32 @p2w_tuple_new()
 declare i32 @p2w_list_of(i32)
 declare i32 @p2w_tuple_of(i32)
@@ -4127,7 +4128,8 @@ impl<'a> FuncEmitter<'a> {
                     return Ok((r, Repr::Boxed));
                 }
                 // set() / set(iterable). `{1, 2}` desugars to set([1, 2]).
-                if builtin && name == "set" {
+                // frozenset(...) is the same set, then frozen.
+                if builtin && (name == "set" || name == "frozenset") {
                     let r = match args.len() {
                         0 => self.call_value("call i32 @p2w_set_new()"),
                         1 => {
@@ -4137,6 +4139,11 @@ impl<'a> FuncEmitter<'a> {
                             r
                         }
                         _ => return nope("set() with more than one argument"),
+                    };
+                    let r = if name == "frozenset" {
+                        self.call_value(&format!("call i32 @p2w_frozenset(i32 {r})"))
+                    } else {
+                        r
                     };
                     return Ok((r, Repr::Boxed));
                 }

@@ -9,6 +9,8 @@ True
 a proper subset
 not a subset
 [set(), {2, 4}]
+empty is false
+False True True 1
 True False True
 True False True
 False

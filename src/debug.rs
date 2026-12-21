@@ -27,6 +27,21 @@ use std::rc::Rc;
 use crate::ast::{BinOp, Expr, ExprKind, Stmt, StmtKind, UnOp};
 use crate::error::CompileError;
 
+/// A set's items, and whether it is a frozenset: the same thing to read,
+/// with nothing that changes it.
+#[derive(Debug)]
+pub struct SetCell {
+    items: std::cell::RefCell<Vec<Value>>,
+    frozen: bool,
+}
+
+impl std::ops::Deref for SetCell {
+    type Target = std::cell::RefCell<Vec<Value>>;
+    fn deref(&self) -> &Self::Target {
+        &self.items
+    }
+}
+
 /// A runtime value in the debugger's own little interpreter. Distinct from the
 /// compiler's WASM representation — this one only needs to be inspectable and to
 /// print like Python.
@@ -49,8 +64,9 @@ pub enum Value {
     Tuple(Vec<Value>),
     /// Insertion-ordered unique elements (matches the compiled backends; sets are
     /// conceptually unordered, so equality below ignores order). `Rc`-shared
-    /// for the same reference-type reason as `List`.
-    Set(Rc<std::cell::RefCell<Vec<Value>>>),
+    /// for the same reference-type reason as `List`. A frozenset is one of
+    /// these with its cell marked frozen.
+    Set(Rc<SetCell>),
     /// Insertion-ordered key/value pairs, like Python dicts. `Rc`-shared for
     /// the same reference-type reason as `List`.
     Dict(Rc<std::cell::RefCell<Vec<(Value, Value)>>>),
@@ -176,7 +192,20 @@ impl Value {
         Value::List(Rc::new(std::cell::RefCell::new(v)))
     }
     fn set(v: Vec<Value>) -> Value {
-        Value::Set(Rc::new(std::cell::RefCell::new(v)))
+        Value::set_like(v, false)
+    }
+    fn frozenset(v: Vec<Value>) -> Value {
+        Value::set_like(v, true)
+    }
+    /// A set (`frozen` false) or a frozenset of these items.
+    fn set_like(v: Vec<Value>, frozen: bool) -> Value {
+        Value::Set(Rc::new(SetCell {
+            items: std::cell::RefCell::new(v),
+            frozen,
+        }))
+    }
+    fn is_frozen(&self) -> bool {
+        matches!(self, Value::Set(s) if s.frozen)
     }
     fn dict(v: Vec<(Value, Value)>) -> Value {
         Value::Dict(Rc::new(std::cell::RefCell::new(v)))
@@ -247,7 +276,9 @@ impl Value {
                 }
             }
             // Empty set prints `set()` (Python) — `{}` is an empty dict.
-            Value::Set(v) if v.borrow().is_empty() => "set()".to_string(),
+            Value::Set(v) if v.borrow().is_empty() => {
+                if v.frozen { "frozenset()" } else { "set()" }.to_string()
+            }
             Value::Set(v) => {
                 // Canonical *sorted* display when elements are homogeneously
                 // orderable; mixed-type sets fall back to insertion order. Display
@@ -258,7 +289,11 @@ impl Value {
                     .iter()
                     .map(|x| x.py_repr_with(obj))
                     .collect();
-                format!("{{{}}}", items.join(", "))
+                if v.frozen {
+                    format!("frozenset({{{}}})", items.join(", "))
+                } else {
+                    format!("{{{}}}", items.join(", "))
+                }
             }
             Value::Dict(d) => {
                 let items: Vec<String> = d
@@ -361,7 +396,10 @@ fn py_eq(a: &Value, b: &Value) -> bool {
 fn deep_clone(v: &Value) -> Value {
     match v {
         Value::List(items) => Value::list(items.borrow().iter().map(deep_clone).collect()),
-        Value::Set(items) => Value::set(items.borrow().iter().map(deep_clone).collect()),
+        Value::Set(items) => Value::set_like(
+            items.borrow().iter().map(deep_clone).collect(),
+            items.frozen,
+        ),
         Value::Dict(pairs) => Value::dict(
             pairs
                 .borrow()
@@ -1357,7 +1395,8 @@ impl Stepper {
         match (name, vals.as_slice()) {
             ("len", [v]) => match v {
                 Value::Str(s) => Ok(Value::Int(s.chars().count() as i64)),
-                Value::List(l) | Value::Set(l) => Ok(Value::Int(l.borrow().len() as i64)),
+                Value::List(l) => Ok(Value::Int(l.borrow().len() as i64)),
+                Value::Set(l) => Ok(Value::Int(l.borrow().len() as i64)),
                 Value::Tuple(l) => Ok(Value::Int(l.len() as i64)),
                 Value::Dict(d) => Ok(Value::Int(d.borrow().len() as i64)),
                 _ => Err(fill_msg(
@@ -1392,6 +1431,8 @@ impl Stepper {
             ("bool", [v]) => Ok(Value::Bool(v.truthy())),
             ("set", []) => Ok(Value::set(Vec::new())),
             ("set", [v]) => make_set(v),
+            ("frozenset", []) => Ok(Value::frozenset(Vec::new())),
+            ("frozenset", [v]) => make_set(v).map(|s| frozen(&s)),
             ("list", []) => Ok(Value::list(Vec::new())),
             ("list", [v]) => Ok(Value::list(to_elements(v)?)),
             ("tuple", []) => Ok(Value::Tuple(Vec::new())),
@@ -1961,7 +2002,14 @@ fn add(l: &Value, r: &Value) -> Result<Value, String> {
 fn in_place(op: BinOp, l: &Value, r: &Value) -> Result<Value, String> {
     let out = apply_bin(op.base(), l, r)?;
     match (l, &out) {
-        (Value::List(x), Value::List(y)) | (Value::Set(x), Value::Set(y)) => {
+        (Value::List(x), Value::List(y)) => {
+            let items = y.borrow().clone();
+            *x.borrow_mut() = items;
+            Ok(l.clone())
+        }
+        // (A frozenset never changes: `fs |= x` is a new one, and only the
+        // name it is assigned to sees it.)
+        (Value::Set(x), Value::Set(y)) if !x.frozen => {
             let items = y.borrow().clone();
             *x.borrow_mut() = items;
             Ok(l.clone())
@@ -2203,6 +2251,7 @@ fn type_name(v: &Value) -> &'static str {
         Value::Str(_) => "str",
         Value::List(_) => "list",
         Value::Tuple(_) => "tuple",
+        Value::Set(s) if s.frozen => "frozenset",
         Value::Set(_) => "set",
         Value::Dict(_) => "dict",
         Value::None => "NoneType",
@@ -3990,14 +4039,15 @@ impl Vm {
                                     .collect::<Vec<_>>();
                                 Value::dict(out.into_iter().zip(values).collect())
                             }
-                            _ => {
+                            whole => {
+                                let frozen = whole.is_frozen();
                                 let mut keys: Vec<Value> = Vec::new();
                                 for k in out {
                                     if !keys.iter().any(|y| py_eq(y, &k)) {
                                         keys.push(k);
                                     }
                                 }
-                                Value::set(keys)
+                                Value::set_like(keys, frozen)
                             }
                         };
                         ops[at] = whole;
@@ -4147,9 +4197,9 @@ impl Vm {
             }
             Task::Call(name, argc) => {
                 if !keys_ready
-                    && name == "set"
+                    && (name == "set" || name == "frozenset")
                     && argc == 1
-                    && !self.funcs.contains_key("set")
+                    && !self.funcs.contains_key(&name)
                     && let Some(arg) = self.top().operands.last().cloned()
                     && !matches!(arg, Value::Object(_))
                     && let Ok(items) = to_elements(&arg)
@@ -5437,7 +5487,8 @@ impl Vm {
         // A builtin that walks an iterable, handed an instance: its __iter__
         // runs as a frame, then the call is made again with the items.
         let walks: &[usize] = match name {
-            "list" | "tuple" | "set" | "sum" | "sorted" | "any" | "all" | "enumerate" => &[0],
+            "list" | "tuple" | "set" | "frozenset" | "sum" | "sorted" | "any" | "all"
+            | "enumerate" => &[0],
             "min" | "max" if args.len() == 1 => &[0],
             "zip" => &[0, 1],
             _ => &[],
@@ -6314,6 +6365,9 @@ fn cpython_has_method(v: &Value, method: &str) -> bool {
         }
         Value::List(_) => "append clear copy count extend index insert pop remove reverse sort",
         Value::Dict(_) => "clear copy fromkeys get items keys pop popitem setdefault update values",
+        Value::Set(s) if s.frozen => {
+            "copy difference intersection isdisjoint issubset issuperset symmetric_difference union"
+        }
         Value::Set(_) => {
             "add clear copy difference difference_update discard intersection intersection_update isdisjoint issubset issuperset pop remove symmetric_difference symmetric_difference_update union update"
         }
@@ -6333,6 +6387,7 @@ fn cpython_has_method(v: &Value, method: &str) -> bool {
 /// set, or a tuple holding one. Mirrors the compiled backends' `$must_hash`.
 fn must_hash(v: &Value) -> Result<(), String> {
     match v {
+        Value::Set(s) if s.frozen => Ok(()),
         Value::List(_) | Value::Dict(_) | Value::Set(_) => Err(fill_msg(
             &crate::messages::TYPE_UNHASHABLE,
             &[("type", &type_label(v))],
@@ -6371,7 +6426,8 @@ fn must_hash_in_set(v: &Value) -> Result<(), String> {
 fn to_elements(v: &Value) -> Result<Vec<Value>, String> {
     match v {
         Value::Iter(it) => Ok(it.borrow_mut().rest()),
-        Value::List(x) | Value::Set(x) => Ok(x.borrow().clone()),
+        Value::List(x) => Ok(x.borrow().clone()),
+        Value::Set(x) => Ok(x.borrow().clone()),
         Value::Tuple(x) => Ok(x.clone()),
         Value::Str(s) => Ok(s.chars().map(|c| Value::Str(c.to_string())).collect()),
         Value::Dict(d) => Ok(d.borrow().iter().map(|(k, _)| k.clone()).collect()),
@@ -6978,6 +7034,14 @@ fn make_set(v: &Value) -> Result<Value, String> {
     Ok(Value::set(out))
 }
 
+/// A frozenset with a set's items.
+fn frozen(set: &Value) -> Value {
+    match set {
+        Value::Set(items) => Value::frozenset(items.borrow().clone()),
+        other => other.clone(),
+    }
+}
+
 /// A set-theory operation on two sets: `|` union, `&` intersection, `^`
 /// symmetric difference, `-` difference. Insertion-order preserving.
 fn set_binop(op: BinOp, l: &Value, r: &Value) -> Result<Value, String> {
@@ -7007,7 +7071,8 @@ fn set_binop(op: BinOp, l: &Value, r: &Value) -> Result<Value, String> {
             .collect(),
         _ => unreachable!("non-set-op passed to set_binop"),
     };
-    Ok(Value::set(res))
+    // The result is the kind on the left: a frozenset gives a frozenset.
+    Ok(Value::set_like(res, l.is_frozen()))
 }
 
 /// `&`/`|`/`^`: a set operation when both sides are sets, else integer bitwise
@@ -7372,7 +7437,7 @@ fn str_method_val(s: &str, method: &str, args: &[Value]) -> Option<Result<Value,
 /// Mutating set methods on the set's elements (the receiver is a set variable).
 /// Returns `None` if `method` isn't a mutating set method.
 fn set_method_mut(
-    items: &Rc<std::cell::RefCell<Vec<Value>>>,
+    items: &std::cell::RefCell<Vec<Value>>,
     method: &str,
     args: &[Value],
 ) -> Option<Result<Value, String>> {
@@ -7447,7 +7512,7 @@ fn set_method_val(recv: &Value, method: &str, args: &[Value]) -> Option<Result<V
         ("isdisjoint", [o]) => set_binop(BinOp::BitAnd, recv, o)
             .map(|both| Value::Bool(matches!(&both, Value::Set(s) if s.borrow().is_empty()))),
         ("copy", []) => match recv {
-            Value::Set(items) => Ok(Value::set(items.borrow().clone())),
+            Value::Set(items) => Ok(Value::set_like(items.borrow().clone(), items.frozen)),
             _ => unreachable!("guarded by the matches! check above"),
         },
         _ => return None,
@@ -7534,7 +7599,8 @@ fn value_is_builtin(v: &Value, b: &str) -> bool {
         "str" => matches!(v, Value::Str(_)),
         "list" => matches!(v, Value::List(_)),
         "tuple" => matches!(v, Value::Tuple(_)),
-        "set" => matches!(v, Value::Set(_)),
+        "set" => matches!(v, Value::Set(s) if !s.frozen),
+        "frozenset" => v.is_frozen(),
         "dict" => matches!(v, Value::Dict(_)),
         _ => false,
     }
@@ -7545,7 +7611,8 @@ fn call_builtin(name: &str, args: &[Value]) -> Result<Value, String> {
     match (name, args) {
         ("len", [v]) => match v {
             Value::Str(s) => Ok(Value::Int(s.chars().count() as i64)),
-            Value::List(l) | Value::Set(l) => Ok(Value::Int(l.borrow().len() as i64)),
+            Value::List(l) => Ok(Value::Int(l.borrow().len() as i64)),
+            Value::Set(l) => Ok(Value::Int(l.borrow().len() as i64)),
             Value::Tuple(l) => Ok(Value::Int(l.len() as i64)),
             Value::Dict(d) => Ok(Value::Int(d.borrow().len() as i64)),
             _ => Err(fill_msg(
@@ -7580,6 +7647,8 @@ fn call_builtin(name: &str, args: &[Value]) -> Result<Value, String> {
         ("bool", [v]) => Ok(Value::Bool(v.truthy())),
         ("set", []) => Ok(Value::set(Vec::new())),
         ("set", [v]) => make_set(v),
+        ("frozenset", []) => Ok(Value::frozenset(Vec::new())),
+        ("frozenset", [v]) => make_set(v).map(|s| frozen(&s)),
         ("list", []) => Ok(Value::list(Vec::new())),
         ("list", [v]) => Ok(Value::list(to_elements(v)?)),
         ("tuple", []) => Ok(Value::Tuple(Vec::new())),

@@ -48,7 +48,7 @@ Differences:
   key CPython would have skipped because the hashes differ: an `__eq__` that
   only works on its own class (`other.number`) fails when the same dict also
   holds a different kind of key.
-- **Sets have Python's set theory, and no `frozenset`.** The operators need a
+- **Sets and frozensets have Python's set theory.** The operators need a
   set on both sides, as in CPython: `|` `&` `-` `^` and their in-place forms,
   `==` `!=`, and `<` `<=` `>` `>=` for (proper) subset and superset. The
   methods take anything a loop takes (a list, tuple, range, string, dict,
@@ -59,8 +59,13 @@ Differences:
   `.symmetric_difference_update()`. Each takes one argument: where CPython
   also allows several (`a.union(b, c)`), write `a | b | c` or chain the
   calls. `.add()`, `.remove()`,
-  `.discard()`, `.pop()`, `.clear()`, `.copy()` work too. With no
-  `frozenset` a set cannot be a member of a set.
+  `.discard()`, `.pop()`, `.clear()`, `.copy()` work too. A `frozenset`
+  is the same thing with nothing that changes it, so it can be a member of
+  a set or a key of a dict (sets of sets); a set operation gives the kind
+  on its left, and `fs |= x` rebinds the name to a new frozenset. Display
+  order is ours (sorted when the members can be ordered), not CPython's
+  hash order, which matters most for a set of frozensets: print `sorted`
+  or `len` of it.
 
 ## Integers
 

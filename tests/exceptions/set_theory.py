@@ -20,6 +20,11 @@ if not evens <= odds:
     print("not a subset")
 print(sorted([s for s in [evens, small, empty] if s <= small], key=len))
 
+# an empty set is false, any other is true
+if not empty and small:
+    print("empty is false")
+print(bool(empty), bool(small), not empty, len([s for s in [empty, small, set()] if s]))
+
 # disjoint
 print(evens.isdisjoint(odds), evens.isdisjoint(small), empty.isdisjoint(empty))
 print(evens.isdisjoint([1, 3]), evens.isdisjoint((8, 9)), evens.isdisjoint("ab"))

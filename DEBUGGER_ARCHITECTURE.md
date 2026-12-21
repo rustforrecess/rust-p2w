@@ -167,7 +167,10 @@ under the same `DebugAdapter`.
    same way before the operation runs: `|`, `&`, `-`, `^` and their
    in-place forms, `==` and `!=`, the set methods (`union`, `issubset`,
    ...) and `dict.update`; keys that come out of a set or dict are not
-   asked for their hash again. Remaining niceties: writing globals from a function
+   asked for their hash again. Debugger-only narrowing: a frozenset that
+   holds such instances, itself used as a key or member, is matched by the
+   identity of its instances (the compiled backends call `__eq__`).
+   Remaining niceties: writing globals from a function
    (`global`), and calling user functions inside a watch expression.
 2. Native LLVM backend — ✅ **exists** (textual-IR emitter + `no_std` RC
    runtime with the Perceus-style reuse tier; cross-compiles/links for RP2350

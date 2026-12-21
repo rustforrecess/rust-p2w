@@ -132,7 +132,7 @@ fn lint_ty(e: &Expr) -> Option<LintTy> {
             "str" | "input" | "chr" => Some(LintTy::Text),
             "list" | "sorted" => Some(LintTy::List),
             "dict" => Some(LintTy::Dict),
-            "set" => Some(LintTy::Set),
+            "set" | "frozenset" => Some(LintTy::Set),
             "tuple" => Some(LintTy::Tuple),
             _ => None,
         },
@@ -2011,7 +2011,7 @@ fn literal_type_name(e: &Expr) -> Option<&'static str> {
         ExprKind::Dict(_) | ExprKind::DictComp { .. } => Some("dict"),
         ExprKind::Tuple(_) => Some("tuple"),
         ExprKind::SetComp { .. } => Some("set"),
-        ExprKind::Call(name, _) if name == "set" => Some("set"),
+        ExprKind::Call(name, _) if name == "set" || name == "frozenset" => Some("set"),
         _ => None,
     }
 }

@@ -1013,7 +1013,7 @@ impl Checker {
             "range" => Ty::Dyn,
             "abs" | "round" | "sum" | "min" | "max" => Ty::Dyn,
             "sorted" | "list" => Ty::List(Box::new(Ty::Dyn)),
-            "set" => Ty::Set,
+            "set" | "frozenset" => Ty::Set,
             "tuple" => Ty::Tuple,
             "dict" => Ty::Dict,
             "print" => Ty::NoneT,

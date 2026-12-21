@@ -476,6 +476,7 @@ pub extern "C" fn p2w_inplace(a: Value, r: Value) -> Value {
     if a != r
         && is_heap(a)
         && is_heap(r)
+        && !is_frozen(a)
         && matches!(obj_tag(a), T_LIST | T_SET | T_DICT)
         && obj_tag(a) == obj_tag(r)
     {
@@ -889,7 +890,36 @@ fn is_heap(v: Value) -> bool {
 }
 
 fn obj_tag(v: Value) -> u32 {
-    rd(v as usize)
+    rd(v as usize) & TAG_KIND
+}
+
+/// The tag word's low byte says what kind of object this is.
+const TAG_KIND: u32 = 0xff;
+/// Set in a set's tag word: a frozenset. It reads as a set everywhere
+/// (`obj_tag` is still T_SET); what would change a set asks `is_frozen`.
+const TAG_FROZEN: u32 = 0x100;
+
+fn is_frozen(v: Value) -> bool {
+    is_heap(v) && rd(v as usize) == (T_SET | TAG_FROZEN)
+}
+
+/// Make the fresh set `set` a frozenset. Takes it and gives it back.
+#[unsafe(no_mangle)]
+pub extern "C" fn p2w_frozenset(set: Value) -> Value {
+    if is_heap(set) && obj_tag(set) == T_SET {
+        wr(set as usize, T_SET | TAG_FROZEN);
+    }
+    set
+}
+
+/// A new empty set of the kind `like` is: the result of a set operation
+/// is a frozenset when its left side is one.
+fn set_like(like: usize) -> Value {
+    let r = coll_new(T_SET);
+    if is_frozen(like as Value) {
+        wr(r as usize, T_SET | TAG_FROZEN);
+    }
+    r
 }
 
 fn str_len(v: Value) -> usize {
@@ -2381,8 +2411,8 @@ pub extern "C" fn p2w_truthy(v: Value) -> bool {
     if is_float(v) {
         return as_f64(v) != 0.0; // 0.0 and -0.0 are falsy
     }
-    if is_heap(v) && matches!(obj_tag(v), T_STR | T_LIST | T_DICT | T_TUPLE) {
-        return coll_len(v as usize) != 0; // empty string/list/dict/tuple is falsy
+    if is_heap(v) && matches!(obj_tag(v), T_STR | T_LIST | T_DICT | T_TUPLE | T_SET) {
+        return coll_len(v as usize) != 0; // empty string/list/dict/tuple/set is falsy
     }
     v != V_NONE // None is falsy; other heap values are truthy
 }
@@ -2443,7 +2473,7 @@ fn free_object(o: usize) {
     // A container owns one reference to each child, so releasing it releases the
     // children (ownership model: insert transfers the value's ref in; free
     // releases it). This is the cascading free the RTOS note wants to bound.
-    match rd(o) {
+    match rd(o) & TAG_KIND {
         T_LIST | T_SET | T_TUPLE => {
             for i in 0..coll_len(o) {
                 p2w_release(list_get(o, i));
@@ -2634,7 +2664,7 @@ fn must_hash(v: Value, finding_in_set: bool) -> R<()> {
         T_OBJECT => {
             let _hash = Held(call_obj_op(OP_HASH, v, V_NONE)?);
         }
-        T_SET if finding_in_set => {}
+        T_SET if finding_in_set || is_frozen(v) => {}
         T_LIST | T_DICT | T_SET | T_IARRAY | T_FARRAY => {
             return Err(raise_type(&messages::TYPE_UNHASHABLE, type_label(v)));
         }
@@ -3211,8 +3241,9 @@ fn slot_of(obj: Value, attr_id: i32) -> R<i32> {
 
 /// `isinstance(v, <built-in type>)`, 1 or 0. `kind` is the 1-based position in
 /// the compiler's `builtins::ISINSTANCE_BUILTINS`: 1 int, 2 float, 3 str,
-/// 4 bool, 5 list, 6 tuple, 7 set, 8 dict. As in CPython, a bool is an int,
-/// and a typed list (packed int/float array) is a list.
+/// 4 bool, 5 list, 6 tuple, 7 set, 8 dict, 9 frozenset. As in CPython, a bool
+/// is an int, a typed list (packed int/float array) is a list, and a
+/// frozenset is not a set.
 #[unsafe(no_mangle)]
 pub extern "C" fn p2w_isinstance_builtin(v: Value, kind: i32) -> i32 {
     let is_bool = v == V_TRUE || v == V_FALSE;
@@ -3224,8 +3255,9 @@ pub extern "C" fn p2w_isinstance_builtin(v: Value, kind: i32) -> i32 {
         4 => is_bool,
         5 => matches!(tag, T_LIST | T_IARRAY | T_FARRAY),
         6 => tag == T_TUPLE,
-        7 => tag == T_SET,
+        7 => tag == T_SET && !is_frozen(v),
         8 => tag == T_DICT,
+        9 => is_frozen(v),
         _ => false,
     };
     yes as i32
@@ -4096,7 +4128,7 @@ fn try_notin(value: Value, container: Value) -> R<Value> {
 
 /// New set of the elements common to both (intersection, `a & b`).
 fn set_intersect(a: usize, b: usize) -> R<Value> {
-    let r = Held(coll_new(T_SET));
+    let r = Held(set_like(a));
     for i in 0..coll_len(a) {
         let e = list_get(a, i);
         if coll_contains(b, e)? {
@@ -4108,7 +4140,7 @@ fn set_intersect(a: usize, b: usize) -> R<Value> {
 
 /// New set of all elements from either (union, `a | b`).
 fn set_union(a: usize, b: usize) -> R<Value> {
-    let r = Held(coll_new(T_SET));
+    let r = Held(set_like(a));
     for i in 0..coll_len(a) {
         list_push(r.0 as usize, owned(list_get(a, i)));
     }
@@ -4123,7 +4155,7 @@ fn set_union(a: usize, b: usize) -> R<Value> {
 
 /// New set of elements in exactly one (symmetric difference, `a ^ b`).
 fn set_symdiff(a: usize, b: usize) -> R<Value> {
-    let r = Held(coll_new(T_SET));
+    let r = Held(set_like(a));
     for i in 0..coll_len(a) {
         let e = list_get(a, i);
         if !coll_contains(b, e)? {
@@ -4141,7 +4173,7 @@ fn set_symdiff(a: usize, b: usize) -> R<Value> {
 
 /// New set of elements in `a` but not `b` (difference, `a - b`).
 fn set_difference(a: usize, b: usize) -> R<Value> {
-    let r = Held(coll_new(T_SET));
+    let r = Held(set_like(a));
     for i in 0..coll_len(a) {
         let e = list_get(a, i);
         if !coll_contains(b, e)? {
@@ -4617,6 +4649,15 @@ unsafe fn try_method0(recv: Value, name: *const u8, name_len: i32) -> R<Value> {
             return Ok(dict_view_impl(recv, 2));
         }
     }
+    if is_frozen(recv) {
+        if unsafe { name_eq(name, name_len, b"copy") } {
+            p2w_retain(recv); // it can't change, so it is its own copy
+            return Ok(recv);
+        }
+        if unsafe { name_eq(name, name_len, b"clear") || name_eq(name, name_len, b"pop") } {
+            return Ok(unsafe { try_no_such_method(recv, name, name_len)? });
+        }
+    }
     if is_heap(recv) && obj_tag(recv) == T_SET {
         let o = recv as usize;
         if unsafe { name_eq(name, name_len, b"clear") } {
@@ -4877,6 +4918,21 @@ unsafe fn try_method1(recv: Value, name: *const u8, name_len: i32, a: Value) -> 
     }
     // Set methods. The argument `a` is transferred to us; `add` stores it (or
     // releases a duplicate), the rest read it and release it before returning.
+    if is_frozen(recv) {
+        for m in [
+            &b"add"[..],
+            b"discard",
+            b"remove",
+            b"update",
+            b"intersection_update",
+            b"difference_update",
+            b"symmetric_difference_update",
+        ] {
+            if unsafe { name_eq(name, name_len, m) } {
+                return Ok(unsafe { try_no_such_method(recv, name, name_len)? });
+            }
+        }
+    }
     if is_heap(recv) && obj_tag(recv) == T_SET {
         let o = recv as usize;
         if unsafe { name_eq(name, name_len, b"add") } {
@@ -5119,9 +5175,14 @@ fn write_value(v: Value, out: &mut impl FnMut(u8)) -> R<()> {
             // no_std + zero-allocation (set elements are unique, so a
             // strictly-greater-than-last scan visits each exactly once).
             let n = coll_len(o);
+            // A frozenset shows as `frozenset({...})`, or `frozenset()`.
+            let frozen = is_frozen(v);
+            if frozen {
+                write_bytes(b"frozenset(", out);
+            }
             if n == 0 {
                 // `{}` is an empty dict; CPython shows an empty set as set().
-                write_bytes(b"set()", out);
+                write_bytes(if frozen { &b")"[..] } else { b"set()" }, out);
                 return Ok(());
             }
             out(b'{');
@@ -5177,6 +5238,9 @@ fn write_value(v: Value, out: &mut impl FnMut(u8)) -> R<()> {
                 }
             }
             out(b'}');
+            if frozen {
+                out(b')');
+            }
         }
         T_IARRAY => {
             // A packed int array prints like a list; elements are raw ints.
@@ -6416,6 +6480,7 @@ fn type_label(v: Value) -> &'static str {
         T_FLOAT => "float",
         T_LIST | T_IARRAY | T_FARRAY => "list",
         T_DICT => "dict",
+        T_SET if is_frozen(v) => "frozenset",
         T_SET => "set",
         T_TUPLE => "tuple",
         T_ITER => iter_type_name(v),

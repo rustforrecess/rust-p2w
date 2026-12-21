@@ -287,7 +287,8 @@ impl Counter {
             ExprKind::Call(name, args) => {
                 match name.as_str() {
                     "print" | "input" | "read_temperature" => self.bump("io"),
-                    "set" => self.bump("set"), // set literals desugar to set([...])
+                    // (set literals desugar to set([...]))
+                    "set" | "frozenset" => self.bump("set"),
                     _ => {}
                 }
                 if Some(name) == self.cur_def.as_ref() {

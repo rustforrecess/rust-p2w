@@ -422,7 +422,10 @@ pub fn lower_enums(program: &mut Vec<Stmt>) -> Result<(), CompileError> {
             }
         }
         if let ExprKind::Call(f, args) = &mut e.kind
-            && matches!(f.as_str(), "len" | "list" | "tuple" | "set" | "sorted")
+            && matches!(
+                f.as_str(),
+                "len" | "list" | "tuple" | "set" | "frozenset" | "sorted"
+            )
             && args.len() == 1
             && let ExprKind::Name(n) = &args[0].kind
             && enums.contains(n)

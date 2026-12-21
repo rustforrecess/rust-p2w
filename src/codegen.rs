@@ -1068,6 +1068,7 @@ fn raise_helpers(uses_try: bool) -> Vec<Func> {
         ("(call $is_str (local.get $r))", "str"),
         ("(ref.test (ref $LIST) (local.get $r))", "list"),
         ("(ref.test (ref $TUPLE) (local.get $r))", "tuple"),
+        ("(call $is_frozen (local.get $r))", "frozenset"),
         ("(ref.test (ref $SET) (local.get $r))", "set"),
         ("(ref.test (ref $DICT) (local.get $r))", "dict"),
         ("(ref.test (ref $NONE_T) (local.get $r))", "NoneType"),
@@ -2490,6 +2491,7 @@ fn runtime_helpers(uses_math: bool) -> Vec<Func> {
         "(local.set $i (i32.add (local.get $i) (i32.const 1))) (br $l)))",
     );
     b.push_in(2, "(return)))");
+    b.push("(if (call $is_frozen (local.get $v)) (then (return)))");
     b.push(
         "(if (i32.and (local.get $finding) (ref.test (ref $SET) (local.get $v))) (then (return)))",
     );
@@ -2565,6 +2567,25 @@ fn runtime_helpers(uses_math: bool) -> Vec<Func> {
     fs.push(Func {
         signature: "(func $set_remove_at (param $s (ref null $SET)) (param $idx i32)".into(),
         locals: vec!["(local $n i32)".into()],
+        body: b,
+    });
+
+    // A frozenset is a $SET whose third field is 1: everything that reads a
+    // set reads it, and what would change one asks $is_frozen first.
+    let mut b = Body::new();
+    b.push("(if (result i32) (ref.test (ref $SET) (local.get $x)) (then (struct.get_u $SET 2 (ref.cast (ref $SET) (local.get $x)))) (else (i32.const 0)))");
+    fs.push(Func {
+        signature: "(func $is_frozen (param $x (ref null any)) (result i32)".into(),
+        locals: vec![],
+        body: b,
+    });
+    // $freeze: `frozenset(it)`, from the fresh set $py_set made of it.
+    let mut b = Body::new();
+    b.push("(struct.set $SET 2 (ref.cast (ref $SET) (local.get $s)) (i32.const 1))");
+    b.push("(local.get $s)");
+    fs.push(Func {
+        signature: "(func $freeze (param $s (ref null any)) (result (ref null any))".into(),
+        locals: vec![],
         body: b,
     });
 
@@ -2749,6 +2770,8 @@ fn runtime_helpers(uses_math: bool) -> Vec<Func> {
         "(local.set $i (i32.add (local.get $i) (i32.const 1))) (br $xl2)))",
     );
     b.push("))");
+    // The result is the kind on the left: a frozenset gives a frozenset.
+    b.push("(struct.set $SET 2 (local.get $out) (struct.get_u $SET 2 (local.get $sa)))");
     b.push("(local.get $out)");
     fs.push(Func {
         signature:
@@ -2775,6 +2798,7 @@ fn runtime_helpers(uses_math: bool) -> Vec<Func> {
     let mut b = Body::new();
     b.push("(if (i32.eqz (ref.test (ref $SET) (local.get $r))) (then (return (call $call_method (local.get $r) (local.get $name) (local.get $args)))))");
     b.push("(if (i32.lt_s (local.get $mode) (i32.const 4)) (then (return (call $py_setop (local.get $r) (call $py_set (call $as_seq (local.get $o))) (local.get $mode)))))");
+    b.push("(if (i32.and (i32.ge_s (local.get $mode) (i32.const 7)) (call $is_frozen (local.get $r))) (then (return (call $call_method (local.get $r) (local.get $name) (local.get $args)))))");
     b.push("(if (i32.ge_s (local.get $mode) (i32.const 7)) (then (drop (call $py_inplace (local.get $r) (call $py_setop (local.get $r) (call $py_set (call $as_seq (local.get $o))) (i32.sub (local.get $mode) (i32.const 7))))) (return (global.get $NONE))))");
     b.push("(local.set $rs (ref.cast (ref $SET) (local.get $r)))");
     b.push("(local.set $os (ref.cast (ref $SET) (call $py_set (call $as_seq (local.get $o)))))");
@@ -2885,6 +2909,7 @@ fn runtime_helpers(uses_math: bool) -> Vec<Func> {
 
     // $dict_clear: `clear()` on a dict, a list or a set: empty it in place.
     let mut b = Body::new();
+    b.push(FROZEN_HAS_NO_SUCH_METHOD);
     b.push("(if (ref.test (ref $LIST) (local.get $r)) (then (struct.set $LIST 0 (ref.cast (ref $LIST) (local.get $r)) (i32.const 0)) (return (global.get $NONE))))");
     b.push("(if (ref.test (ref $SET) (local.get $r)) (then (struct.set $SET 0 (ref.cast (ref $SET) (local.get $r)) (i32.const 0)) (return (global.get $NONE))))");
     b.push("(if (i32.eqz (ref.test (ref $DICT) (local.get $r))) (then (return (call $call_method (local.get $r) (local.get $name) (local.get $args)))))");
@@ -2964,6 +2989,14 @@ fn runtime_helpers(uses_math: bool) -> Vec<Func> {
     // $print_set: `{e1, e2}` (sorted display via $set_display_seq); empty -> `set()`.
     let mut b = Body::new();
     b.push("(local.set $n (struct.get $SET 0 (local.get $s)))");
+    // A frozenset shows as `frozenset({...})`, an empty one as `frozenset()`.
+    b.push("(local.set $fz (struct.get_u $SET 2 (local.get $s)))");
+    b.push("(if (local.get $fz) (then");
+    for c in "frozenset(".bytes() {
+        b.push_in(1, format!("(call $write_char (i32.const {c}))"));
+    }
+    b.push("))");
+    b.push("(if (i32.and (local.get $fz) (i32.eqz (local.get $n))) (then (call $write_char (i32.const 41)) (return)))");
     b.push("(if (i32.eqz (local.get $n))");
     b.push_in(1, "(then");
     for c in "set()".bytes() {
@@ -2985,9 +3018,11 @@ fn runtime_helpers(uses_math: bool) -> Vec<Func> {
     b.push_in(2, "(local.set $i (i32.add (local.get $i) (i32.const 1)))");
     b.push_in(2, "(br $next)))");
     b.push("(call $write_char (i32.const 125))"); // }
+    b.push("(if (local.get $fz) (then (call $write_char (i32.const 41))))");
     fs.push(Func {
         signature: "(func $print_set (param $s (ref null $SET))".into(),
         locals: vec![
+            "(local $fz i32)".into(),
             "(local $n i32)".into(),
             "(local $i i32)".into(),
             "(local $seq (ref null any))".into(),
@@ -3000,6 +3035,7 @@ fn runtime_helpers(uses_math: bool) -> Vec<Func> {
     // absent; discard is a no-op if absent.
     for (fname, mode) in [("$set_add", 0), ("$set_discard", 1), ("$set_remove", 2)] {
         let mut b = Body::new();
+        b.push(FROZEN_HAS_NO_SUCH_METHOD);
         if mode == 2 {
             // `xs.remove(x)` on a list: the first element equal to x (by
             // ==, so 2.0 finds a 2), else CPython's ValueError.
@@ -3750,6 +3786,10 @@ fn runtime_helpers(uses_math: bool) -> Vec<Func> {
         b.push(format!("(local.set $n (struct.get {ty} 0 (local.get $s)))"));
         if ty == "$SET" {
             b.push(format!(
+                "(if (i32.and (i32.eqz (local.get $n)) (struct.get_u $SET 2 (local.get $s))) (then (return {})))",
+                str_lit("frozenset()")
+            ));
+            b.push(format!(
                 "(if (i32.eqz (local.get $n)) (then (return {})))",
                 str_lit("set()")
             ));
@@ -3783,6 +3823,14 @@ fn runtime_helpers(uses_math: bool) -> Vec<Func> {
             b.push(format!(
                 "(if (i32.eq (local.get $n) (i32.const 1)) (then (local.set $res (call $py_add (local.get $res) {}))))",
                 str_lit(",")
+            ));
+        }
+        if ty == "$SET" {
+            b.push(format!(
+                "(if (struct.get_u $SET 2 (local.get $s)) (then (return (call $py_add (call $py_add (call $py_add {} (local.get $res)) {}) {}))))",
+                str_lit("frozenset("),
+                str_lit(close),
+                str_lit(")")
             ));
         }
         b.push(format!(
@@ -4639,6 +4687,7 @@ fn runtime_helpers(uses_math: bool) -> Vec<Func> {
     b.push_in(1, "(struct.set $LIST 0 (ref.cast (ref $LIST) (local.get $a)) (struct.get $LIST 0 (ref.cast (ref $LIST) (local.get $r))))");
     b.push_in(1, "(struct.set $LIST 1 (ref.cast (ref $LIST) (local.get $a)) (struct.get $LIST 1 (ref.cast (ref $LIST) (local.get $r))))");
     b.push_in(1, "(return (local.get $a))))");
+    b.push("(if (call $is_frozen (local.get $a)) (then (return (local.get $r))))");
     b.push("(if (i32.and (ref.test (ref $SET) (local.get $a)) (ref.test (ref $SET) (local.get $r))) (then");
     b.push_in(1, "(struct.set $SET 0 (ref.cast (ref $SET) (local.get $a)) (struct.get $SET 0 (ref.cast (ref $SET) (local.get $r))))");
     b.push_in(1, "(struct.set $SET 1 (ref.cast (ref $SET) (local.get $a)) (struct.get $SET 1 (ref.cast (ref $SET) (local.get $r))))");
@@ -6596,6 +6645,7 @@ fn runtime_helpers(uses_math: bool) -> Vec<Func> {
     b.push(
         "(if (ref.test (ref $LIST) (local.get $r)) (then (return (call $py_list (local.get $r)))))",
     );
+    b.push("(if (call $is_frozen (local.get $r)) (then (return (local.get $r))))");
     b.push(
         "(if (ref.test (ref $SET) (local.get $r)) (then (return (call $py_set (local.get $r)))))",
     );
@@ -6809,6 +6859,7 @@ fn runtime_helpers(uses_math: bool) -> Vec<Func> {
     b.push_in(2, "(return (local.get $val))))");
     // set.pop(): our sets keep insertion order, so the last element goes —
     // the same one the native runtime and the Stepper take.
+    b.push(FROZEN_HAS_NO_SUCH_METHOD);
     b.push("(if (i32.and (ref.test (ref $SET) (local.get $r)) (i32.eqz (local.get $nargs)))");
     b.push_in(1, "(then");
     b.push_in(2, "(local.set $ss (ref.cast (ref $SET) (local.get $r)))");
@@ -10774,7 +10825,13 @@ impl Gen {
                                     IsKind::Builtin("str") => format!("(call $is_str {v})"),
                                     IsKind::Builtin("list") => rt("$LIST"),
                                     IsKind::Builtin("tuple") => rt("$TUPLE"),
-                                    IsKind::Builtin("set") => rt("$SET"),
+                                    IsKind::Builtin("set") => format!(
+                                        "(i32.and {} (i32.eqz (call $is_frozen {v})))",
+                                        rt("$SET")
+                                    ),
+                                    IsKind::Builtin("frozenset") => {
+                                        format!("(call $is_frozen {v})")
+                                    }
                                     IsKind::Builtin(_) => rt("$DICT"),
                                 }
                             };
@@ -10998,6 +11055,14 @@ impl Gen {
                                 "(ref.null eq)".to_string()
                             };
                             return Ok(format!("(call $py_set {it})"));
+                        }
+                        "frozenset" if args.len() <= 1 => {
+                            let it = if args.len() == 1 {
+                                format!("(call $as_seq {})", self.value_expr(cx, &args[0])?)
+                            } else {
+                                "(ref.null eq)".to_string()
+                            };
+                            return Ok(format!("(call $freeze (call $py_set {it}))"));
                         }
                         // list() / list(iterable) and tuple() / tuple(iterable):
                         // materialize any iterable via the same len+index walk.
@@ -11971,6 +12036,10 @@ thread_local! {
 /// A string literal as a VALUE: interned to an imported JS-string global
 /// (the quote-module mechanism — the import NAME is the literal), read back
 /// internalized so it lives in the (ref null any) universal value.
+/// The first thing a helper that would change a set does: a frozenset has
+/// no such method, which the ordinary dispatch reports as CPython does.
+const FROZEN_HAS_NO_SUCH_METHOD: &str = "(if (call $is_frozen (local.get $r)) (then (return (call $call_method (local.get $r) (local.get $name) (local.get $args)))))";
+
 fn str_lit(s: &str) -> String {
     let idx = STR_LITS.with(|t| {
         let mut t = t.borrow_mut();
