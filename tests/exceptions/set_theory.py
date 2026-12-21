@@ -76,24 +76,3 @@ def is_partition(parts, whole):
 
 print(is_partition([{1, 2}, {3}, {4, 5}], {1, 2, 3, 4, 5}))
 print(is_partition([{1, 2}, {2, 3}], {1, 2, 3}))
-
-# several sets (or any iterables) in one call
-north = {"dock", "ramp"}
-print(sorted(north.union({"bay"}, ["roof", "dock"], ("yard",))))
-print(sorted({1, 2, 3, 4}.intersection({2, 3, 4}, [3, 4, 9], range(4, 9))))
-print(sorted({1, 2, 3, 4}.difference({1}, [2], (9,))))
-print(sorted(north))
-north.update({"bay"}, ["roof"], "ab")
-print(sorted(north))
-north.intersection_update({"bay", "roof", "a", "b"}, ["bay", "a", "zzz"])
-print(sorted(north))
-north.difference_update(["a"], {"nothing"}, ("bay",))
-print(len(north), north)
-
-
-def order(label, value):
-    print("made", label)
-    return value
-
-
-print(sorted(order("first", {1}).union(order("second", [2]), order("third", (3,)))))

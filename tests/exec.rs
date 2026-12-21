@@ -438,6 +438,28 @@ fn assert_raises(src: &str, message_contains: &str) {
     );
 }
 
+/// CPython lets six set methods take several sets at once; here each takes
+/// one, and says what to write. An instance's own method of that name is
+/// still called with all its arguments.
+#[test]
+fn a_set_method_takes_one_argument() {
+    let says = "a set method takes one argument here";
+    for call in [
+        "a.union({2}, {3})",
+        "a.intersection({2}, {3})",
+        "a.difference({2}, {3})",
+        "a.update({2}, {3})",
+        "a.intersection_update({2}, {3})",
+        "a.difference_update({2}, {3}, {4})",
+    ] {
+        assert_raises(&format!("a = {{1}}\n{call}\n"), says);
+    }
+    assert_output(
+        "class Crew:\n    def union(self, a, b):\n        return a + b\n\n\nprint(Crew().union(2, 3))\n",
+        "5\n",
+    );
+}
+
 // --- pass: an explicit no-op statement ---
 
 /// `**` on an instance: __pow__, else the right operand's __rpow__

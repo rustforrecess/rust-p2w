@@ -25,14 +25,3 @@ None
 True True
 True
 False
-['bay', 'dock', 'ramp', 'roof', 'yard']
-[4]
-[3, 4]
-['dock', 'ramp']
-['a', 'b', 'bay', 'dock', 'ramp', 'roof']
-['a', 'bay']
-0 set()
-made first
-made second
-made third
-[1, 2, 3]

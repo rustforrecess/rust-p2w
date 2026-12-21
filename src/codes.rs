@@ -179,6 +179,7 @@ pub const CODES: &[Code] = &[
     c("type.operands", 160, Runtime, Python("TypeError")),
     c("type.file-text", 161, Runtime, Python("TypeError")),
     c("type.update-pairs", 162, Runtime, Refusal),
+    c("type.set-one-argument", 163, Runtime, Refusal),
     // --- type-checker codes (201-299) --------------------------------------
     c("type.str-plus-number", 201, TypeCheck, Python("TypeError")),
     c(

@@ -459,6 +459,12 @@ pub const TYPE_UPDATE_PAIRS: Msg = fatal(
     "TypeError: update() needs a dict here; a list of pairs isn't supported yet",
 );
 
+/// `a.union(b, c)`: CPython takes several sets at once.
+pub const TYPE_SET_ONE_ARGUMENT: Msg = fatal(
+    "type.set-one-argument",
+    "TypeError: a set method takes one argument here; call it once for each, or use | & - ^",
+);
+
 /// Every message above, in order: the registry (`codes.rs`) and its tests
 /// check each is registered with a stable number.
 pub const ALL: &[&Msg] = &[
@@ -524,4 +530,5 @@ pub const ALL: &[&Msg] = &[
     &TYPE_OPERANDS,
     &TYPE_FILE_TEXT,
     &TYPE_UPDATE_PAIRS,
+    &TYPE_SET_ONE_ARGUMENT,
 ];

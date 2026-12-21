@@ -87,6 +87,7 @@ The **layer** says how a diagnostic relates to CPython, which is what makes code
 | 160 | `type.operands` | `TypeError` (as CPython) | `TypeError: these two values can't be combined with this operator` |
 | 161 | `type.file-text` | `TypeError` (as CPython) | `TypeError: {what} must be text, not {type}` |
 | 162 | `type.update-pairs` | subset refusal (CPython accepts) | `TypeError: update() needs a dict here; a list of pairs isn't supported yet` |
+| 163 | `type.set-one-argument` | subset refusal (CPython accepts) | `TypeError: a set method takes one argument here; call it once for each, or use \| & - ^` |
 
 ## Type-checker codes (`src/check.rs`)
 

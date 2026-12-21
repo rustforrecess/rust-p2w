@@ -56,10 +56,9 @@ Differences:
   `.intersection()`, `.difference()`, `.symmetric_difference()`,
   `.issubset()`, `.issuperset()`, `.isdisjoint()`, and the in-place
   `.update()`, `.intersection_update()`, `.difference_update()`,
-  `.symmetric_difference_update()`. Those that CPython lets take several
-  arguments do (`a.union(b, c)`, `a.update(b, c)`, ...; `src/setargs.rs`),
-  except in a program where a class defines a method of the same name: there
-  the several-argument call is left for that class. `.add()`, `.remove()`,
+  `.symmetric_difference_update()`. Each takes one argument: where CPython
+  also allows several (`a.union(b, c)`), write `a | b | c` or chain the
+  calls. `.add()`, `.remove()`,
   `.discard()`, `.pop()`, `.clear()`, `.copy()` work too. With no
   `frozenset` a set cannot be a member of a set.
 

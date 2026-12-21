@@ -939,7 +939,6 @@ pub fn hoist_nested_functions(
     crate::modules::lower_properties(&mut program)?;
     crate::enums::lower_enums(&mut program)?;
     crate::hashing::lower_unhashable(&mut program);
-    crate::setargs::lower_many_set_arguments(&mut program);
     lower_every(&mut program)?;
     bind_math_constants(&mut program);
     check_global_decls(&program)?;

@@ -4973,6 +4973,21 @@ unsafe fn try_method2(recv: Value, name: *const u8, name_len: i32, a: Value, b: 
     demote(a);
     demote(b); // packed -> list (see demote)
     let (held_a, held_b) = (Held(a), Held(b)); // the arguments are ours
+    // The set methods CPython lets take several arguments take one here.
+    if is_heap(recv) && obj_tag(recv) == T_SET {
+        for m in [
+            &b"union"[..],
+            b"intersection",
+            b"difference",
+            b"update",
+            b"intersection_update",
+            b"difference_update",
+        ] {
+            if unsafe { name_eq(name, name_len, m) } {
+                return Err(raise(&messages::TYPE_SET_ONE_ARGUMENT));
+            }
+        }
+    }
     if is_heap(recv) && obj_tag(recv) == T_STR && unsafe { name_eq(name, name_len, b"replace") } {
         let r = str_replace(recv, a, b);
         return Ok(r);

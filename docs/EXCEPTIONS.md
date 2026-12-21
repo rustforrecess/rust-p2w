@@ -96,7 +96,7 @@ CPython's (measured).
 |---|---|---|
 | `Python` | yes, as the class in the table | CPython raises it too |
 | p2w only: `arith.int-overflow`, `iter.needs-exceptions`, `type.packed-element` | no | CPython runs these programs without an error |
-| subset refusal: `type.str-unsupported`, `type.method-as-value`, `type.pow-fractional`, `arith.pow-complex`, `type.update-pairs` | no | CPython runs these too |
+| subset refusal: `type.str-unsupported`, `type.method-as-value`, `type.pow-fractional`, `arith.pow-complex`, `type.update-pairs`, `type.set-one-argument` | no | CPython runs these too |
 | internal | no | a bug in p2w |
 | an address outside the program's allow-list | no | CPython has no allow-list, and trying again never helps (rule 32) |
 | out of memory, calls nested too deep, out of fuel, the Stop button | no | the program can't be relied on to continue |

@@ -229,6 +229,11 @@ const TABLE: &[Kid] = &[
         "Put the new items in a dict first, or set them one at a time, like `d[key] = value`.",
     ),
     kid(
+        &msg::TYPE_SET_ONE_ARGUMENT,
+        "A set method takes one set at a time here.",
+        "Join sets with the operators, like `a | b | c`, or call the method once for each.",
+    ),
+    kid(
         &msg::INPUT_END,
         "Your program asked for input, but there was nothing left to read.",
         "Give it one line of input for each input() it runs.",

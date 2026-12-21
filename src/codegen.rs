@@ -1257,6 +1257,10 @@ fn raise_helpers(uses_try: bool) -> Vec<Func> {
         ("$raise_pow_complex", &crate::messages::POW_COMPLEX),
         ("$raise_empty_sep", &crate::messages::VALUE_EMPTY_SEPARATOR),
         ("$raise_update_pairs", &crate::messages::TYPE_UPDATE_PAIRS),
+        (
+            "$raise_set_one_arg",
+            &crate::messages::TYPE_SET_ONE_ARGUMENT,
+        ),
         ("$raise_list_remove", &crate::messages::VALUE_LIST_REMOVE),
         ("$raise_pop_empty", &crate::messages::INDEX_POP_EMPTY),
         ("$raise_pop_range", &crate::messages::INDEX_POP_RANGE),
@@ -2797,6 +2801,20 @@ fn runtime_helpers(uses_math: bool) -> Vec<Func> {
             "(local $n i32)".into(),
             "(local $i i32)".into(),
         ],
+        body: b,
+    });
+
+    // $set_one_arg: a set method that CPython lets take several arguments,
+    // given several. A set takes one at a time here; an instance with a
+    // method of that name is called as usual.
+    let mut b = Body::new();
+    b.push("(if (ref.test (ref $SET) (local.get $r)) (then (call $raise_set_one_arg)))");
+    b.push("(call $call_method (local.get $r) (local.get $name) (local.get $args))");
+    fs.push(Func {
+        signature:
+            "(func $set_one_arg (param $r (ref null any)) (param $name (ref null any)) (param $args (ref null any)) (result (ref null any))"
+                .into(),
+        locals: vec![],
         body: b,
     });
 
@@ -10476,6 +10494,21 @@ impl Gen {
                         };
                         return Ok(format!(
                             "(call $set_method {r} {o} (i32.const {mode}) {} {argl})",
+                            str_lit(method)
+                        ));
+                    }
+                    "union"
+                    | "intersection"
+                    | "difference"
+                    | "update"
+                    | "intersection_update"
+                    | "difference_update"
+                        if args.len() >= 2 =>
+                    {
+                        let r = self.value_expr(cx, recv)?;
+                        let argl = self.list_of(cx, args)?;
+                        return Ok(format!(
+                            "(call $set_one_arg {r} {} {argl})",
                             str_lit(method)
                         ));
                     }

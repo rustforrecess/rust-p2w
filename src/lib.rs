@@ -57,7 +57,6 @@ mod parser;
 mod repr;
 mod reuse;
 mod roles;
-mod setargs;
 pub mod sim;
 mod throws;
 mod tries;

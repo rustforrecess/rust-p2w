@@ -7715,6 +7715,19 @@ fn container_method(recv: &mut Value, method: &str, args: Vec<Value>) -> Result<
             _ => Err(unsupported()),
         },
         Value::Set(items) => {
+            if args.len() > 1
+                && matches!(
+                    method,
+                    "union"
+                        | "intersection"
+                        | "difference"
+                        | "update"
+                        | "intersection_update"
+                        | "difference_update"
+                )
+            {
+                return Err(crate::messages::TYPE_SET_ONE_ARGUMENT.text.to_string());
+            }
             if let Some(res) = set_method_mut(items, method, &args) {
                 return res;
             }
@@ -9232,6 +9245,21 @@ mod tests {
         assert!(
             err.contains("'tuple' object does not support item assignment"),
             "{err}"
+        );
+    }
+
+    #[test]
+    fn a_set_method_takes_one_argument() {
+        let (_, status) = run_vm_to_end("a = {1}\na.update({2}, {3})\n");
+        let Status::Error { message, .. } = status else {
+            panic!("expected an error");
+        };
+        assert_eq!(message, crate::messages::TYPE_SET_ONE_ARGUMENT.text);
+        assert_eq!(
+            vm_run(
+                "class Crew:\n    def union(self, a, b):\n        return a + b\n\n\nprint(Crew().union(2, 3))\n"
+            ),
+            "5\n"
         );
     }
 
