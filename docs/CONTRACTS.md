@@ -461,7 +461,36 @@ Each step's gate is a run, not a review.
    contracts.proofs.lean: real Lean 4.36.0 and `p2w prove` accept the
    same theorems with the same output), and lean_diff on the same file
    (CPython, p2w and Lean agree on every input the contracts let through).
-4. **`invariant` as loop theorems.** Gate: the same, on the loops corpus.
+4. **`invariant` as loop theorems** (built, for a function whose body is
+   one loop: `Induction` in `src/lean.rs`). The promise is stated about
+   the loop's helper at any values, with each `invariant` a hypothesis:
+   `theorem paces_loop_ensures (laps total i : Int) (inv : total = 3 * i)
+   (inv2 : i ≤ laps) : paces.loop laps total i = 3 * laps`, proved by
+   `fun_induction paces.loop laps total i` and `all_goals omega`. The
+   function's own theorem is then that one at the first values:
+   `unfold paces`, `exact paces_loop_ensures laps 0 0 (by omega) (by
+   omega)`, each `(by omega)` showing an invariant holds when the loop
+   starts. `p2w prove FILE.py` tries it and says "Proved, by induction on
+   the loop from its invariants", or that the invariants don't prove the
+   promise by themselves. Three things follow from the shape:
+   - An invariant must hold each time the loop's test is made, the last
+     time included (when the test is false), which is one time more than
+     `invariant(c)` is checked while running.
+   - The function's `requires` go into the loop's theorem only when the
+     proof fails without them: Lean warns about a hypothesis a proof
+     doesn't use.
+   - `omega` is linear: an invariant such as `2 * total == i * (i - 1)`
+     is not decided here, and its theorem is left for Lean.
+   `p2w prove` gained `exact name a b h (by omega)`, a theorem proved
+   above with a value for each variable and a proof of each hypothesis,
+   which is also what an outer loop's proof will use for an inner loop.
+   A definition the checker refuses (a loop it can't show ends) has its
+   promises set aside with the reason, and the file's other promises are
+   judged as before. Gate: the same two, on tests/lean/contracts.py: 13
+   functions, 599 cases, 0 disagree; and Lean 4.36.0 accepts the 16
+   generated theorems with the output `p2w prove` gives.
+   Not yet: a function with code before the loop that branches, two
+   loops, a loop inside a loop.
 5. **The bidirectional Math view** (acornstem-ide): the rule pairs, Lean's
    abbreviations, the glosses. Gate: the round-trip census at zero misses
    and the held-out control, then the browser suite typing in one view and

@@ -1,23 +1,9 @@
--- The promises of contracts.py that unfolding and `omega` settle, each
--- stated exactly as `p2w lean` states it (a test in src/lean.rs keeps the
--- two in step). tools/lean_prove_diff.py puts them after `p2w lean
--- contracts.py` and checks the file in real Lean and in `p2w prove`.
-
-theorem after_trip_ensures (battery drain : Int) (h : battery ≥ 0) (h2 : drain ≥ 0) : after_trip battery drain ≥ 0 ∧ after_trip battery drain ≤ battery := by
-  unfold after_trip
-  omega
-
-theorem faster_wheel_ensures (left right : Int) : faster_wheel left right ≥ left ∧ faster_wheel left right ≥ right := by
-  unfold faster_wheel
-  omega
-
-theorem keep_within_ensures (reading low high : Int) (h : low ≤ high) : low ≤ keep_within reading low high ∧ keep_within reading low high ≤ high := by
-  unfold keep_within
-  omega
-
-theorem there_and_back_ensures (steps : Int) : there_and_back steps % 2 = 0 := by
-  unfold there_and_back
-  omega
+-- The promises of contracts.py that `p2w prove contracts.py` proves, each as
+-- that command proves it (`p2w prove contracts.py --lean` writes this file's
+-- theorems; a test in src/lean.rs keeps the two in step): a loop's by
+-- induction on its helper, the rest by unfolding. tools/lean_prove_diff.py
+-- puts them after `p2w lean contracts.py` and checks the file in real Lean
+-- and in `p2w prove`.
 
 theorem throttle_ensures (speed : Int) : throttle speed ≥ 0 := by
   unfold throttle
@@ -26,4 +12,60 @@ theorem throttle_ensures (speed : Int) : throttle speed ≥ 0 := by
 theorem throttle_ensures2 (speed : Int) : throttle speed ≤ 100 := by
   unfold throttle
   omega
+
+theorem keep_within_ensures (reading low high : Int) (h : low ≤ high) : low ≤ keep_within reading low high ∧ keep_within reading low high ≤ high := by
+  unfold keep_within
+  omega
+
+theorem faster_wheel_ensures (left right : Int) : faster_wheel left right ≥ left ∧ faster_wheel left right ≥ right := by
+  unfold faster_wheel
+  omega
+
+theorem there_and_back_ensures (steps : Int) : there_and_back steps % 2 = 0 := by
+  unfold there_and_back
+  omega
+
+theorem after_trip_ensures (battery drain : Int) (h : battery ≥ 0) (h2 : drain ≥ 0) : after_trip battery drain ≥ 0 ∧ after_trip battery drain ≤ battery := by
+  unfold after_trip
+  omega
+
+theorem paces_loop_ensures (laps total i : Int) (inv : total = 3 * i) (inv2 : i ≤ laps) : paces.loop laps total i = 3 * laps := by
+  fun_induction paces.loop laps total i
+  all_goals omega
+
+theorem paces_ensures (laps : Int) (h : laps ≥ 0) : paces laps = 3 * laps := by
+  unfold paces
+  exact paces_loop_ensures laps 0 0 (by omega) (by omega)
+
+theorem load_loop_ensures (boxes weight b : Int) (inv : weight = 5 * b + 2) (inv2 : b ≤ boxes) : load.loop boxes weight b = 5 * boxes + 2 := by
+  fun_induction load.loop boxes weight b
+  all_goals omega
+
+theorem load_ensures (boxes : Int) (h : boxes ≥ 0) : load boxes = 5 * boxes + 2 := by
+  unfold load
+  exact load_loop_ensures boxes 2 0 (by omega) (by omega)
+
+theorem drain_to_reserve_loop_ensures (charge level : Int) (inv : level ≤ charge) : drain_to_reserve.loop charge level ≤ 20 := by
+  fun_induction drain_to_reserve.loop charge level
+  all_goals omega
+
+theorem drain_to_reserve_ensures (charge : Int) : drain_to_reserve charge ≤ 20 := by
+  unfold drain_to_reserve
+  exact drain_to_reserve_loop_ensures charge charge (by omega)
+
+theorem countdown_loop_ensures (start left : Int) (inv : left ≥ 0) : countdown.loop start left = 0 := by
+  fun_induction countdown.loop start left
+  all_goals omega
+
+theorem countdown_ensures (start : Int) (h : start ≥ 0) : countdown start = 0 := by
+  unfold countdown
+  exact countdown_loop_ensures start start (by omega)
+
+theorem fill_loop_ensures (size level : Int) (h : size ≥ 10) (inv : level ≤ 10) : fill.loop size level ≤ size := by
+  fun_induction fill.loop size level
+  all_goals omega
+
+theorem fill_ensures (size : Int) (h : size ≥ 10) : fill size ≤ size := by
+  unfold fill
+  exact fill_loop_ensures size 0 h (by omega)
 

@@ -34,7 +34,7 @@ use std::io::Read;
 
 /// `p2w prove FILE.py`: one line for each promise, and the exit code: 1 if
 /// a promise is false or the file doesn't compile, else 0.
-fn prove_promises(source: &str, steps: bool) -> i32 {
+fn prove_promises(source: &str, steps: bool, as_lean: bool) -> i32 {
     use rust_p2w::lean::Verdict;
     let (translation, checks) = match rust_p2w::lean::check_promises(source) {
         Ok(r) => r,
@@ -43,6 +43,18 @@ fn prove_promises(source: &str, steps: bool) -> i32 {
             return 1;
         }
     };
+    // `--lean`: the proofs that were accepted, as Lean to put after
+    // `p2w lean`'s output, and nothing else.
+    if as_lean {
+        for proof in checks.iter().filter_map(|c| c.proof.as_ref()) {
+            println!("{proof}");
+        }
+        return i32::from(
+            checks
+                .iter()
+                .any(|c| matches!(c.verdict, Verdict::False(_))),
+        );
+    }
     if checks.is_empty() && translation.unstated.is_empty() {
         println!("No function here makes a promise (`@ensures(lambda ..., result: ...)`).");
     }
@@ -61,8 +73,14 @@ fn prove_promises(source: &str, steps: bool) -> i32 {
         };
         match &c.verdict {
             Verdict::Proved => println!(
-                "`{}`: `{}` holds{every}{meets}. Proved.",
-                p.function, p.python
+                "`{}`: `{}` holds{every}{meets}. Proved{}.",
+                p.function,
+                p.python,
+                if p.induction.is_some() {
+                    ", by induction on the loop from its invariants"
+                } else {
+                    ""
+                }
             ),
             Verdict::False(values) => {
                 code = 1;
@@ -77,8 +95,16 @@ fn prove_promises(source: &str, steps: bool) -> i32 {
                 );
             }
             Verdict::Undecided => println!(
-                "`{}`: `{}` is not decided here: it needs a proof written out. In Lean:\n  {}",
-                p.function, p.python, p.statement
+                "`{}`: `{}` is not decided here: {}. In Lean:\n  {}",
+                p.function,
+                p.python,
+                if p.induction.is_some() {
+                    "the loop's invariants don't prove it by themselves, so it needs a \
+                     stronger invariant or a proof written out"
+                } else {
+                    "it needs a proof written out"
+                },
+                p.statement
             ),
         }
         if steps {
@@ -160,9 +186,10 @@ fn main() {
         "prove" => {
             let steps = rest.iter().any(|a| a == "--steps");
             let pictures = rest.iter().any(|a| a == "--pictures");
+            let as_lean = rest.iter().any(|a| a == "--lean");
             let files: Vec<String> = rest
                 .iter()
-                .filter(|a| *a != "--steps" && *a != "--pictures")
+                .filter(|a| *a != "--steps" && *a != "--pictures" && *a != "--lean")
                 .cloned()
                 .collect();
             let source = match read_source(&files) {
@@ -175,7 +202,7 @@ fn main() {
             // A Python file: its functions' promises (`@ensures`), each
             // tried by unfolding the function and `omega`.
             if files.first().is_some_and(|f| f.ends_with(".py")) {
-                std::process::exit(prove_promises(&source, steps));
+                std::process::exit(prove_promises(&source, steps, as_lean));
             }
             let c = rust_p2w::prove::check(&source);
             print!("{}", c.output);
@@ -329,8 +356,11 @@ USAGE:
     p2w prove [FILE]        check a reduced-Lean file's theorems; prints what
                             Lean would (trace_state, #eval), errors to stderr
                             FILE.py: each function's promise (`@ensures`),
-                            proved for every input, or false with the values,
-                            or left for a written proof; exit 1 if one is false
+                            proved for every input (a loop's by induction,
+                            from its `invariant` lines), or false with the
+                            values, or left for a written proof; exit 1 if
+                            one is false
+                            --lean  only the accepted proofs, as Lean
                             --steps  the goals after every tactic, and why
                             omega holds or a counterexample
                             --pictures  each theorem's A and B as squares

@@ -65,3 +65,77 @@ def handshakes(laps: int) -> int:
         total = total + i
         i = i + 1
     return total
+
+
+# A loop's promise, proved by induction on the loop: each `invariant` is
+# true when the loop starts, stays true each time round, and with the test
+# false gives the promise.
+@ensures(lambda laps, result: result == 3 * laps)
+def paces(laps: int) -> int:
+    requires(laps >= 0)
+    total = 0
+    i = 0
+    while i < laps:
+        invariant(total == 3 * i)
+        invariant(i <= laps)
+        total = total + 3
+        i = i + 1
+    return total
+
+
+# A `for` loop: the counter is one of the loop's variables.
+@ensures(lambda boxes, result: result == 5 * boxes + 2)
+def load(boxes: int) -> int:
+    requires(boxes >= 0)
+    weight = 2
+    for b in range(boxes):
+        invariant(weight == 5 * b + 2)
+        invariant(b <= boxes)
+        weight = weight + 5
+    return weight
+
+
+# No `requires`, and a loop that may not run at all.
+@ensures(lambda charge, result: result <= 20)
+def drain_to_reserve(charge: int) -> int:
+    level = charge
+    while level > 20:
+        invariant(level <= charge)
+        level = level - 1
+    return level
+
+
+# The loop stops at 0 because it never goes below it.
+@ensures(lambda start, result: result == 0)
+def countdown(start: int) -> int:
+    requires(start >= 0)
+    left = start
+    while left > 0:
+        invariant(left >= 0)
+        left = left - 1
+    return left
+
+
+# Here the loop's own theorem needs the `requires`: the tank is filled to
+# 10, which is within its size only because the size is at least 10.
+@ensures(lambda size, result: result <= size)
+def fill(size: int) -> int:
+    requires(size >= 10)
+    level = 0
+    while level < 10:
+        invariant(level <= 10)
+        level = level + 1
+    return level
+
+
+# True, with an invariant too weak to prove it: it says nothing about total.
+@ensures(lambda laps, result: result == 3 * laps)
+def paces_weak(laps: int) -> int:
+    requires(laps >= 0)
+    total = 0
+    i = 0
+    while i < laps:
+        invariant(i <= laps)
+        total = total + 3
+        i = i + 1
+    return total

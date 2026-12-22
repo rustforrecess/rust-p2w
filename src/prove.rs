@@ -2,7 +2,8 @@
 //!
 //! It reads the Lean that `p2w lean` writes plus a student's theorems, runs
 //! the reduced tactic set (`intro`, `unfold`, `split`, `constructor`,
-//! `exact`, `rfl`, `omega`, with `·` bullets and `<;>`), and prints goal
+//! `exact` (a hypothesis, or a theorem proved above with what it needs),
+//! `rfl`, `omega`, `fun_induction`, with `·` bullets and `<;>`), and prints goal
 //! states exactly as Lean prints them, so a classroom without Lean sees what
 //! Lean would show. Real Lean is the oracle: `tools/lean_prove_diff.py`
 //! runs both on the same files and the goal states and verdicts must match.
@@ -678,6 +679,10 @@ enum Tac {
     Split,
     Constructor,
     Exact(String),
+    /// `exact name a b h (by omega)`: a theorem proved above, with a value
+    /// for each of its variables and a proof of each of its hypotheses, in
+    /// its own order.
+    ExactTheorem(String, Vec<String>),
     Rfl,
     Omega,
     Trace,
@@ -728,6 +733,8 @@ const MAX_EVAL_DEPTH: u32 = 2000;
 
 struct Checker {
     defs: BTreeMap<String, Def>,
+    /// The theorems proved so far: what each takes and what it says.
+    theorems: BTreeMap<String, (Vec<Entry>, E)>,
     /// The current depth of `#eval` inside recursive definitions.
     depth: std::cell::Cell<u32>,
     out: String,
@@ -760,6 +767,7 @@ pub fn check_theorems_at(defs: &str, theorems: &str, fixed: &BTreeMap<String, i1
 fn check_parts(parts: &[(&str, &str)], fixed: &BTreeMap<String, i128>) -> Checked {
     let mut c = Checker {
         defs: BTreeMap::new(),
+        theorems: BTreeMap::new(),
         depth: std::cell::Cell::new(0),
         out: String::new(),
         steps: String::new(),
@@ -1070,6 +1078,7 @@ impl Checker {
         if let Some(pic) = self.picture(&name, &ctx, &target) {
             self.pictures.push(pic);
         }
+        let stated = (ctx.clone(), target.clone());
         let goals = vec![Goal {
             tag: String::new(),
             ctx,
@@ -1081,6 +1090,9 @@ impl Checker {
                 "line {line}: `{name}` isn't finished; still to prove:\n{}",
                 render_goals(&left)
             ));
+        }
+        if kind == "theorem" {
+            self.theorems.insert(name.clone(), stated);
         }
         if vacuous {
             let never = match hyps.len() {
@@ -1309,6 +1321,108 @@ impl Checker {
                 )),
                 None => Err(format!("line {line}: there's no hypothesis named `{h}`")),
             },
+            Tac::ExactTheorem(name, args) => {
+                let Some((takes, says)) = self.theorems.get(name).cloned() else {
+                    return Err(format!(
+                        "line {line}: there's no theorem named `{name}` proved above this line"
+                    ));
+                };
+                let order = || {
+                    takes
+                        .iter()
+                        .filter_map(|e| e.name.as_deref())
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                };
+                if args.len() != takes.len() {
+                    return Err(format!(
+                        "line {line}: `{name}` takes {} things after it, in this order: {}",
+                        takes.len(),
+                        order()
+                    ));
+                }
+                // Each variable's value goes into what follows it.
+                let mut values: BTreeMap<String, E> = BTreeMap::new();
+                for (entry, arg) in takes.iter().zip(args) {
+                    let binder = entry.name.as_deref().unwrap_or("_");
+                    match &entry.ty {
+                        Ty::Int => {
+                            let toks = lex(arg, line)?;
+                            let mut p = Parser {
+                                toks: &toks,
+                                i: 0,
+                                line,
+                            };
+                            let value = p.atom().map_err(|_| {
+                                format!(
+                                    "line {line}: `{name}` takes a whole number for `{binder}`, \
+                                     and `{arg}` isn't one (its order: {})",
+                                    order()
+                                )
+                            })?;
+                            if p.peek().is_some() {
+                                return Err(format!(
+                                    "line {line}: put brackets round `{arg}` to give it to `{name}`"
+                                ));
+                            }
+                            values.insert(binder.to_string(), value);
+                        }
+                        Ty::Prop(needs) => {
+                            let needs = subst(needs, &values);
+                            if arg == "(by omega)" {
+                                let report = omega(&Goal {
+                                    tag: String::new(),
+                                    ctx: g.ctx.clone(),
+                                    target: needs.clone(),
+                                });
+                                let _ = writeln!(
+                                    self.steps,
+                                    "    `{name}` needs {}:\n{}",
+                                    text(&needs),
+                                    indent(&report.explanation)
+                                );
+                                if !report.proved {
+                                    return Err(format!(
+                                        "line {line}: `{name}` needs {}, and omega could not \
+                                         prove it here: {}",
+                                        text(&needs),
+                                        report.short
+                                    ));
+                                }
+                            } else {
+                                match g.hyp(arg) {
+                                    Some(h) if *h == needs => {}
+                                    Some(h) => {
+                                        return Err(format!(
+                                            "line {line}: `{name}` needs {} for `{binder}`, \
+                                             but `{arg}` says {}",
+                                            text(&needs),
+                                            text(h)
+                                        ));
+                                    }
+                                    None => {
+                                        return Err(format!(
+                                            "line {line}: `{name}` needs {} for `{binder}`: give \
+                                             a hypothesis that says so, or `(by omega)`",
+                                            text(&needs)
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                let says = subst(&says, &values);
+                if says == g.target {
+                    Ok(Vec::new())
+                } else {
+                    Err(format!(
+                        "line {line}: with these values `{name}` says {}, but the goal is {}",
+                        text(&says),
+                        text(&g.target)
+                    ))
+                }
+            }
             Tac::Rfl => match &g.target {
                 E::Cmp(Cmp::Eq, x, y)
                     if x != y && (self.mentions_recursive(x) || self.mentions_recursive(y)) =>
@@ -1812,6 +1926,7 @@ fn tac_name(t: &Tac) -> String {
         Tac::Split => "split".into(),
         Tac::Constructor => "constructor".into(),
         Tac::Exact(h) => format!("exact {h}"),
+        Tac::ExactTheorem(name, args) => format!("exact {name} {}", args.join(" ")),
         Tac::Rfl => "rfl".into(),
         Tac::Omega => "omega".into(),
         Tac::Trace => "trace_state".into(),
@@ -1903,9 +2018,36 @@ fn parse_tactic(t: &str, line: usize) -> Result<Tac, String> {
             "line {line}: say which definition to unfold, like `unfold clamp`"
         )),
         "exact" if args.len() == 1 => Ok(Tac::Exact(args[0].clone())),
-        "exact" => Err(format!(
-            "line {line}: `exact` takes the name of one hypothesis here"
+        "exact" if args.is_empty() => Err(format!(
+            "line {line}: `exact` takes the name of a hypothesis, or a theorem and what it needs"
         )),
+        "exact" => {
+            // `exact name a (b + 1) h (by omega)`: split at the spaces
+            // outside brackets.
+            let rest = t.trim_start().trim_start_matches("exact").trim();
+            let mut parts: Vec<String> = Vec::new();
+            let mut depth = 0usize;
+            let mut word = String::new();
+            for c in rest.chars() {
+                match c {
+                    '(' => depth += 1,
+                    ')' => depth = depth.saturating_sub(1),
+                    _ => {}
+                }
+                if c.is_whitespace() && depth == 0 {
+                    if !word.is_empty() {
+                        parts.push(std::mem::take(&mut word));
+                    }
+                } else {
+                    word.push(c);
+                }
+            }
+            if !word.is_empty() {
+                parts.push(word);
+            }
+            let name = parts.remove(0);
+            Ok(Tac::ExactTheorem(name, parts))
+        }
         "split" => none(Tac::Split),
         "constructor" => none(Tac::Constructor),
         "rfl" => none(Tac::Rfl),
@@ -3001,6 +3143,59 @@ theorem o12 (a b : Int) (h : a ≤ b ↔ b ≤ 0) (h2 : a = 5) (h3 : b = 7) : Fa
             c.errors[0].contains("doesn't call itself; `unfold f` opens it"),
             "{:?}",
             c.errors
+        );
+    }
+
+    /// `exact name a b h (by omega)`: a theorem proved above, given a value
+    /// for each variable and a proof of each hypothesis, in its order. The
+    /// goal must be exactly what it then says (measured in Lean 4.36.0:
+    /// tests/lean/contracts.proofs.lean).
+    #[test]
+    fn exact_applies_a_theorem_proved_above() {
+        let defs = "def twice (n : Int) : Int :=\n  n + n\n\n\
+                    theorem twice_big (n : Int) (h : n ≥ 0) : twice n ≥ n := by\n  unfold twice\n  omega\n\n";
+        let ok = format!(
+            "{defs}theorem at_three (k : Int) (hk : k ≥ 3) : twice (k - 3) ≥ k - 3 := by\n  \
+             exact twice_big (k - 3) (by omega)\n"
+        );
+        let c = check(&ok);
+        assert!(c.ok(), "{:?}", c.errors);
+        assert!(
+            c.steps.contains("`twice_big` needs k - 3 ≥ 0"),
+            "{}",
+            c.steps
+        );
+
+        let says = |proof: &str| {
+            let c = check(&format!(
+                "{defs}theorem t (k : Int) (hk : k ≥ 0) : twice k ≥ k := by\n  {proof}\n"
+            ));
+            c.errors.join("; ")
+        };
+        assert_eq!(says("exact twice_big k hk"), "");
+        assert!(says("exact twice_big k").contains("takes 2 things after it, in this order: n h"));
+        assert!(
+            says("exact twice_big (k + 1) hk")
+                .contains("needs k + 1 ≥ 0 for `h`, but `hk` says k ≥ 0")
+        );
+        assert!(
+            says("exact twice_big (k - 9) (by omega)")
+                .contains("needs k - 9 ≥ 0, and omega could not prove it here")
+        );
+        assert!(
+            says("exact twice_small k hk")
+                .contains("there's no theorem named `twice_small` proved above this line")
+        );
+        // The goal must be what the theorem says with those values.
+        let other = check(&format!(
+            "{defs}theorem t (k : Int) (hk : k ≥ 0) : twice k ≥ 0 := by\n  exact twice_big k hk\n"
+        ));
+        assert!(
+            other.errors.join("; ").contains(
+                "with these values `twice_big` says twice k ≥ k, but the goal is twice k ≥ 0"
+            ),
+            "{:?}",
+            other.errors
         );
     }
 

@@ -65,6 +65,32 @@ pub struct Promise {
     /// The theorem up to its proof:
     /// `theorem f_ensures (n : Int) (h : n ≥ 0) : f n ≥ 0`.
     pub statement: String,
+    /// The names the statement gives the `requires` hypotheses: `h`, `h2`.
+    pub hypotheses: Vec<String>,
+    /// For a function that is one loop with `invariant` lines: what a
+    /// proof by induction on the loop is made of.
+    pub induction: Option<Induction>,
+}
+
+/// A promise about a function whose body is one loop, as a theorem about
+/// the loop's helper (docs/CONTRACTS.md, "In Lean"): from any values that
+/// meet the invariants, the helper's answer keeps the promise. Induction
+/// on the helper proves it, the invariants being what each step hands the
+/// next, and the function's own theorem is that one at the first values.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Induction {
+    /// The loop's helper, `f.loop`.
+    pub helper: String,
+    /// The helper's variables, in its order.
+    pub variables: Vec<String>,
+    /// The values the function first calls the helper with, as Lean.
+    pub first: Vec<String>,
+    /// Each `invariant(c)`: as a Lean proposition, and as written.
+    pub invariants: Vec<(String, String)>,
+    /// The promise with `result` standing for the helper's call.
+    pub goal: String,
+    /// The function's `requires` conditions, as Lean propositions.
+    pub requires: Vec<String>,
 }
 
 /// What the built-in checker makes of a promise by itself.
@@ -86,6 +112,92 @@ pub struct PromiseCheck {
     pub verdict: Verdict,
     /// The checker's steps: the derivation, or how the values were found.
     pub steps: String,
+    /// The proof that was accepted, as Lean: the theorem (and, for a loop,
+    /// the theorem about its helper first) with its tactics.
+    pub proof: Option<String>,
+}
+
+/// The functions whose translation the checker refuses, each with the
+/// first reason: `f`, for a problem in `def f` or in its loop's helper
+/// `def f.loop`.
+fn refused_definitions(lean: &str) -> BTreeMap<String, String> {
+    let mut owner: Vec<Option<String>> = Vec::new();
+    let mut current = None;
+    for line in lean.lines() {
+        if let Some(rest) = line.strip_prefix("def ") {
+            let name = rest.split_whitespace().next().unwrap_or_default();
+            current = Some(
+                name.split('.')
+                    .next()
+                    .unwrap_or(name)
+                    .trim_matches(['«', '»'])
+                    .to_string(),
+            );
+        }
+        owner.push(current.clone());
+    }
+    let mut out = BTreeMap::new();
+    for e in crate::prove::check(lean).errors {
+        // "line 20: omega could not prove ..."
+        let Some((at, reason)) = e
+            .strip_prefix("line ")
+            .and_then(|rest| rest.split_once(": "))
+        else {
+            continue;
+        };
+        if let Some(Some(f)) = at.parse::<usize>().ok().and_then(|n| owner.get(n - 1)) {
+            out.entry(f.clone()).or_insert_with(|| reason.to_string());
+        }
+    }
+    out
+}
+
+/// A name for a hypothesis, out of the way of the variables in scope.
+fn fresh(base: &str, i: usize, taken: &[String]) -> String {
+    let mut name = if i == 0 {
+        base.to_string()
+    } else {
+        format!("{base}{}", i + 1)
+    };
+    while taken.contains(&name) {
+        name.push('_');
+    }
+    name
+}
+
+/// The proof of a loop's promise by induction, with the function's
+/// `requires` conditions carried into the loop's theorem or not.
+fn induction_proof(p: &Promise, ind: &Induction, with_requires: bool) -> String {
+    let loop_theorem = p.name.replacen("_ensures", "_loop_ensures", 1);
+    let mut text = format!("theorem {loop_theorem} {}", typed(&ind.variables));
+    let mut given: Vec<String> = Vec::new();
+    if with_requires {
+        for (i, lean) in ind.requires.iter().enumerate() {
+            let h = fresh("h", i, &ind.variables);
+            text.push_str(&format!(" ({h} : {lean})"));
+            given.push(p.hypotheses[i].clone());
+        }
+    }
+    for (i, (lean, _)) in ind.invariants.iter().enumerate() {
+        let inv = fresh("inv", i, &ind.variables);
+        text.push_str(&format!(" ({inv} : {lean})"));
+        given.push("(by omega)".to_string());
+    }
+    let variables: Vec<String> = ind.variables.iter().map(|v| ident(v)).collect();
+    text.push_str(&format!(
+        " : {} := by\n  fun_induction {} {}\n  all_goals omega\n\n",
+        ind.goal,
+        ind.helper,
+        variables.join(" ")
+    ));
+    text.push_str(&format!(
+        "{} := by\n  unfold {}\n  exact {loop_theorem} {} {}\n",
+        p.statement,
+        ident(&p.function),
+        ind.first.join(" "),
+        given.join(" ")
+    ));
+    text
 }
 
 /// Try each promise of `source`'s functions with the built-in checker:
@@ -93,7 +205,37 @@ pub struct PromiseCheck {
 /// loop or recursion, over `+ -`, comparisons and `* // %` by a number, is
 /// decided this way: proved for every input, or false with the values.
 pub fn check_promises(source: &str) -> Result<(LeanTranslation, Vec<PromiseCheck>), CompileError> {
-    let t = to_lean(source)?;
+    let mut t = to_lean(source)?;
+    // A definition the checker refuses (a loop it can't show ends) has no
+    // theorems worth trying: its promises go to `unstated`, with the
+    // reason. Every other promise is tried as if that definition weren't
+    // there.
+    let refused = refused_definitions(&t.lean);
+    let (kept, dropped): (Vec<Promise>, Vec<Promise>) = std::mem::take(&mut t.promises)
+        .into_iter()
+        .partition(|p| !refused.contains_key(&p.function));
+    t.promises = kept;
+    for p in dropped {
+        t.unstated.push((
+            p.function.clone(),
+            p.line,
+            format!(
+                "Lean doesn't accept the function as written: {}",
+                refused[&p.function]
+            ),
+        ));
+    }
+    t.unstated.sort_by_key(|u| u.1);
+    // Problems in the translation are the refused definitions'; a proof is
+    // judged by its own.
+    const TRANSLATION: &str = "in the translation, ";
+    let own = |c: &crate::prove::Checked| -> Vec<String> {
+        c.errors
+            .iter()
+            .filter(|e| !e.starts_with(TRANSLATION))
+            .cloned()
+            .collect()
+    };
     let checks = t
         .promises
         .iter()
@@ -103,12 +245,33 @@ pub fn check_promises(source: &str) -> Result<(LeanTranslation, Vec<PromiseCheck
                 p.statement,
                 ident(&p.function)
             );
+            // A loop with invariants: induction on its helper, first
+            // without the function's `requires` in the loop's theorem (a
+            // hypothesis the proof doesn't use is one Lean warns about),
+            // then with.
+            if let Some(ind) = &p.induction {
+                for with_requires in [false, true] {
+                    if with_requires && ind.requires.is_empty() {
+                        break;
+                    }
+                    let proof = induction_proof(p, ind, with_requires);
+                    let c = crate::prove::check_theorems(&t.lean, &proof);
+                    if own(&c).is_empty() {
+                        return PromiseCheck {
+                            promise: p.clone(),
+                            verdict: Verdict::Proved,
+                            steps: c.steps,
+                            proof: Some(proof),
+                        };
+                    }
+                }
+            }
             let c = crate::prove::check_theorems(&t.lean, &theorem);
             const FALSE_WHEN: &str = "it is false when ";
-            let verdict = if c.ok() {
+            let errors = own(&c);
+            let verdict = if errors.is_empty() {
                 Verdict::Proved
-            } else if let Some(values) = c
-                .errors
+            } else if let Some(values) = errors
                 .iter()
                 .find_map(|e| e.split_once(FALSE_WHEN).map(|(_, v)| v.trim().to_string()))
                 // Real values only: the checker also gives a value to what
@@ -127,12 +290,39 @@ pub fn check_promises(source: &str) -> Result<(LeanTranslation, Vec<PromiseCheck
             };
             PromiseCheck {
                 promise: p.clone(),
+                proof: (verdict == Verdict::Proved).then_some(theorem),
                 verdict,
                 steps: c.steps,
             }
         })
         .collect();
     Ok((t, checks))
+}
+
+/// The values in a helper's call, ` n 0 (total + i)`: split at the spaces
+/// outside brackets.
+fn split_values(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut depth = 0usize;
+    let mut word = String::new();
+    for c in text.chars() {
+        match c {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        if c == ' ' && depth == 0 {
+            if !word.is_empty() {
+                out.push(std::mem::take(&mut word));
+            }
+        } else {
+            word.push(c);
+        }
+    }
+    if !word.is_empty() {
+        out.push(word);
+    }
+    out
 }
 
 /// `requires(c)`, `invariant(c)` or `decreases(e)` on a line of its own:
@@ -214,6 +404,8 @@ pub fn to_lean(source: &str) -> Result<LeanTranslation, CompileError> {
             divisors: Vec::new(),
             requires: Vec::new(),
             source,
+            loops: Vec::new(),
+            first: None,
         };
         let promised = ensures.get(&name).map(Vec::as_slice).unwrap_or(&[]);
         match t.def(s) {
@@ -529,6 +721,15 @@ fn is_int(ann: Option<&Expr>) -> bool {
     matches!(ann.map(|e| &e.kind), Some(ExprKind::Name(n)) if n == "int")
 }
 
+/// A loop the translator built a helper for: the helper's name, its
+/// variables in order, and the loop's `invariant` conditions (as Lean, and
+/// as written).
+struct LoopFacts {
+    helper: String,
+    variables: Vec<String>,
+    invariants: Vec<(String, String)>,
+}
+
 struct Translator<'a> {
     functions: &'a BTreeSet<String>,
     calls: BTreeSet<String>,
@@ -552,6 +753,11 @@ struct Translator<'a> {
     requires: Vec<(String, String)>,
     /// The program's text, for a condition's own words.
     source: &'a str,
+    /// Each loop built for the function.
+    loops: Vec<LoopFacts>,
+    /// The function's whole body, when it is one call of a loop's helper:
+    /// the values it is called with.
+    first: Option<Vec<String>>,
 }
 
 /// Binding strength of a printed Lean expression, for parentheses.
@@ -701,6 +907,21 @@ impl Translator<'_> {
         };
         let call = self.loop_paths(body, 2, &top, false)?;
         self.inline.clear();
+        // One loop, and the function is nothing but its helper's call: the
+        // shape a proof by induction on the helper covers.
+        if let [
+            LoopFacts {
+                helper, variables, ..
+            },
+        ] = self.loops.as_slice()
+            && !call.contains('\n')
+            && let Some(values) = call.trim().strip_prefix(helper.as_str())
+        {
+            let values = split_values(values);
+            if values.len() == variables.len() {
+                self.first = Some(values);
+            }
+        }
 
         let mut out = String::new();
         for d in &self.divisors {
@@ -943,6 +1164,21 @@ impl Translator<'_> {
             .find(|m| crate::prove::check(&with(m)).ok())
             .unwrap_or(&first_candidate);
         self.helpers.push(with(chosen));
+        // The loop's `invariant(c)` lines, the first lines of its body:
+        // each as a condition on the helper's variables.
+        let mut invariants = Vec::new();
+        for s in lbody {
+            match contract_call(s) {
+                Some(("invariant", c)) => invariants.push((self.prop(c)?, self.text(c))),
+                Some(("decreases", _)) => {}
+                _ => break,
+            }
+        }
+        self.loops.push(LoopFacts {
+            helper: helper.clone(),
+            variables: state.to_vec(),
+            invariants,
+        });
         Ok(helper)
     }
 
@@ -1365,6 +1601,46 @@ impl Translator<'_> {
             self.inline.insert(result.clone(), call);
         }
         let goal = self.prop(condition);
+        // The same promise about the loop's helper, at any values.
+        let one_loop = match (self.loops.as_slice(), &self.first) {
+            (
+                [
+                    LoopFacts {
+                        helper,
+                        variables,
+                        invariants,
+                    },
+                ],
+                Some(first),
+            ) if !invariants.is_empty() => Some((
+                helper.clone(),
+                variables.clone(),
+                invariants.clone(),
+                first.clone(),
+            )),
+            _ => None,
+        };
+        let induction = one_loop.and_then(|(helper, variables, invariants, first)| {
+            let at_any = format!(
+                "{helper} {}",
+                variables
+                    .iter()
+                    .map(|v| ident(v))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            );
+            self.inline
+                .insert(lambda_params.last()?.clone(), (at_any, P_APP));
+            let goal = self.prop(condition).ok()?;
+            Some(Induction {
+                helper,
+                variables,
+                first,
+                invariants,
+                goal,
+                requires: self.requires.iter().map(|(lean, _)| lean.clone()).collect(),
+            })
+        });
         self.inline.clear();
         let goal = goal?;
 
@@ -1375,17 +1651,12 @@ impl Translator<'_> {
         if !params.is_empty() {
             statement.push_str(&format!(" {}", typed(params)));
         }
+        let mut hypotheses = Vec::new();
         for (i, (lean, _)) in self.requires.iter().enumerate() {
             // `h`, `h2`, ...: out of the way of a parameter of that name.
-            let mut h = if i == 0 {
-                "h".to_string()
-            } else {
-                format!("h{}", i + 1)
-            };
-            while params.contains(&h) {
-                h.push('_');
-            }
+            let h = fresh("h", i, params);
             statement.push_str(&format!(" ({h} : {lean})"));
+            hypotheses.push(h);
         }
         statement.push_str(&format!(" : {goal}"));
         Ok(Promise {
@@ -1400,6 +1671,8 @@ impl Translator<'_> {
                 .unwrap_or_default()
                 .to_string(),
             statement,
+            hypotheses,
+            induction,
         })
     }
 
@@ -1552,19 +1825,73 @@ mod tests {
     fn the_proofs_file_states_the_promises_as_the_translator_does() {
         let proofs = include_str!("../tests/lean/contracts.proofs.lean");
         let (_, checks) = check_promises(CONTRACTS).expect("parses");
+        let mut theorems = 0;
         for c in checks.iter().filter(|c| c.verdict == Verdict::Proved) {
-            let proof = format!(
-                "{} := by\n  unfold {}\n  omega\n",
-                c.promise.statement, c.promise.function
-            );
-            assert!(proofs.contains(&proof), "missing:\n{proof}");
+            let proof = c.proof.as_ref().expect("a proved promise has its proof");
+            assert!(proofs.contains(proof.as_str()), "missing:\n{proof}");
+            theorems += proof.matches("theorem ").count();
         }
-        assert_eq!(
-            proofs.matches("theorem ").count(),
+        assert_eq!(proofs.matches("\ntheorem ").count(), theorems);
+    }
+
+    /// A loop's promise is the loop's theorem at the first values: the
+    /// invariants are its hypotheses, induction on the helper proves it,
+    /// and `requires` goes into it only when the proof needs it.
+    #[test]
+    fn a_loop_promise_is_proved_by_induction_from_its_invariants() {
+        let (_, checks) = check_promises(CONTRACTS).expect("parses");
+        let proof = |f: &str| {
             checks
                 .iter()
-                .filter(|c| c.verdict == Verdict::Proved)
-                .count()
+                .find(|c| c.promise.function == f)
+                .unwrap_or_else(|| panic!("no {f}"))
+                .proof
+                .clone()
+                .unwrap_or_else(|| panic!("{f} isn't proved"))
+        };
+        assert_eq!(
+            proof("paces"),
+            "theorem paces_loop_ensures (laps total i : Int) (inv : total = 3 * i) (inv2 : i ≤ laps) : \
+             paces.loop laps total i = 3 * laps := by\n  \
+             fun_induction paces.loop laps total i\n  all_goals omega\n\n\
+             theorem paces_ensures (laps : Int) (h : laps ≥ 0) : paces laps = 3 * laps := by\n  \
+             unfold paces\n  exact paces_loop_ensures laps 0 0 (by omega) (by omega)\n"
+        );
+        // A `for` loop's counter is one of the helper's variables.
+        assert!(proof("load").contains("fun_induction load.loop boxes weight b"));
+        // The loop's theorem takes the `requires` when it can't do without.
+        assert!(
+            proof("fill").contains(
+                "theorem fill_loop_ensures (size level : Int) (h : size ≥ 10) (inv : level ≤ 10)"
+            ) && proof("fill").contains("exact fill_loop_ensures size 0 h (by omega)")
+        );
+        // An invariant that doesn't carry the promise proves nothing, and
+        // no value is made up for what the loop returns.
+        let weak = checks
+            .iter()
+            .find(|c| c.promise.function == "paces_weak")
+            .expect("paces_weak");
+        assert_eq!((&weak.verdict, &weak.proof), (&Verdict::Undecided, &None));
+    }
+
+    /// A loop the checker can't show ends is a definition Lean refuses:
+    /// that function's promise is set aside with the reason, and the other
+    /// functions' promises are judged as before.
+    #[test]
+    fn a_refused_definition_spoils_only_its_own_promise() {
+        let src = "from contracts import requires, ensures, invariant\n\n\n@ensures(lambda start, result: result == 0)\ndef countdown(start: int) -> int:\n    requires(start >= 0)\n    left = start\n    while left != 0:\n        invariant(left >= 0)\n        left = left - 1\n    return left\n\n\n@ensures(lambda speed, result: result >= 0)\ndef throttle(speed: int) -> int:\n    if speed < 0:\n        return 0\n    return speed\n";
+        let (t, checks) = check_promises(src).expect("parses");
+        assert_eq!(checks.len(), 1);
+        assert_eq!(
+            (checks[0].promise.function.as_str(), &checks[0].verdict),
+            ("throttle", &Verdict::Proved)
+        );
+        assert_eq!(t.unstated.len(), 1);
+        let (function, line, reason) = &t.unstated[0];
+        assert_eq!((function.as_str(), *line), ("countdown", 4));
+        assert!(
+            reason.starts_with("Lean doesn't accept the function as written: "),
+            "{reason}"
         );
     }
 
@@ -1590,6 +1917,9 @@ mod tests {
             Verdict::False("turn = -1".to_string())
         );
         assert_eq!(verdict("handshakes"), Verdict::Undecided);
+        for looped in ["paces", "load", "drain_to_reserve", "countdown", "fill"] {
+            assert_eq!(verdict(looped), Verdict::Proved, "{looped}");
+        }
 
         // Without its `requires`, the same promise is false, and the values
         // say where.
