@@ -7917,6 +7917,11 @@ fn container_method(recv: &mut Value, method: &str, args: Vec<Value>) -> Result<
         Value::Float(f) if method == "is_integer" && args.is_empty() => {
             Ok(Value::Bool(f.is_finite() && f.trunc() == *f))
         }
+        // `n.bit_count()`: the ones in the binary form of abs(n).
+        Value::Int(n) if method == "bit_count" && args.is_empty() => {
+            Ok(Value::Int(n.unsigned_abs().count_ones().into()))
+        }
+        Value::Bool(v) if method == "bit_count" && args.is_empty() => Ok(Value::Int((*v).into())),
         _ => Err(unsupported()),
     }
 }
@@ -10165,6 +10170,16 @@ mod tests {
         );
         assert_eq!(status, Status::Finished, "{out}");
         assert_eq!(out, "20 20 20\n20 7 7\n20 7 7\n30 7 7\n30 7 8\n");
+    }
+
+    #[test]
+    fn int_bit_count_matches_cpython() {
+        assert_eq!(
+            vm_run(
+                "flags = 45\nprint(flags.bit_count(), (255).bit_count(), (0).bit_count(), (-5).bit_count())\nprint((2147483647).bit_count(), (-2147483647 - 1).bit_count(), (1 << 30).bit_count())\nprint(True.bit_count(), False.bit_count())\nseen = [3, 0, 1023]\ntotal = 0\nfor word in seen:\n    total = total + word.bit_count()\nprint(total)\n"
+            ),
+            "4 8 0 2\n31 1 1\n1 0\n12\n"
+        );
     }
 
     #[test]

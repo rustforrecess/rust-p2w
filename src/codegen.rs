@@ -6710,6 +6710,18 @@ fn runtime_helpers(uses_math: bool) -> Vec<Func> {
         body: b,
     });
 
+    // $int_bit_count: `n.bit_count()` — the ones in the binary form of
+    // abs(n), as CPython counts them; a bool is an int here too.
+    let mut b = Body::new();
+    b.push("(if (i32.eqz (i32.or (i32.or (ref.test (ref i31) (local.get $r)) (ref.test (ref $INT) (local.get $r))) (ref.test (ref $BOOL) (local.get $r)))) (then (return (call $call_method (local.get $r) (local.get $name) (local.get $args)))))");
+    b.push("(local.set $x (call $unbox (local.get $r)))");
+    b.push("(call $box (i32.popcnt (select (i32.sub (i32.const 0) (local.get $x)) (local.get $x) (i32.lt_s (local.get $x) (i32.const 0)))))");
+    fs.push(Func {
+        signature: "(func $int_bit_count (param $r (ref null any)) (param $name (ref null any)) (param $args (ref null any)) (result (ref null any))".into(),
+        locals: vec!["(local $x i32)".into()],
+        body: b,
+    });
+
     // $str_lstrip / $str_rstrip: one-sided whitespace trim.
     for (fname, left) in [("$str_lstrip", true), ("$str_rstrip", false)] {
         let mut b = Body::new();
@@ -10478,6 +10490,14 @@ impl Gen {
                         let argl = self.list_of(cx, args)?;
                         return Ok(format!(
                             "(call $float_is_integer {r} {} {argl})",
+                            str_lit(method)
+                        ));
+                    }
+                    "bit_count" if args.is_empty() => {
+                        let r = self.value_expr(cx, recv)?;
+                        let argl = self.list_of(cx, args)?;
+                        return Ok(format!(
+                            "(call $int_bit_count {r} {} {argl})",
                             str_lit(method)
                         ));
                     }

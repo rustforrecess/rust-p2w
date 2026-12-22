@@ -4740,6 +4740,16 @@ unsafe fn try_method0(recv: Value, name: *const u8, name_len: i32) -> R<Value> {
         let x = as_f64(recv);
         return Ok(make_bool(x.is_finite() && libm::trunc(x) == x));
     }
+    // `n.bit_count()`: the ones in the binary form of abs(n). A bool is an
+    // int here, as in Python.
+    if unsafe { name_eq(name, name_len, b"bit_count") } {
+        if is_int(recv) {
+            return Ok(make_int(as_int(recv).unsigned_abs().count_ones() as i64));
+        }
+        if recv == V_TRUE || recv == V_FALSE {
+            return Ok(make_int((recv == V_TRUE) as i64));
+        }
+    }
     if is_heap(recv) && obj_tag(recv) == T_STR {
         if unsafe { name_eq(name, name_len, b"upper") } {
             return Ok(str_case_shift(recv, true));

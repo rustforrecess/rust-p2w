@@ -39,6 +39,9 @@ Traps print their message and then execute `unreachable`. That is CPython's unca
 | `2147483648` | compile error | `line 1: the number 2147483648 is too big — whole numbers from -2147483648 to 2147483647 are supported for now` |
 | `2147483647 + 1` | trap | `OverflowError: this calculation went outside the range of whole numbers we can store (-2147483648 to 2147483647)` |
 | `1000000 * 1000000` | trap | `OverflowError: this calculation went outside the range of whole numbers we can store (-2147483648 to 2147483647)` |
+| `(45).bit_count()` | value | `4` |
+| `(-5).bit_count()` | value | `2` |
+| `(0).bit_count()` | value | `0` |
 
 ## Floats
 
@@ -277,6 +280,7 @@ CPython's rule, and it means a type system cannot treat `bool` as unrelated to `
 | `True * 5` | value | `5` |
 | `1 == 1.0` | value | `True` |
 | `True == 1` | value | `True` |
+| `True.bit_count()` | value | `1` |
 
 ## Strings
 

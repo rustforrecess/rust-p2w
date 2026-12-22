@@ -2147,6 +2147,16 @@ fn str_of_float_matches_cpython() {
     );
 }
 
+/// `n.bit_count()`: the ones in the binary form of abs(n), as CPython 3.10
+/// and later count them; a bool is an int. Expected text is CPython 3.12's.
+#[test]
+fn int_bit_count() {
+    assert_output(
+        "flags = 45\nprint(flags.bit_count(), (255).bit_count(), (0).bit_count(), (-5).bit_count())\nprint((2147483647).bit_count(), (-2147483647 - 1).bit_count(), (1 << 30).bit_count())\nprint(True.bit_count(), False.bit_count())\nseen = [3, 0, 1023]\ntotal = 0\nfor word in seen:\n    total = total + word.bit_count()\nprint(total)\n",
+        "4 8 0 2\n31 1 1\n1 0\n12\n",
+    );
+}
+
 // --- more string methods ---
 
 #[test]

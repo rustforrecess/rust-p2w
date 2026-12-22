@@ -850,6 +850,7 @@ run_case divmod 'print(divmod(7, 2), divmod(7, -2), divmod(-7.5, 2), divmod(10, 
 
 # strip(chars), ljust/rjust/center (characters, not bytes), copy,
 # is_integer, math.is*.
+run_case int_bit_count 'flags = 45\nprint(flags.bit_count(), (255).bit_count(), (0).bit_count(), (-5).bit_count())\nprint((2147483647).bit_count(), (-2147483647 - 1).bit_count(), (1 << 30).bit_count())\nprint(True.bit_count(), False.bit_count())\nseen = [3, 0, 1023]\ntotal = 0\nfor word in seen:\n    total = total + word.bit_count()\nprint(total)\n' '4 8 0 2\n31 1 1\n1 0\n12' || fails=$((fails+1))
 run_case small_builtins 'print("--x".lstrip("-"), "xxhixx".strip("x"), "abcba".strip("ab"), "hi".strip(None), "[" + "ññx".strip("ñ") + "]")\nprint("ab".center(5), "abc".center(7, "-"), "x".ljust(3, "."), "x".rjust(3, "."), "é".center(4, "ñ"))\nxs = [1, 2]\nys = xs.copy()\nys.append(3)\nprint(xs, ys)\nprint((2.5).is_integer(), (3.0).is_integer())\nimport math\nprint(math.isfinite(1.0), math.isinf(-float("inf")), math.isnan(float("nan")), math.isfinite(3))\n' 'x hi c hi [x]\n  ab  --abc-- x.. ..x ñéññ\n[1, 2] [1, 2, 3]\nFalse True\nTrue True True True' || fails=$((fails+1))
 
 # Typed // and % inline: sdiv/srem plus the floor fix-up, and a literal

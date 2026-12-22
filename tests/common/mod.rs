@@ -185,6 +185,9 @@ pub fn groups() -> Vec<Group> {
                 e!("2147483648"),
                 e!("2147483647 + 1"),
                 e!("1000000 * 1000000"),
+                e!("(45).bit_count()"),
+                e!("(-5).bit_count()"),
+                e!("(0).bit_count()"),
             ],
         },
         Group {
@@ -731,6 +734,7 @@ pub fn groups() -> Vec<Group> {
                 e!("True * 5"),
                 e!("1 == 1.0"),
                 e!("True == 1"),
+                e!("True.bit_count()"),
             ],
         },
         Group {
