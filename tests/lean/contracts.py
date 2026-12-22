@@ -157,3 +157,49 @@ def drive(charge: int, boost: int) -> int:
             charge = charge - 1
         steps = steps + 1
     return steps
+
+
+# Two loops, one after the other: each has its own invariants. The first
+# loop's have to say where it ends (`i <= out`, so i is `out` there), which
+# is what makes the second loop's true when it starts.
+@ensures(lambda out, back, result: result == 3 * out + 2 * back)
+def trip(out: int, back: int) -> int:
+    requires(out >= 0)
+    requires(back >= 0)
+    paces = 0
+    i = 0
+    while i < out:
+        invariant(paces == 3 * i)
+        invariant(i <= out)
+        paces = paces + 3
+        i = i + 1
+    j = 0
+    while j < back:
+        invariant(paces == 3 * out + 2 * j)
+        invariant(j <= back)
+        paces = paces + 2
+        j = j + 1
+    return paces
+
+
+# Three loops, and the first can stop early: a `break` goes on to the next
+# loop too, so that way out has to hand its invariant on as well.
+@ensures(lambda cells, limit, result: 0 <= result and result <= limit)
+def charge_then_rest(cells: int, limit: int) -> int:
+    requires(limit >= 0)
+    level = 0
+    for c in range(cells):
+        invariant(0 <= level and level <= limit)
+        if level + 4 > limit:
+            break
+        level = level + 4
+    while level < limit:
+        invariant(0 <= level and level <= limit)
+        level = level + 1
+    k = 0
+    while k < 3:
+        invariant(0 <= level and level <= limit)
+        if level > 0:
+            level = level - 1
+        k = k + 1
+    return level

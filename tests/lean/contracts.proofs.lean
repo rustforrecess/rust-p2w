@@ -77,3 +77,35 @@ theorem drive_ensures (charge boost : Int) : drive charge boost ≥ 0 := by
   unfold drive
   exact drive_loop_ensures charge boost 0 (by omega)
 
+theorem trip_loop2_ensures (out back paces i j : Int) (inv : paces = 3 * out + 2 * j) (inv2 : j ≤ back) : trip.loop2 out back paces i j = 3 * out + 2 * back := by
+  fun_induction trip.loop2 out back paces i j
+  all_goals omega
+
+theorem trip_loop_ensures (out back paces i : Int) (h2 : back ≥ 0) (inv : paces = 3 * i) (inv2 : i ≤ out) : trip.loop out back paces i = 3 * out + 2 * back := by
+  fun_induction trip.loop out back paces i
+  · omega
+  · exact trip_loop2_ensures _ _ _ _ _ (by omega) (by omega)
+
+theorem trip_ensures (out back : Int) (h : out ≥ 0) (h2 : back ≥ 0) : trip out back = 3 * out + 2 * back := by
+  unfold trip
+  exact trip_loop_ensures out back 0 0 h2 (by omega) (by omega)
+
+theorem charge_then_rest_loop3_ensures (cells limit level c k : Int) (inv : 0 ≤ level ∧ level ≤ limit) : 0 ≤ charge_then_rest.loop3 cells limit level c k ∧ charge_then_rest.loop3 cells limit level c k ≤ limit := by
+  fun_induction charge_then_rest.loop3 cells limit level c k
+  all_goals omega
+
+theorem charge_then_rest_loop2_ensures (cells limit level c : Int) (inv : 0 ≤ level ∧ level ≤ limit) : 0 ≤ charge_then_rest.loop2 cells limit level c ∧ charge_then_rest.loop2 cells limit level c ≤ limit := by
+  fun_induction charge_then_rest.loop2 cells limit level c
+  · omega
+  · exact charge_then_rest_loop3_ensures _ _ _ _ _ (by omega)
+
+theorem charge_then_rest_loop_ensures (cells limit level c : Int) (inv : 0 ≤ level ∧ level ≤ limit) : 0 ≤ charge_then_rest.loop cells limit level c ∧ charge_then_rest.loop cells limit level c ≤ limit := by
+  fun_induction charge_then_rest.loop cells limit level c
+  · exact charge_then_rest_loop2_ensures _ _ _ _ (by omega)
+  · omega
+  · exact charge_then_rest_loop2_ensures _ _ _ _ (by omega)
+
+theorem charge_then_rest_ensures (cells limit : Int) (h : limit ≥ 0) : 0 ≤ charge_then_rest cells limit ∧ charge_then_rest cells limit ≤ limit := by
+  unfold charge_then_rest
+  exact charge_then_rest_loop_ensures cells limit 0 0 (by omega)
+

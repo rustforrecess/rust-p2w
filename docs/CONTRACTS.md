@@ -528,8 +528,24 @@ Each step's gate is a run, not a review.
    - the invariants *don't give the promise when the loop ends*: these
      values meet them all with the loop finished, and the promise is
      false there.
-   Not yet: a function with code before the loop that branches, two
-   loops, a loop inside a loop.
+   **Loops one after another** (built 2026-12-22): each loop has its own
+   invariants and its own theorem, the last loop's written first.
+   `fun_induction` on a loop's helper gives one case for each way through
+   it; a way that ends by running the next loop (the loop's end, or a
+   `break`) is that loop's theorem: `· exact trip_loop2_ensures _ _ _ _ _
+   (by omega) (by omega)`. The values are `_` because the variables a loop
+   changes have no names to write in that case; Lean reads them off the
+   goal, and so does `p2w prove`. Each `(by omega)` shows one of the next
+   loop's invariants holds where this loop ends, so the first loop's
+   invariants have to say where it ends (`i <= out`, with the test false,
+   makes i `out`). A loop's theorem takes only the `requires` conditions
+   its proof needs. A fourth thing can now fail, and is said with the
+   lines of both loops: the loop on line 10 can end with values that
+   leave an invariant of the loop on line 15 false. Gate: `trip` (two
+   loops) and `charge_then_rest` (three, the first with a `break`) in
+   tests/lean/contracts.py.
+   Not yet: a function with code before the loop that branches, a loop
+   inside a loop.
 5. **The bidirectional Math view** (acornstem-ide): the rule pairs, Lean's
    abbreviations, the glosses. Gate: the round-trip census at zero misses
    and the held-out control, then the browser suite typing in one view and

@@ -131,6 +131,35 @@ fn replace(e: &E, from: &E, to: &E) -> E {
     }
 }
 
+/// Find values for the variables `blanks` that make `pattern` the same as
+/// `target`, adding them to `found`. A variable met twice must get the same
+/// value both times.
+fn match_blanks(pattern: &E, target: &E, blanks: &[&str], found: &mut BTreeMap<String, E>) -> bool {
+    let mut m = |x: &E, y: &E| match_blanks(x, y, blanks, found);
+    match (pattern, target) {
+        (E::Var(v), _) if blanks.contains(&v.as_str()) => match found.get(v) {
+            Some(value) => value == target,
+            None => {
+                found.insert(v.clone(), target.clone());
+                true
+            }
+        },
+        (E::App(f, xs), E::App(g, ys)) => {
+            f == g && xs.len() == ys.len() && xs.iter().zip(ys).all(|(x, y)| m(x, y))
+        }
+        (E::Neg(x), E::Neg(y)) | (E::Not(x), E::Not(y)) => m(x, y),
+        (E::Arith(o, x1, x2), E::Arith(p, y1, y2)) => o == p && m(x1, y1) && m(x2, y2),
+        (E::Cmp(o, x1, x2), E::Cmp(p, y1, y2)) => o == p && m(x1, y1) && m(x2, y2),
+        (E::And(x1, x2), E::And(y1, y2))
+        | (E::Or(x1, x2), E::Or(y1, y2))
+        | (E::Imp(x1, x2), E::Imp(y1, y2))
+        | (E::Iff(x1, x2), E::Iff(y1, y2)) => m(x1, y1) && m(x2, y2),
+        (E::Ite(c, x1, x2), E::Ite(d, y1, y2)) => m(c, d) && m(x1, y1) && m(x2, y2),
+        // Under a ∀ nothing is filled in: the two must already agree.
+        _ => pattern == target,
+    }
+}
+
 /// The first `if` in reading order, the one Lean's `split` takes.
 fn first_ite(e: &E) -> Option<&E> {
     match e {
@@ -764,40 +793,64 @@ pub fn check_theorems_at(defs: &str, theorems: &str, fixed: &BTreeMap<String, i1
     check_parts(&[("in the translation, ", defs), ("", theorems)], fixed)
 }
 
-/// Why a loop's invariants don't prove its function's promise: the first
-/// of the three things a proof by induction needs that fails, with values
-/// that show it.
+/// Why a function's loop invariants don't prove its promise: the first
+/// thing a proof by induction needs that fails, with values that show it.
+/// `in_loop` counts the loops as [`LoopProof::loops`] lists them.
 #[derive(Debug, Clone, PartialEq)]
 pub enum LoopFault {
-    /// Invariant number `invariant` is false before the first time round,
-    /// for these values of the function's parameters.
-    NotAtStart { invariant: usize, values: String },
+    /// Invariant number `invariant` of the loop the function starts is
+    /// false before the first time round, for these values of the
+    /// function's parameters.
+    NotAtStart {
+        in_loop: usize,
+        invariant: usize,
+        values: String,
+    },
     /// From these values, which meet every invariant and the loop's test,
     /// one time round leaves invariant number `invariant` false.
-    NotKept { invariant: usize, values: String },
+    NotKept {
+        in_loop: usize,
+        invariant: usize,
+        values: String,
+    },
+    /// Loop `from` can end with these values, which meet all its
+    /// invariants, and they make invariant number `invariant` of the loop
+    /// that runs next, `in_loop`, false before its first time round.
+    NotHandedOn {
+        from: usize,
+        in_loop: usize,
+        invariant: usize,
+        values: String,
+    },
     /// These values meet every invariant with the loop finished, and the
     /// promise is false there.
-    NotEnough { values: String },
+    NotEnough { in_loop: usize, values: String },
 }
 
-/// What a loop's proof is made of, as Lean text: the function's
-/// parameters, its `requires` conditions, the values it first gives the
-/// loop's helper, the loop's invariants, and the promise about the helper.
-pub struct LoopProof<'a> {
+/// One loop of a proof: its helper, its invariants, and the promise about
+/// the helper's call, as Lean text.
+pub struct LoopPart<'a> {
     pub helper: &'a str,
-    pub params: &'a [String],
-    pub requires: &'a [String],
-    pub first: &'a [String],
     pub invariants: &'a [String],
     pub goal: &'a str,
 }
 
-/// Find what is wrong with a loop's invariants (docs/CONTRACTS.md, step 4):
-/// each must be true when the loop starts, each must be kept by every way
-/// through one time round, and together they must give the promise when
-/// the loop ends. Each is one arithmetic goal. None when all three hold as
-/// far as `omega` can tell, or it can't give values.
-pub fn loop_fault(defs: &str, proof: &LoopProof) -> Option<LoopFault> {
+/// What a proof about a function's loops is made of, as Lean text: the
+/// function's parameters, its `requires` conditions, the helper it calls
+/// and the values it first gives it, and each loop.
+pub struct LoopProof<'a> {
+    pub params: &'a [String],
+    pub requires: &'a [String],
+    pub helper: &'a str,
+    pub first: &'a [String],
+    pub loops: &'a [LoopPart<'a>],
+}
+
+/// The loop a branch ends by calling (its number), and each of that
+/// loop's variables with the value given.
+type Handover = (usize, BTreeMap<String, E>);
+
+fn definitions(defs: &str) -> Checker {
     let mut c = Checker {
         defs: BTreeMap::new(),
         theorems: BTreeMap::new(),
@@ -811,7 +864,34 @@ pub fn loop_fault(defs: &str, proof: &LoopProof) -> Option<LoopFault> {
     for item in items(defs) {
         let _ = c.item(&item);
     }
-    let def = c.defs.get(proof.helper)?;
+    c
+}
+
+/// For each branch of the definition `name`, in `fun_induction`'s order:
+/// the function it ends by calling, when it is nothing but a call.
+pub fn branch_calls(defs: &str, name: &str) -> Option<Vec<Option<String>>> {
+    let c = definitions(defs);
+    let mut leaves = Vec::new();
+    branches(&c.defs.get(name)?.body, &mut Vec::new(), &mut leaves);
+    Some(
+        leaves
+            .into_iter()
+            .map(|(_, leaf)| match leaf {
+                E::App(f, _) => Some(f),
+                _ => None,
+            })
+            .collect(),
+    )
+}
+
+/// Find what is wrong with the invariants (docs/CONTRACTS.md, step 4):
+/// each must be true when its loop starts (from the function's first
+/// values, or from where the loop before it ends), each must be kept by
+/// every way through one time round, and together they must give the
+/// promise when the loops end. Each is one arithmetic goal. None when all
+/// hold as far as `omega` can tell, or it can't give values.
+pub fn loop_fault(defs: &str, proof: &LoopProof) -> Option<LoopFault> {
+    let c = definitions(defs);
     let prop = |text: &String| -> Option<E> {
         let toks = lex(text, 0).ok()?;
         let mut p = Parser {
@@ -824,12 +904,25 @@ pub fn loop_fault(defs: &str, proof: &LoopProof) -> Option<LoopFault> {
     };
     let all = |texts: &[String]| texts.iter().map(prop).collect::<Option<Vec<E>>>();
     let requires = all(proof.requires)?;
-    let invariants = all(proof.invariants)?;
     let first = all(proof.first)?;
-    let goal = prop(&proof.goal.to_string())?;
-    if first.len() != def.params.len() {
-        return None;
+    struct Part<'a> {
+        def: &'a Def,
+        helper: &'a str,
+        invariants: Vec<E>,
+        goal: E,
     }
+    let parts = proof
+        .loops
+        .iter()
+        .map(|l| {
+            Some(Part {
+                def: c.defs.get(l.helper)?,
+                helper: l.helper,
+                invariants: all(l.invariants)?,
+                goal: prop(&l.goal.to_string())?,
+            })
+        })
+        .collect::<Option<Vec<Part>>>()?;
     let int = |v: &String| Entry {
         name: Some(v.clone()),
         ty: Ty::Int,
@@ -856,50 +949,127 @@ pub fn loop_fault(defs: &str, proof: &LoopProof) -> Option<LoopFault> {
             Err(r.short.strip_prefix(FALSE_WHEN).map(str::to_string))
         }
     };
-    let at = |values: &[E]| -> BTreeMap<String, E> {
-        def.params
-            .iter()
-            .cloned()
-            .zip(values.iter().cloned())
-            .collect()
+    let at = |part: &Part, values: &[E]| -> Option<BTreeMap<String, E>> {
+        (values.len() == part.def.params.len()).then(|| {
+            part.def
+                .params
+                .iter()
+                .cloned()
+                .zip(values.iter().cloned())
+                .collect()
+        })
     };
-    // 1. True when the loop starts.
-    let start = at(&first);
+    // 1. True when the function starts its loop.
+    let entry = parts.iter().position(|p| p.helper == proof.helper)?;
+    let start = at(&parts[entry], &first)?;
     let facts: Vec<&E> = requires.iter().collect();
-    for (invariant, inv) in invariants.iter().enumerate() {
+    for (invariant, inv) in parts[entry].invariants.iter().enumerate() {
         if let Err(values) = fails(proof.params, &facts, subst(inv, &start)) {
-            return values.map(|values| LoopFault::NotAtStart { invariant, values });
+            return values.map(|values| LoopFault::NotAtStart {
+                in_loop: entry,
+                invariant,
+                values,
+            });
         }
     }
-    // 2. Kept by each way through one time round, and 3. enough at the end.
-    let mut leaves = Vec::new();
-    branches(&def.body, &mut Vec::new(), &mut leaves);
-    let call = E::App(
-        proof.helper.to_string(),
-        def.params.iter().map(|v| E::Var(v.clone())).collect(),
-    );
-    let mut not_enough = None;
-    for (conds, leaf) in &leaves {
-        let facts: Vec<&E> = invariants.iter().chain(conds).collect();
-        match leaf {
-            E::App(f, args) if f == proof.helper && args.len() == def.params.len() => {
-                let next = at(args);
-                for (invariant, inv) in invariants.iter().enumerate() {
-                    if let Err(values) = fails(&def.params, &facts, subst(inv, &next)) {
-                        return values.map(|values| LoopFault::NotKept { invariant, values });
+    // The function's `requires` are facts inside a loop too, while they
+    // still hold of its variables: at the values the loop is reached with,
+    // and after each time round.
+    let still = |vars: &[String], conds: &[E], values: &BTreeMap<String, E>| {
+        let facts: Vec<&E> = requires.iter().chain(conds).collect();
+        requires
+            .iter()
+            .all(|r| fails(vars, &facts, subst(r, values)).is_ok())
+    };
+    let mut reached = vec![true; parts.len()];
+    reached[entry] = still(proof.params, &[], &start);
+    // 2. Kept by each way through one time round, handed on to the loop
+    // that runs next, and 3. enough at the end. The loops in the order
+    // they run: each is listed after the ones it runs into.
+    for (k, part) in parts.iter().enumerate().rev() {
+        let vars = &part.def.params;
+        let mut leaves = Vec::new();
+        branches(&part.def.body, &mut Vec::new(), &mut leaves);
+        // Each branch with the loop it ends by calling, and the values.
+        let leaves: Vec<(Vec<E>, E, Option<Handover>)> = leaves
+            .into_iter()
+            .map(|(conds, leaf)| {
+                let next = match &leaf {
+                    E::App(f, args) => parts
+                        .iter()
+                        .position(|p| p.helper == f)
+                        .and_then(|m| Some((m, at(&parts[m], args)?))),
+                    _ => None,
+                };
+                (conds, leaf, next)
+            })
+            .collect();
+        let carried = reached[k]
+            && leaves.iter().all(|(conds, _, next)| match next {
+                Some((m, next)) if *m == k => still(vars, conds, next),
+                _ => true,
+            });
+        for (conds, _, next) in &leaves {
+            if let Some((m, next)) = next
+                && *m != k
+                && !(carried && still(vars, conds, next))
+            {
+                reached[*m] = false;
+            }
+        }
+        let call = E::App(
+            part.helper.to_string(),
+            vars.iter().map(|v| E::Var(v.clone())).collect(),
+        );
+        let mut later = None;
+        for (conds, leaf, next) in &leaves {
+            let facts: Vec<&E> = requires
+                .iter()
+                .filter(|_| carried)
+                .chain(&part.invariants)
+                .chain(conds)
+                .collect();
+            match next {
+                Some((m, next)) if *m == k => {
+                    for (invariant, inv) in part.invariants.iter().enumerate() {
+                        if let Err(values) = fails(vars, &facts, subst(inv, next)) {
+                            return values.map(|values| LoopFault::NotKept {
+                                in_loop: k,
+                                invariant,
+                                values,
+                            });
+                        }
+                    }
+                }
+                Some((m, next)) => {
+                    for (invariant, inv) in parts[*m].invariants.iter().enumerate() {
+                        if later.is_none()
+                            && let Err(values) = fails(vars, &facts, subst(inv, next))
+                        {
+                            later = Some(values.map(|values| LoopFault::NotHandedOn {
+                                from: k,
+                                in_loop: *m,
+                                invariant,
+                                values,
+                            }));
+                        }
+                    }
+                }
+                None => {
+                    if later.is_none()
+                        && let Err(values) = fails(vars, &facts, replace(&part.goal, &call, leaf))
+                    {
+                        later =
+                            Some(values.map(|values| LoopFault::NotEnough { in_loop: k, values }));
                     }
                 }
             }
-            _ => {
-                if not_enough.is_none()
-                    && let Err(values) = fails(&def.params, &facts, replace(&goal, &call, leaf))
-                {
-                    not_enough = Some(values.map(|values| LoopFault::NotEnough { values }));
-                }
-            }
+        }
+        if let Some(fault) = later {
+            return fault;
         }
     }
-    not_enough.flatten()
+    None
 }
 
 fn check_parts(parts: &[(&str, &str)], fixed: &BTreeMap<String, i128>) -> Checked {
@@ -1481,9 +1651,44 @@ impl Checker {
                 }
                 // Each variable's value goes into what follows it.
                 let mut values: BTreeMap<String, E> = BTreeMap::new();
+                // `_` for a variable: its value is read off the goal, which
+                // is what the theorem says at the values wanted.
+                let blanks: Vec<&str> = takes
+                    .iter()
+                    .zip(args)
+                    .filter(|(entry, arg)| entry.ty == Ty::Int && arg.as_str() == "_")
+                    .filter_map(|(entry, _)| entry.name.as_deref())
+                    .collect();
+                if !blanks.is_empty() {
+                    // Every variable is matched, so one written out doesn't
+                    // get in the way; only the `_` ones are taken from here.
+                    let all: Vec<&str> = takes
+                        .iter()
+                        .filter(|entry| entry.ty == Ty::Int)
+                        .filter_map(|entry| entry.name.as_deref())
+                        .collect();
+                    let mut found = BTreeMap::new();
+                    if !match_blanks(&says, &g.target, &all, &mut found) {
+                        return Err(format!(
+                            "line {line}: `{name}` says {}, and no values for its `_` make \
+                             that the goal, {}",
+                            text(&says),
+                            text(&g.target)
+                        ));
+                    }
+                    if let Some(missing) = blanks.iter().find(|v| !found.contains_key(**v)) {
+                        return Err(format!(
+                            "line {line}: the goal doesn't show what `{missing}` is in \
+                             `{name}`; write its value instead of `_`"
+                        ));
+                    }
+                    found.retain(|v, _| blanks.contains(&v.as_str()));
+                    values = found;
+                }
                 for (entry, arg) in takes.iter().zip(args) {
                     let binder = entry.name.as_deref().unwrap_or("_");
                     match &entry.ty {
+                        Ty::Int if arg == "_" => {}
                         Ty::Int => {
                             let toks = lex(arg, line)?;
                             let mut p = Parser {
@@ -3351,6 +3556,27 @@ theorem o12 (a b : Int) (h : a ≤ b ↔ b ≤ 0) (h2 : a = 5) (h3 : b = 7) : Fa
         assert!(
             says("exact twice_small k hk")
                 .contains("there's no theorem named `twice_small` proved above this line")
+        );
+        // `_` for a variable: its value is read off the goal.
+        assert_eq!(says("exact twice_big _ hk"), "");
+        assert_eq!(says("exact twice_big _ (by omega)"), "");
+        let blank = check(&format!(
+            "{defs}theorem t (k : Int) (hk : k ≥ 3) : twice (k - 3) ≥ k - 3 := by\n  \
+             exact twice_big _ (by omega)\n"
+        ));
+        assert!(blank.ok(), "{:?}", blank.errors);
+        assert!(
+            blank.steps.contains("`twice_big` needs k - 3 ≥ 0"),
+            "{}",
+            blank.steps
+        );
+        let no_fit = check(&format!(
+            "{defs}theorem t (k : Int) (hk : k ≥ 0) : twice k ≥ 0 := by\n  exact twice_big _ hk\n"
+        ));
+        assert!(
+            no_fit.errors[0].contains("no values for its `_` make that the goal"),
+            "{:?}",
+            no_fit.errors
         );
         // The goal must be what the theorem says with those values.
         let other = check(&format!(

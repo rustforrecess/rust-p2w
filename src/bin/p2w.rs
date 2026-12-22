@@ -76,10 +76,10 @@ fn prove_promises(source: &str, steps: bool, as_lean: bool) -> i32 {
                 "`{}`: `{}` holds{every}{meets}. Proved{}.",
                 p.function,
                 p.python,
-                if p.induction.is_some() {
-                    ", by induction on the loop from its invariants"
-                } else {
-                    ""
+                match p.induction.as_ref().map(|ind| ind.loops.len()) {
+                    Some(1) => ", by induction on the loop from its invariants",
+                    Some(_) => ", by induction on each loop from its invariants",
+                    None => "",
                 }
             ),
             Verdict::False(values) => {
@@ -96,30 +96,74 @@ fn prove_promises(source: &str, steps: bool, as_lean: bool) -> i32 {
             }
             Verdict::Undecided => {
                 use rust_p2w::prove::LoopFault;
-                let written = |i: &usize| {
-                    p.induction
-                        .as_ref()
-                        .and_then(|ind| ind.invariants.get(*i))
+                let loops = p.induction.as_ref().map_or(&[][..], |ind| &ind.loops);
+                // Which loop, when the function has more than one.
+                let the_loop = |k: &usize| match (loops.len(), loops.get(*k)) {
+                    (2.., Some(l)) => format!("the loop on line {}", l.line),
+                    _ => "the loop".to_string(),
+                };
+                let written = |k: &usize, i: &usize| {
+                    loops
+                        .get(*k)
+                        .and_then(|l| l.invariants.get(*i))
                         .map(|(_, python)| python.as_str())
                         .unwrap_or("?")
                 };
                 let why = match (&c.fault, &p.induction) {
-                    (Some(LoopFault::NotAtStart { invariant, values }), _) => format!(
-                        "`invariant({})` is already false when the loop starts, for {values}",
-                        written(invariant)
+                    (
+                        Some(LoopFault::NotAtStart {
+                            in_loop,
+                            invariant,
+                            values,
+                        }),
+                        _,
+                    ) => format!(
+                        "`invariant({})` is already false when {} starts, for {values}",
+                        written(in_loop, invariant),
+                        the_loop(in_loop)
                     ),
-                    (Some(LoopFault::NotKept { invariant, values }), _) => format!(
-                        "one time round the loop can break `invariant({})`: with {values} \
+                    (
+                        Some(LoopFault::NotKept {
+                            in_loop,
+                            invariant,
+                            values,
+                        }),
+                        _,
+                    ) => format!(
+                        "one time round {} can break `invariant({})`: with {values} \
                          every invariant holds, and after that time round this one doesn't. \
                          If the loop never gets to those values, another invariant has to say so",
-                        written(invariant)
+                        the_loop(in_loop),
+                        written(in_loop, invariant)
                     ),
-                    (Some(LoopFault::NotEnough { values }), _) => format!(
+                    (
+                        Some(LoopFault::NotHandedOn {
+                            from,
+                            in_loop,
+                            invariant,
+                            values,
+                        }),
+                        _,
+                    ) => format!(
+                        "`invariant({})` can be false when {} starts: {} can end with \
+                         {values}, which meets all of its own invariants. If it never ends \
+                         there, an invariant or a `requires` has to say so",
+                        written(in_loop, invariant),
+                        the_loop(in_loop),
+                        the_loop(from)
+                    ),
+                    (Some(LoopFault::NotEnough { in_loop, values }), _) => format!(
                         "the invariants hold every time round, but they don't give the \
-                         promise when the loop ends: {values} meets them all with the loop \
+                         promise when {} ends: {values} meets them all with the loop \
                          finished, and the promise is false there. Another invariant has to \
-                         rule those values out"
+                         rule those values out",
+                        the_loop(in_loop)
                     ),
+                    (None, Some(ind)) if ind.loops.len() > 1 => {
+                        "the loops' invariants don't prove it by themselves, \
+                         so it needs a stronger invariant or a proof written out"
+                            .to_string()
+                    }
                     (None, Some(_)) => "the loop's invariants don't prove it by themselves, \
                                         so it needs a stronger invariant or a proof written out"
                         .to_string(),
