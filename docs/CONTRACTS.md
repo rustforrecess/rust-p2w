@@ -1,8 +1,9 @@
 # Contracts: what a function needs, promises, and why its loops end — proposal
 
-**Status (2026-12-14): step 1 built except `decreases`: `requires`,
-`ensures`, `invariant` and `implies` are checked while running, on every
-surface, with CPython's AssertionError and message. Each message is
+**Status (2026-12-22): steps 1 to 4 built: `requires`, `ensures`,
+`invariant`, `implies` and `decreases` (on a loop, one number) are checked
+while running, on every surface, with CPython's AssertionError and
+message. Each message is
 written once, in contracts.py, which p2w compiles except its CPython-only
 section ("Call-site facts"). Level 1 of "How sure" is built, with its
 strength check.** Facts about p2w below were
@@ -61,12 +62,24 @@ def sum_to(n: int) -> int:
 | `requires(c)` | first lines of the body | what the caller must give | at entry | a hypothesis of every theorem about the function |
 | `ensures(lambda args..., result: c)` | a decorator on the `def` | what the function promises | at each `return`, against the arguments as passed | the goal of a theorem the translator writes, for the student to prove |
 | `invariant(c)` | first lines of a loop's body | what holds each time round | each time round | the induction hypothesis of `fun_induction` on the loop's helper |
-| `decreases(e)` | first lines of a loop's body | what shrinks, never below 0 | that it is ≥ 0, and smaller than last time round | `termination_by (e).toNat`, no search |
+| `decreases(e)` | first lines of a loop's body | what shrinks, never below 0 | that it is ≥ 0, and smaller than last time round | `termination_by (e + 1).toNat`, no search |
 
-`decreases` also covers recursion, as the first line of a function that
-calls itself, and a tuple, `decreases(n - i, m - j)`, is the two-part
+Still to build: `decreases` for recursion, as the first line of a function
+that calls itself, and a tuple, `decreases(n - i, m - j)`, the two-part
 order (the first shrinks, or it stays and the second shrinks) that some
-loops need.
+loops need. Until then `decreases` is one number, among a loop's own
+lines.
+
+How `decreases` runs (built 2026-12-22): p2w works the number out once
+each time round, and keeps it in a variable of the function for the next
+time; that variable is set afresh just before the loop, so a loop that
+starts again (inside another loop, or on the next call) starts fresh.
+CPython has no place to put a line before the loop, so `contracts.decreases`
+keeps the number for the calling frame and line, and asks Python to report
+the lines that frame runs (`sys.monitoring`, for that function only): a
+line outside the loop means the loop was left, and its number is
+forgotten. Measured: the same output on both for a loop run again by a
+`while True`, by a `for`, by a second call, and at the top level.
 
 ## `ensures` is a decorator; the others are calls
 
@@ -227,7 +240,9 @@ which contract failed:
 - `invariant(total >= 0)`: *AssertionError: the loop on line 9 should keep
   total >= 0, but on pass 4 total = -2.*
 - `decreases(n - i)`: *AssertionError: the loop on line 9 should make
-  n - i smaller each time round, but it went from 3 to 3* (or *below 0*).
+  n - i smaller each time round, but it went from 3 to 3 (line 12).* Or,
+  below 0: *the loop on line 9 should keep n - i at 0 or more, but it is
+  -1 (line 12).*
 
 Checks cost time on a board, as `assert` does. A switch to turn them off on
 the device is a later question; the browser keeps them on.
@@ -384,9 +399,12 @@ level 2. Sequent's arithmetic is ground-only (it evaluates `3 < 5`, not
 The translator (docs/VERIFY.md) reads the contracts as data; they are not
 translated as statements.
 
-- **`decreases(e)`** becomes `termination_by (e).toNat` directly; the
+- **`decreases(e)`** becomes `termination_by (e + 1).toNat` directly; the
   candidate search is skipped, and a refusal is about the student's own
-  measure. A tuple becomes a lexicographic measure.
+  measure. `(e + 1).toNat` goes down exactly when e is 0 or more and the
+  next e is smaller, which is what the running check asks; `(e).toNat`
+  would also refuse a loop whose e reaches 0 on its last time round. A
+  tuple becomes a lexicographic measure (not built).
 - **`requires(c)`** becomes a hypothesis `(h : c)` on every theorem the
   translator writes about the function, and a premise of each induction
   hypothesis (as `fun_induction` already makes them, measured).
@@ -444,9 +462,18 @@ Each step's gate is a run, not a review.
      a corpus of functions with planted bugs, every bug inside the range
      is caught, and every deliberately weak contract in a test set has a
      wrong version shown.
-2. **`decreases` in the translator**, replacing the search when present.
+2. **`decreases` in the translator** (built 2026-12-22, with its running
+   check: a loop, one number), replacing the search when present. Lean has
+   to see the measure go down from any values of the loop's variables, not
+   only the ones a run reaches: `while n != 0: decreases(n)` stepping by 2
+   passes every run from an even n and is refused, "false when n = -1".
    Gate: lean_diff and lean_prove_diff, including a loop the search can't
-   do.
+   do (`drive` in tests/lean/contracts.py: a boost is spent to add to the
+   charge, and the measure is the charge plus two for each boost).
+   Found on the way: the checker's `omega` took the opposite of a goal
+   after joining its `if` cases, which multiplied them (six `toNat`s ran
+   out of memory); it now takes each `if` both ways first, two cases
+   each.
 3. **`requires` and `ensures` as theorems** (built: `src/lean.rs`,
    `Promise` and `check_promises`; `p2w prove FILE.py`). Each promise is
    stated as above and written under its function in `p2w lean`'s output.

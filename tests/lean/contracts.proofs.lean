@@ -69,3 +69,11 @@ theorem fill_ensures (size : Int) (h : size ≥ 10) : fill size ≤ size := by
   unfold fill
   exact fill_loop_ensures size 0 h (by omega)
 
+theorem drive_loop_ensures (charge boost steps : Int) (inv : steps ≥ 0) : drive.loop charge boost steps ≥ 0 := by
+  fun_induction drive.loop charge boost steps
+  all_goals omega
+
+theorem drive_ensures (charge boost : Int) : drive charge boost ≥ 0 := by
+  unfold drive
+  exact drive_loop_ensures charge boost 0 (by omega)
+

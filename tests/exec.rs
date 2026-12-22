@@ -1351,6 +1351,32 @@ fn contracts_fail_with_cpythons_message() {
     );
 }
 
+/// `decreases(e)` (docs/CONTRACTS.md): the loop's measure must be 0 or more
+/// and smaller than the time before, each time round; a loop that starts
+/// again starts fresh. Every expected line is what CPython 3.12 prints with
+/// stdlib/ on its path.
+#[test]
+fn decreases_fails_with_cpythons_message() {
+    for (src, want) in [
+        (
+            "from contracts import decreases\n\n\ndef spin(n: int) -> int:\n    turns = 0\n    while turns < n:\n        decreases(n - turns)\n        if turns == 2:\n            turns = turns - 1\n        turns = turns + 1\n    return turns\n\n\nprint(spin(2))\nprint(spin(5))\n",
+            "2\n\nAssertionError: the loop on line 6 should make n - turns smaller each time round, but it went from 3 to 3 (line 7).\n",
+        ),
+        (
+            "from contracts import decreases\n\n\ndef back(n: int) -> int:\n    while n != 0:\n        decreases(n)\n        n = n - 2\n    return n\n\n\nprint(back(4))\nprint(back(3))\n",
+            "0\n\nAssertionError: the loop on line 5 should keep n at 0 or more, but it is -1 (line 6).\n",
+        ),
+    ] {
+        assert_eq!(run_expect_error(src), want, "program:\n{src}");
+    }
+    assert_eq!(
+        run(
+            "from contracts import invariant, decreases\n\n\ndef grid(rows: int, cols: int) -> int:\n    cells = 0\n    r = 0\n    while True:\n        c = 0\n        while c < cols:\n            decreases(cols - c)\n            cells = cells + 1\n            c = c + 1\n        r = r + 1\n        if r >= rows:\n            break\n    for k in range(rows):\n        for j in range(cols):\n            invariant(cells > 0)\n            decreases(cols - j)\n            cells = cells + 1\n    return cells\n\n\nprint(grid(3, 2), grid(2, 4))\nm = 3\nwhile m > 0:\n    decreases(m)\n    m = m - 1\nm = 3\nwhile m > 0:\n    decreases(m)\n    m = m - 1\nprint(m)\n"
+        ),
+        "12 16\n0\n"
+    );
+}
+
 /// `raise`: the program stops, printing the last line of CPython's
 /// traceback, `Class: message`. CPython prints `str()` of the argument
 /// (`repr()` for KeyError) and no colon when that is empty. Every expected

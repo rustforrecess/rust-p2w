@@ -2260,26 +2260,34 @@ fn dnf(p: &E, positive: bool, why: &str) -> Option<Vec<Vec<Lit>>> {
     })
 }
 
-/// `P[if c then a else b]` as `(c ∧ P[a]) ∨ (¬c ∧ P[b])`, for every `if`:
-/// Lean's omega reasons by cases on an `if` in a fact or the goal (measured:
-/// it proves `clamp x lo hi ≤ hi` after one `split`), rather than treating
-/// it as an opaque number.
-fn split_ites(p: &E) -> E {
-    match first_ite(p).cloned() {
-        Some(ite @ E::Ite(..)) => {
-            let E::Ite(c, x, y) = &ite else {
-                unreachable!()
-            };
-            E::Or(
-                b(E::And(c.clone(), b(split_ites(&replace(p, &ite, x))))),
-                b(E::And(
-                    b(E::Not(c.clone())),
-                    b(split_ites(&replace(p, &ite, y))),
-                )),
-            )
+/// The cases of `p` (or of its opposite), with every `if` in it taken both
+/// ways: `P[if c then a else b]` holds when `c ∧ P[a]` or `¬c ∧ P[b]`, and
+/// fails when `c ∧ ¬P[a]` or `¬c ∧ ¬P[b]`, so each `if` doubles the cases
+/// whichever is asked. Lean's omega reasons by cases on an `if` in a fact
+/// or the goal (measured: it proves `clamp x lo hi ≤ hi` after one
+/// `split`), rather than treating it as an opaque number. None if it isn't
+/// arithmetic, or has more cases than this checker takes.
+fn cases_of(p: &E, positive: bool, why: &str) -> Option<Vec<Vec<Lit>>> {
+    let Some(ite) = first_ite(p).cloned() else {
+        return dnf(p, positive, why);
+    };
+    let E::Ite(c, x, y) = &ite else {
+        unreachable!("first_ite gives an `if`")
+    };
+    let mut out = Vec::new();
+    for (holds, branch) in [(true, x), (false, y)] {
+        let when = dnf(c, holds, why)?;
+        let rest = cases_of(&replace(p, &ite, branch), positive, why)?;
+        for w in &when {
+            for r in &rest {
+                out.push(w.iter().chain(r).cloned().collect());
+            }
         }
-        _ => p.clone(),
+        if out.len() > MAX_CASES {
+            return None;
+        }
     }
+    Some(out)
 }
 
 struct OmegaReport {
@@ -2297,17 +2305,17 @@ fn omega(g: &Goal) -> OmegaReport {
     while let E::Forall(_, body) = target {
         target = *body;
     }
-    let target = split_ites(&lower_to_nat(&target));
+    let target = lower_to_nat(&target);
     let mut parts: Vec<Vec<Vec<Lit>>> = Vec::new();
     for e in &g.ctx {
         if let Ty::Prop(p) = &e.ty {
             let why = e.name.clone().unwrap_or_else(|| "h✝".to_string());
-            if let Some(d) = dnf(&split_ites(&lower_to_nat(p)), true, &why) {
+            if let Some(d) = cases_of(&lower_to_nat(p), true, &why) {
                 parts.push(d);
             }
         }
     }
-    let Some(goal) = dnf(&target, false, "the goal's opposite") else {
+    let Some(goal) = cases_of(&target, false, "the goal's opposite") else {
         return OmegaReport {
             proved: false,
             short: "the goal isn't about whole numbers".into(),
@@ -3150,6 +3158,26 @@ theorem o12 (a b : Int) (h : a ≤ b ↔ b ≤ 0) (h2 : a = 5) (h3 : b = 7) : Fa
     /// for each variable and a proof of each hypothesis, in its order. The
     /// goal must be exactly what it then says (measured in Lean 4.36.0:
     /// tests/lean/contracts.proofs.lean).
+    /// Each `toNat` is an `if`, and each `if` doubles the cases: six of
+    /// them are 64 cases, the same whether the goal or its opposite is
+    /// asked. (Taking the opposite of the cases already joined multiplied
+    /// them out of memory.)
+    #[test]
+    fn a_goal_with_many_ifs_is_decided_case_by_case() {
+        let def = |m: &str| {
+            format!(
+                "def drive.loop (charge boost steps : Int) : Int :=\n  if charge > 0 ∧ boost ≥ 0 then\n    if boost > 0 then\n      drive.loop (charge + 1) (boost - 1) (steps + 1)\n    else\n      drive.loop (charge - 1) boost (steps + 1)\n  else\n    steps\ntermination_by {m}\ndecreasing_by all_goals omega\n"
+            )
+        };
+        let r = check(&def("charge.toNat + boost.toNat + steps.toNat"));
+        assert!(
+            r.errors.iter().any(|e| e.contains("it is false when")),
+            "{:?}",
+            r.errors
+        );
+        assert!(check(&def("(charge + 2 * boost + 1).toNat")).ok());
+    }
+
     #[test]
     fn exact_applies_a_theorem_proved_above() {
         let defs = "def twice (n : Int) : Int :=\n  n + n\n\n\

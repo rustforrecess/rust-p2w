@@ -1159,10 +1159,27 @@ impl Translator<'_> {
             .cloned()
             .ok_or("the loop changes nothing, so it could never finish")?;
         let with = |m: &str| format!("{text}termination_by {m}\ndecreasing_by all_goals omega\n");
-        let chosen = candidates
-            .iter()
-            .find(|m| crate::prove::check(&with(m)).ok())
-            .unwrap_or(&first_candidate);
+        // `decreases(e)` among the loop's first lines is the measure, with
+        // no search: `(e + 1).toNat` goes down exactly when e is 0 or more
+        // and the next e is smaller, which is what the running check asks.
+        let mut stated = None;
+        for s in lbody {
+            match contract_call(s) {
+                Some(("decreases", e)) => {
+                    let (t, p) = self.term(e)?;
+                    stated = Some(format!("({} + 1).toNat", wrap(t, p, P_ADD)));
+                }
+                Some(("invariant", _)) => {}
+                _ => break,
+            }
+        }
+        let chosen = match &stated {
+            Some(m) => m,
+            None => candidates
+                .iter()
+                .find(|m| crate::prove::check(&with(m)).ok())
+                .unwrap_or(&first_candidate),
+        };
         self.helpers.push(with(chosen));
         // The loop's `invariant(c)` lines, the first lines of its body:
         // each as a condition on the helper's variables.
@@ -1817,6 +1834,34 @@ mod tests {
             t.lean
         );
         assert!(!t.lean.contains("requires") && !t.lean.contains("invariant"));
+    }
+
+    /// `decreases(e)` is the loop's measure, with no search: `(e + 1).toNat`,
+    /// which goes down when e is 0 or more and the next e is smaller. `drive`
+    /// spends a boost to add to its charge, which no searched measure
+    /// follows; `back` states one that Lean refuses, with the value.
+    #[test]
+    fn decreases_is_the_measure_with_no_search() {
+        let t = lean(CONTRACTS);
+        assert!(
+            t.lean
+                .contains("termination_by (charge + 2 * boost + 1).toNat"),
+            "{}",
+            t.lean
+        );
+        assert!(crate::prove::check(&t.lean).ok());
+        let src = "from contracts import decreases\n\n\ndef back(n: int) -> int:\n    while n != 0:\n        decreases(n)\n        n = n - 2\n    return n\n";
+        let t = lean(src);
+        assert!(
+            t.lean.contains("termination_by (n + 1).toNat"),
+            "{}",
+            t.lean
+        );
+        let errors = crate::prove::check(&t.lean).errors;
+        assert!(
+            errors.iter().any(|e| e.contains("it is false when n = -1")),
+            "{errors:?}"
+        );
     }
 
     /// The proofs file states each theorem exactly as the translator does:

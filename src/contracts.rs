@@ -10,6 +10,9 @@
 //! `ast.get_source_segment` gives it), and only the values, `str()` of each
 //! variable, are worked out while running, when the check fails.
 //! `implies(a, b)` becomes a call of the module's `implies`.
+//! `decreases(e)` keeps `e` from the time before in a variable of the
+//! function, set afresh before the loop, and calls `decreases_failed` when
+//! `e` is below 0 or no smaller than it was.
 //!
 //! The messages are written once, in `stdlib/contracts.py`, which is then
 //! spliced in like any Python-written module, minus its CPython-only
@@ -17,7 +20,7 @@
 //! themselves, which read the calling frame and call the same `_failed`
 //! functions.
 
-use crate::ast::{Expr, ExprKind, Stmt, StmtKind, UnOp};
+use crate::ast::{BinOp, Expr, ExprKind, Stmt, StmtKind, UnOp};
 use crate::error::{CompileError, ErrorKind};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -46,6 +49,10 @@ const SOURCE: &str = include_str!("../stdlib/contracts.py");
 pub(crate) const CPYTHON_ONLY: &[&str] = &[
     "requires",
     "invariant",
+    "decreases",
+    "_watch",
+    "_ran_line",
+    "_returned",
     "ensures",
     "_site",
     "_names",
@@ -419,10 +426,41 @@ impl Cx<'_> {
 
     fn block(
         &mut self,
-        stmts: &mut [Stmt],
+        stmts: &mut Vec<Stmt>,
         func: Option<&str>,
         loop_line: Option<usize>,
     ) -> Result<(), CompileError> {
+        // `decreases(e)` among a loop's own lines: its check there, and the
+        // two variables the check keeps given their first values before
+        // the loop, each time the loop starts.
+        let mut i = 0;
+        while i < stmts.len() {
+            let loop_at = stmts[i].line;
+            let mut before = Vec::new();
+            if let StmtKind::While { body, .. }
+            | StmtKind::For { body, .. }
+            | StmtKind::ForEach { body, .. } = &mut stmts[i].kind
+            {
+                let mut out = Vec::with_capacity(body.len());
+                for s in std::mem::take(body) {
+                    match &s.kind {
+                        StmtKind::Expr(e)
+                            if matches!(self.contract(e), Some((Kind::Decreases, _))) =>
+                        {
+                            let args = self.contract(e).map(|(_, a)| a).unwrap_or_default();
+                            let (first, each) = self.decreases(args, s.line, loop_at)?;
+                            before.extend(first);
+                            out.extend(each);
+                        }
+                        _ => out.push(s),
+                    }
+                }
+                *body = out;
+            }
+            let n = before.len();
+            stmts.splice(i..i, before);
+            i += n + 1;
+        }
         for s in stmts.iter_mut() {
             // A contract on its own line becomes its check.
             if let StmtKind::Expr(e) = &s.kind
@@ -528,7 +566,10 @@ impl Cx<'_> {
                 ));
             }
             Kind::Decreases => {
-                return Err(err(line, "`decreases` comes in a later step".into()));
+                return Err(err(
+                    line,
+                    "`decreases` belongs in a loop's first lines".into(),
+                ));
             }
             _ => {}
         }
@@ -599,6 +640,79 @@ impl Cx<'_> {
             line,
             span: (0, 0),
         })
+    }
+
+    /// `decreases(e)` on `line` of the loop on `loop_line`: what goes
+    /// before the loop, and the check in its place. The measure is worked
+    /// out once each time round, then compared with 0 and with the time
+    /// before.
+    fn decreases(
+        &mut self,
+        mut args: Vec<Expr>,
+        line: usize,
+        loop_line: usize,
+    ) -> Result<(Vec<Stmt>, Vec<Stmt>), CompileError> {
+        if args.len() != 1 {
+            return Err(err(
+                line,
+                "`decreases` takes one number that shrinks, like decreases(n - i)".into(),
+            ));
+        }
+        let mut measure = args.remove(0);
+        self.rewrite_expr(&mut measure, line)?;
+        let text = self.text(&measure);
+        let var = |what: &str| format!("decreases.{line}.{what}");
+        let name = |what: &str| mk(ExprKind::Name(var(what)), line);
+        let int = |n: i64| mk(ExprKind::Int(n), line);
+        let stmt = |kind: StmtKind| Stmt {
+            kind,
+            line,
+            span: (0, 0),
+        };
+        let set = |what: &str, to: Expr| stmt(StmtKind::Assign(var(what), to));
+        let cmp =
+            |op: BinOp, a: Expr, b: Expr| mk(ExprKind::Bin(op, Box::new(a), Box::new(b)), line);
+        let fail = || {
+            stmt(StmtKind::Expr(mk(
+                ExprKind::Call(
+                    spliced("decreases_failed"),
+                    vec![
+                        int(loop_line as i64),
+                        mk(ExprKind::Str(text.clone()), line),
+                        int(line as i64),
+                        name("before"),
+                        name("now"),
+                    ],
+                ),
+                line,
+            )))
+        };
+        let when = |cond: Expr, body: Vec<Stmt>| {
+            stmt(StmtKind::If {
+                cond,
+                body,
+                elifs: Vec::new(),
+                else_body: None,
+            })
+        };
+        let first = vec![
+            set("seen", mk(ExprKind::Bool(false), line)),
+            set("before", int(0)),
+        ];
+        let each = vec![
+            set("now", measure),
+            when(cmp(BinOp::Lt, name("now"), int(0)), vec![fail()]),
+            when(
+                name("seen"),
+                vec![when(
+                    cmp(BinOp::Ge, name("now"), name("before")),
+                    vec![fail()],
+                )],
+            ),
+            set("before", name("now")),
+            set("seen", mk(ExprKind::Bool(true), line)),
+        ];
+        Ok((first, each))
     }
 
     /// The student's own text of an expression.
@@ -708,6 +822,24 @@ mod tests {
             .contains("`implies` takes two conditions")
         );
         assert!(refusal("from contracts import assume\n").contains("there's no `assume`"));
+        assert!(
+            refusal(&format!(
+                "{h}def f(n: int) -> int:\n    decreases(n)\n    return n\n"
+            ))
+            .contains("`decreases` belongs in a loop's first lines")
+        );
+        assert!(
+            refusal(&format!(
+                "{h}def f(n: int) -> int:\n    while n > 0:\n        if n > 5:\n            decreases(n)\n        n = n - 1\n    return n\n"
+            ))
+            .contains("`decreases` belongs in a loop's first lines")
+        );
+        assert!(
+            refusal(&format!(
+                "{h}def f(n: int) -> int:\n    while n > 0:\n        decreases(n, 1)\n        n = n - 1\n    return n\n"
+            ))
+            .contains("`decreases` takes one number that shrinks")
+        );
     }
 
     #[test]

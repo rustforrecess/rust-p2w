@@ -9846,6 +9846,39 @@ mod tests {
     }
 
     #[test]
+    fn decreases_stops_both_steppers_with_cpythons_message() {
+        for (src, want) in [
+            (
+                "from contracts import decreases\n\n\ndef spin(n: int) -> int:\n    turns = 0\n    while turns < n:\n        decreases(n - turns)\n        if turns == 2:\n            turns = turns - 1\n        turns = turns + 1\n    return turns\n\n\nprint(spin(2))\nprint(spin(5))\n",
+                "the loop on line 6 should make n - turns smaller each time round, but it went from 3 to 3 (line 7).",
+            ),
+            (
+                "from contracts import decreases\n\n\ndef back(n: int) -> int:\n    while n != 0:\n        decreases(n)\n        n = n - 2\n    return n\n\n\nprint(back(4))\nprint(back(3))\n",
+                "the loop on line 5 should keep n at 0 or more, but it is -1 (line 6).",
+            ),
+        ] {
+            let mut s = Stepper::new(src).expect("parse");
+            while s.is_paused() {
+                s.step();
+            }
+            assert!(
+                matches!(s.status(), Status::Error { message, .. } if message.contains(want)),
+                "{:?}",
+                s.status()
+            );
+            let (_, status) = run_vm_to_end(src);
+            assert!(
+                matches!(&status, Status::Error { message, .. } if message.contains(want)),
+                "{status:?}"
+            );
+        }
+        let (out, status) = run_vm_to_end(
+            "from contracts import invariant, decreases\n\n\ndef grid(rows: int, cols: int) -> int:\n    cells = 0\n    r = 0\n    while True:\n        c = 0\n        while c < cols:\n            decreases(cols - c)\n            cells = cells + 1\n            c = c + 1\n        r = r + 1\n        if r >= rows:\n            break\n    for k in range(rows):\n        for j in range(cols):\n            invariant(cells > 0)\n            decreases(cols - j)\n            cells = cells + 1\n    return cells\n\n\nprint(grid(3, 2), grid(2, 4))\nm = 3\nwhile m > 0:\n    decreases(m)\n    m = m - 1\nm = 3\nwhile m > 0:\n    decreases(m)\n    m = m - 1\nprint(m)\n",
+        );
+        assert_eq!(out, "12 16\n0\n", "{status:?}");
+    }
+
+    #[test]
     fn ensures_stops_both_steppers_with_cpythons_message() {
         let src = "from contracts import ensures\n\n\n@ensures(lambda n, result: result * 2 == n)\ndef half(n: int) -> int:\n    return n // 2\n\n\nprint(half(8))\nprint(half(9))\n";
         let want = "`half` promised result * 2 == n, but returned 4 for n = 9 (line 4).";

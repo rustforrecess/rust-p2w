@@ -2,7 +2,7 @@
 # (docs/CONTRACTS.md). `p2w lean` reads each `requires` as a hypothesis and
 # each `ensures` as a theorem; contracts.proofs.lean proves the ones that
 # unfolding and `omega` settle, which is what `p2w prove contracts.py` tries.
-from contracts import requires, ensures, invariant
+from contracts import requires, ensures, invariant, decreases
 
 
 @ensures(lambda speed, result: result >= 0)
@@ -139,3 +139,21 @@ def paces_weak(laps: int) -> int:
         total = total + 3
         i = i + 1
     return total
+
+
+# The search for what shrinks (each variable, the gaps between them, their
+# sum) finds nothing here: a boost is spent to add one to the charge.
+# `decreases` says it: the charge, plus two for each boost left.
+@ensures(lambda charge, boost, result: result >= 0)
+def drive(charge: int, boost: int) -> int:
+    steps = 0
+    while charge > 0 and boost >= 0:
+        invariant(steps >= 0)
+        decreases(charge + 2 * boost)
+        if boost > 0:
+            boost = boost - 1
+            charge = charge + 1
+        else:
+            charge = charge - 1
+        steps = steps + 1
+    return steps
