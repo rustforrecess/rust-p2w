@@ -115,6 +115,9 @@ pub struct PromiseCheck {
     /// The proof that was accepted, as Lean: the theorem (and, for a loop,
     /// the theorem about its helper first) with its tactics.
     pub proof: Option<String>,
+    /// For a loop whose invariants don't prove the promise: which of the
+    /// three things the proof needs fails first, with values.
+    pub fault: Option<crate::prove::LoopFault>,
 }
 
 /// The functions whose translation the checker refuses, each with the
@@ -262,6 +265,7 @@ pub fn check_promises(source: &str) -> Result<(LeanTranslation, Vec<PromiseCheck
                             verdict: Verdict::Proved,
                             steps: c.steps,
                             proof: Some(proof),
+                            fault: None,
                         };
                     }
                 }
@@ -288,11 +292,34 @@ pub fn check_promises(source: &str) -> Result<(LeanTranslation, Vec<PromiseCheck
             } else {
                 Verdict::Undecided
             };
+            let fault = match (&verdict, &p.induction) {
+                (Verdict::Undecided, Some(ind)) => {
+                    let invariants: Vec<String> = ind
+                        .invariants
+                        .iter()
+                        .map(|(lean, _)| lean.clone())
+                        .collect();
+                    let params: Vec<String> = p.params.iter().map(|q| ident(q)).collect();
+                    crate::prove::loop_fault(
+                        &t.lean,
+                        &crate::prove::LoopProof {
+                            helper: &ind.helper,
+                            params: &params,
+                            requires: &ind.requires,
+                            first: &ind.first,
+                            invariants: &invariants,
+                            goal: &ind.goal,
+                        },
+                    )
+                }
+                _ => None,
+            };
             PromiseCheck {
                 promise: p.clone(),
                 proof: (verdict == Verdict::Proved).then_some(theorem),
                 verdict,
                 steps: c.steps,
+                fault,
             }
         })
         .collect();
@@ -1861,6 +1888,53 @@ mod tests {
         assert!(
             errors.iter().any(|e| e.contains("it is false when n = -1")),
             "{errors:?}"
+        );
+    }
+
+    /// When a loop's invariants don't prove the promise, the first of the
+    /// three things the proof needs that fails is named, with values: true
+    /// at the start, kept by one time round, enough at the end.
+    #[test]
+    fn a_loop_proof_that_fails_says_which_part_fails() {
+        use crate::prove::LoopFault;
+        let fault = |src: &str| {
+            let (_, checks) = check_promises(src).expect("parses");
+            assert_eq!(checks[0].verdict, Verdict::Undecided, "{src}");
+            checks[0].fault.clone()
+        };
+        // Says nothing about `total`: not enough when the loop ends.
+        assert!(matches!(
+            fault(
+                "from contracts import requires, ensures, invariant\n\n\n@ensures(lambda laps, result: result == 3 * laps)\ndef paces(laps: int) -> int:\n    requires(laps >= 0)\n    total = 0\n    i = 0\n    while i < laps:\n        invariant(i <= laps)\n        total = total + 3\n        i = i + 1\n    return total\n"
+            ),
+            Some(LoopFault::NotEnough { .. })
+        ));
+        // `total == 3 * i + 1`, with total and i both 0 at the start.
+        assert_eq!(
+            fault(
+                "from contracts import requires, ensures, invariant\n\n\n@ensures(lambda laps, result: result == 3 * laps)\ndef paces(laps: int) -> int:\n    requires(laps >= 0)\n    total = 0\n    i = 0\n    while i < laps:\n        invariant(total == 3 * i + 1)\n        invariant(i <= laps)\n        total = total + 3\n        i = i + 1\n    return total\n"
+            ),
+            Some(LoopFault::NotAtStart {
+                invariant: 0,
+                values: "laps = 0".into()
+            })
+        );
+        // The loop adds 2, the invariant says 3.
+        assert!(matches!(
+            fault(
+                "from contracts import requires, ensures, invariant\n\n\n@ensures(lambda laps, result: result == 3 * laps)\ndef paces(laps: int) -> int:\n    requires(laps >= 0)\n    total = 0\n    i = 0\n    while i < laps:\n        invariant(total == 3 * i)\n        invariant(i <= laps)\n        total = total + 2\n        i = i + 1\n    return total\n"
+            ),
+            Some(LoopFault::NotKept { invariant: 0, .. })
+        ));
+        // No `requires`: `i <= laps` is false at the start for laps below 0.
+        assert_eq!(
+            fault(
+                "from contracts import requires, ensures, invariant\n\n\n@ensures(lambda laps, result: result == 3 * laps)\ndef paces(laps: int) -> int:\n    total = 0\n    i = 0\n    while i < laps:\n        invariant(total == 3 * i)\n        invariant(i <= laps)\n        total = total + 3\n        i = i + 1\n    return total\n"
+            ),
+            Some(LoopFault::NotAtStart {
+                invariant: 1,
+                values: "laps = -1".into()
+            })
         );
     }
 

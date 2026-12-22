@@ -94,18 +94,42 @@ fn prove_promises(source: &str, steps: bool, as_lean: bool) -> i32 {
                     p.function, p.python
                 );
             }
-            Verdict::Undecided => println!(
-                "`{}`: `{}` is not decided here: {}. In Lean:\n  {}",
-                p.function,
-                p.python,
-                if p.induction.is_some() {
-                    "the loop's invariants don't prove it by themselves, so it needs a \
-                     stronger invariant or a proof written out"
-                } else {
-                    "it needs a proof written out"
-                },
-                p.statement
-            ),
+            Verdict::Undecided => {
+                use rust_p2w::prove::LoopFault;
+                let written = |i: &usize| {
+                    p.induction
+                        .as_ref()
+                        .and_then(|ind| ind.invariants.get(*i))
+                        .map(|(_, python)| python.as_str())
+                        .unwrap_or("?")
+                };
+                let why = match (&c.fault, &p.induction) {
+                    (Some(LoopFault::NotAtStart { invariant, values }), _) => format!(
+                        "`invariant({})` is already false when the loop starts, for {values}",
+                        written(invariant)
+                    ),
+                    (Some(LoopFault::NotKept { invariant, values }), _) => format!(
+                        "one time round the loop can break `invariant({})`: with {values} \
+                         every invariant holds, and after that time round this one doesn't. \
+                         If the loop never gets to those values, another invariant has to say so",
+                        written(invariant)
+                    ),
+                    (Some(LoopFault::NotEnough { values }), _) => format!(
+                        "the invariants hold every time round, but they don't give the \
+                         promise when the loop ends: {values} meets them all with the loop \
+                         finished, and the promise is false there. Another invariant has to \
+                         rule those values out"
+                    ),
+                    (None, Some(_)) => "the loop's invariants don't prove it by themselves, \
+                                        so it needs a stronger invariant or a proof written out"
+                        .to_string(),
+                    (None, None) => "it needs a proof written out".to_string(),
+                };
+                println!(
+                    "`{}`: `{}` is not decided here: {why}. In Lean:\n  {}",
+                    p.function, p.python, p.statement
+                );
+            }
         }
         if steps {
             print!("{}", c.steps);

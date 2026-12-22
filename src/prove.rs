@@ -764,6 +764,144 @@ pub fn check_theorems_at(defs: &str, theorems: &str, fixed: &BTreeMap<String, i1
     check_parts(&[("in the translation, ", defs), ("", theorems)], fixed)
 }
 
+/// Why a loop's invariants don't prove its function's promise: the first
+/// of the three things a proof by induction needs that fails, with values
+/// that show it.
+#[derive(Debug, Clone, PartialEq)]
+pub enum LoopFault {
+    /// Invariant number `invariant` is false before the first time round,
+    /// for these values of the function's parameters.
+    NotAtStart { invariant: usize, values: String },
+    /// From these values, which meet every invariant and the loop's test,
+    /// one time round leaves invariant number `invariant` false.
+    NotKept { invariant: usize, values: String },
+    /// These values meet every invariant with the loop finished, and the
+    /// promise is false there.
+    NotEnough { values: String },
+}
+
+/// What a loop's proof is made of, as Lean text: the function's
+/// parameters, its `requires` conditions, the values it first gives the
+/// loop's helper, the loop's invariants, and the promise about the helper.
+pub struct LoopProof<'a> {
+    pub helper: &'a str,
+    pub params: &'a [String],
+    pub requires: &'a [String],
+    pub first: &'a [String],
+    pub invariants: &'a [String],
+    pub goal: &'a str,
+}
+
+/// Find what is wrong with a loop's invariants (docs/CONTRACTS.md, step 4):
+/// each must be true when the loop starts, each must be kept by every way
+/// through one time round, and together they must give the promise when
+/// the loop ends. Each is one arithmetic goal. None when all three hold as
+/// far as `omega` can tell, or it can't give values.
+pub fn loop_fault(defs: &str, proof: &LoopProof) -> Option<LoopFault> {
+    let mut c = Checker {
+        defs: BTreeMap::new(),
+        theorems: BTreeMap::new(),
+        depth: std::cell::Cell::new(0),
+        out: String::new(),
+        steps: String::new(),
+        warnings: Vec::new(),
+        fixed: BTreeMap::new(),
+        pictures: Vec::new(),
+    };
+    for item in items(defs) {
+        let _ = c.item(&item);
+    }
+    let def = c.defs.get(proof.helper)?;
+    let prop = |text: &String| -> Option<E> {
+        let toks = lex(text, 0).ok()?;
+        let mut p = Parser {
+            toks: &toks,
+            i: 0,
+            line: 0,
+        };
+        let e = p.expr(0).ok()?;
+        (p.i == toks.len()).then_some(e)
+    };
+    let all = |texts: &[String]| texts.iter().map(prop).collect::<Option<Vec<E>>>();
+    let requires = all(proof.requires)?;
+    let invariants = all(proof.invariants)?;
+    let first = all(proof.first)?;
+    let goal = prop(&proof.goal.to_string())?;
+    if first.len() != def.params.len() {
+        return None;
+    }
+    let int = |v: &String| Entry {
+        name: Some(v.clone()),
+        ty: Ty::Int,
+    };
+    let given = |e: &E| Entry {
+        name: None,
+        ty: Ty::Prop(e.clone()),
+    };
+    // The values that make `target` false with `facts` true, if any.
+    const FALSE_WHEN: &str = "it is false when ";
+    let fails = |vars: &[String], facts: &[&E], target: E| -> Result<(), Option<String>> {
+        let r = omega(&Goal {
+            tag: String::new(),
+            ctx: vars
+                .iter()
+                .map(int)
+                .chain(facts.iter().map(|e| given(e)))
+                .collect(),
+            target,
+        });
+        if r.proved {
+            Ok(())
+        } else {
+            Err(r.short.strip_prefix(FALSE_WHEN).map(str::to_string))
+        }
+    };
+    let at = |values: &[E]| -> BTreeMap<String, E> {
+        def.params
+            .iter()
+            .cloned()
+            .zip(values.iter().cloned())
+            .collect()
+    };
+    // 1. True when the loop starts.
+    let start = at(&first);
+    let facts: Vec<&E> = requires.iter().collect();
+    for (invariant, inv) in invariants.iter().enumerate() {
+        if let Err(values) = fails(proof.params, &facts, subst(inv, &start)) {
+            return values.map(|values| LoopFault::NotAtStart { invariant, values });
+        }
+    }
+    // 2. Kept by each way through one time round, and 3. enough at the end.
+    let mut leaves = Vec::new();
+    branches(&def.body, &mut Vec::new(), &mut leaves);
+    let call = E::App(
+        proof.helper.to_string(),
+        def.params.iter().map(|v| E::Var(v.clone())).collect(),
+    );
+    let mut not_enough = None;
+    for (conds, leaf) in &leaves {
+        let facts: Vec<&E> = invariants.iter().chain(conds).collect();
+        match leaf {
+            E::App(f, args) if f == proof.helper && args.len() == def.params.len() => {
+                let next = at(args);
+                for (invariant, inv) in invariants.iter().enumerate() {
+                    if let Err(values) = fails(&def.params, &facts, subst(inv, &next)) {
+                        return values.map(|values| LoopFault::NotKept { invariant, values });
+                    }
+                }
+            }
+            _ => {
+                if not_enough.is_none()
+                    && let Err(values) = fails(&def.params, &facts, replace(&goal, &call, leaf))
+                {
+                    not_enough = Some(values.map(|values| LoopFault::NotEnough { values }));
+                }
+            }
+        }
+    }
+    not_enough.flatten()
+}
+
 fn check_parts(parts: &[(&str, &str)], fixed: &BTreeMap<String, i128>) -> Checked {
     let mut c = Checker {
         defs: BTreeMap::new(),

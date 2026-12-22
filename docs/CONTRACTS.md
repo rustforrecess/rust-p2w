@@ -516,6 +516,18 @@ Each step's gate is a run, not a review.
    judged as before. Gate: the same two, on tests/lean/contracts.py: 13
    functions, 599 cases, 0 disagree; and Lean 4.36.0 accepts the 16
    generated theorems with the output `p2w prove` gives.
+   When the invariants don't prove the promise, `p2w prove` says which
+   of the three things the proof needs fails first (`loop_fault` in
+   `src/prove.rs`, each one arithmetic goal), with values:
+   - an invariant is *already false when the loop starts*, for these
+     values of the parameters;
+   - *one time round can break* an invariant: these values meet every
+     invariant and the loop's test, and after that time round it is
+     false. The values may be ones no run reaches; then another invariant
+     has to say so;
+   - the invariants *don't give the promise when the loop ends*: these
+     values meet them all with the loop finished, and the promise is
+     false there.
    Not yet: a function with code before the loop that branches, two
    loops, a loop inside a loop.
 5. **The bidirectional Math view** (acornstem-ide): the rule pairs, Lean's
