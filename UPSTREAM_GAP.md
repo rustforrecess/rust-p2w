@@ -44,7 +44,7 @@ and gets its front end from the `ast` module for free.
 | | note |
 |---|---|
 | ~~`with` / context managers~~ | LANDED: `with EXPR as NAME:` desugars to `__enter__`/`__exit__` calls; `__exit__` runs on every way out, errors included |
-| `match` / `case` | |
+| `match` / `case` | not planned as a second way to write `if`/`elif`; the error says what to write instead |
 | walrus `:=` | |
 | `yield` / generators | generator *expressions* work; generator *functions* do not |
 | ~~`try` / `except` / `finally`, `raise`~~ | LANDED on all surfaces (docs/EXCEPTIONS.md) |
@@ -52,7 +52,7 @@ and gets its front end from the `ast` module for free.
 | ~~`global`~~ | LANDED on both backends and in the debugger |
 | `nonlocal` | nested defs are lambda-lifted and may only read an enclosing local |
 | ~~`is` / `is not`~~ | LANDED |
-| decorators (`@`) | |
+| decorators (`@`) | only `@property` in a class and the contract decorators (`@ensures(lambda ...)`, docs/CONTRACTS.md); a decorator that is a function of your own is not |
 | `*args` / `**kwargs` | at the definition site; keyword args at *call* sites work |
 | ~~`from X import Y`~~ | LANDED: `from math import sqrt, exp` binds bare names, and `from math import pi` binds the constant (all three surfaces since 2026-11-19); `import numpy as np` and `from math import sqrt as root` since 2026-12-04, rewritten to the plain import in the front end, with the alias as the only bound name (as in CPython); `*` still rejected with a clear message |
 | bytes literals | |

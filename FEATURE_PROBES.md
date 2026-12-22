@@ -10,7 +10,7 @@ See `UPSTREAM_GAP.md` for what these gaps mean and which of upstream p2w's desig
 
 | feature | message |
 |---|---|
-| `match / case` | expected a new line, but found `x` |
+| `match / case` | `match` isn't supported: write the choices with `if`, `elif` and `else`, like `i… |
 | `walrus :=` | expected ')', but found `:` |
 | `yield / generator function` | expected a new line, but found the number 1 |
 | `nonlocal` | expected a new line, but found `x` |

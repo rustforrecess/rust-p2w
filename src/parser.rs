@@ -401,8 +401,35 @@ impl<'a> Parser<'a> {
         Ok(s)
     }
 
+    /// A line `match SOMETHING:`. `match` is an ordinary name in Python
+    /// (`match = 3`, `match(x)`), and a statement keyword only in this
+    /// shape: at the start of a line that ends in a colon.
+    fn starts_match_statement(&self) -> bool {
+        if !matches!(self.peek(), Tok::Name(n) if n == "match") {
+            return false;
+        }
+        let mut last = None;
+        for t in &self.toks[self.pos + 1..] {
+            if matches!(t.tok, Tok::Newline) {
+                break;
+            }
+            last = Some(&t.tok);
+        }
+        matches!(last, Some(Tok::Colon))
+            && !matches!(
+                self.toks.get(self.pos + 1).map(|t| &t.tok),
+                Some(Tok::Colon) | None
+            )
+    }
+
     fn statement_inner(&mut self) -> Result<Stmt> {
         let line = self.line();
+        if self.starts_match_statement() {
+            return Err(self.err(
+                "`match` isn't supported: write the choices with `if`, `elif` and `else`, \
+                 like `if x == 1:` then `elif x == 2:`",
+            ));
+        }
         // `@name` above a `def` is a decorator; `@` elsewhere is matrix
         // multiplication, so a statement can only start with it as one.
         if matches!(self.peek(), Tok::At) {

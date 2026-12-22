@@ -470,6 +470,23 @@ fn ensures_on_a_function_with_a_docstring() {
     );
 }
 
+/// `match` says what to write instead, and `match` as an ordinary name
+/// still works.
+#[test]
+fn match_is_refused_with_what_to_write_instead() {
+    let err = rust_p2w::compile_to_wat("state = 1\nmatch state:\n    case 1:\n        print(1)\n")
+        .expect_err("match isn't in the subset");
+    let text = err.to_string();
+    assert!(
+        text.contains("`match` isn't supported") && text.contains("`if`, `elif` and `else`"),
+        "{text}"
+    );
+    assert_output(
+        "match = 3\ncounts = {1: match}\nif match == 3:\n    print(match, counts[1])\n",
+        "3 3\n",
+    );
+}
+
 // --- pass: an explicit no-op statement ---
 
 /// `**` on an instance: __pow__, else the right operand's __rpow__
