@@ -544,8 +544,18 @@ Each step's gate is a run, not a review.
    leave an invariant of the loop on line 15 false. Gate: `trip` (two
    loops) and `charge_then_rest` (three, the first with a `break`) in
    tests/lean/contracts.py.
-   Not yet: a function with code before the loop that branches, a loop
-   inside a loop.
+   **Code before the loop that branches** (built 2026-12-22): an early
+   `return`, or an `if` that sets a variable before the loop. The loop's
+   theorem is the same; the function's own theorem goes down its branches
+   with `split`, one `·` each. A branch that starts the loop is the loop's
+   theorem at that branch's first values (`· exact geared_loop_ensures
+   steps gear 2 0 0 (by omega) ...`), so every way into the loop has to
+   make the invariants true: one that doesn't is said with values that
+   take that branch. A branch that runs no loop is `· omega`, and if the
+   promise is false there it is false, with the values, since that is a
+   run of the function. The same covers a loop inside an `if`, and a
+   different loop on each side. Gate: `geared` in tests/lean/contracts.py.
+   Not yet: a loop inside a loop.
 5. **The bidirectional Math view** (acornstem-ide): the rule pairs, Lean's
    abbreviations, the glosses. Gate: the round-trip census at zero misses
    and the held-out control, then the browser suite typing in one view and

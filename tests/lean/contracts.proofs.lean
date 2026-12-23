@@ -109,3 +109,31 @@ theorem charge_then_rest_ensures (cells limit : Int) (h : limit ≥ 0) : 0 ≤ c
   unfold charge_then_rest
   exact charge_then_rest_loop_ensures cells limit 0 0 (by omega)
 
+theorem geared_loop_ensures (steps gear stride moved i : Int) (inv : 0 ≤ i ∧ i ≤ steps) (inv2 : 1 ≤ stride ∧ stride ≤ 3) (inv3 : 0 ≤ moved ∧ moved ≤ 3 * i) : geared.loop steps gear stride moved i ≥ 0 := by
+  fun_induction geared.loop steps gear stride moved i
+  all_goals omega
+
+theorem geared_ensures (steps gear : Int) (h : steps ≥ 0) : geared steps gear ≥ 0 := by
+  unfold geared
+  split
+  · omega
+  · split
+    · exact geared_loop_ensures steps gear 1 0 0 (by omega) (by omega) (by omega)
+    · split
+      · exact geared_loop_ensures steps gear 2 0 0 (by omega) (by omega) (by omega)
+      · exact geared_loop_ensures steps gear 3 0 0 (by omega) (by omega) (by omega)
+
+theorem geared_loop_ensures2 (steps gear stride moved i : Int) (inv : 0 ≤ i ∧ i ≤ steps) (inv2 : 1 ≤ stride ∧ stride ≤ 3) (inv3 : 0 ≤ moved ∧ moved ≤ 3 * i) : geared.loop steps gear stride moved i ≤ 3 * steps := by
+  fun_induction geared.loop steps gear stride moved i
+  all_goals omega
+
+theorem geared_ensures2 (steps gear : Int) (h : steps ≥ 0) : geared steps gear ≤ 3 * steps := by
+  unfold geared
+  split
+  · omega
+  · split
+    · exact geared_loop_ensures2 steps gear 1 0 0 (by omega) (by omega) (by omega)
+    · split
+      · exact geared_loop_ensures2 steps gear 2 0 0 (by omega) (by omega) (by omega)
+      · exact geared_loop_ensures2 steps gear 3 0 0 (by omega) (by omega) (by omega)
+

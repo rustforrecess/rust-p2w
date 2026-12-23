@@ -159,15 +159,17 @@ fn prove_promises(source: &str, steps: bool, as_lean: bool) -> i32 {
                          rule those values out",
                         the_loop(in_loop)
                     ),
-                    (None, Some(ind)) if ind.loops.len() > 1 => {
+                    (None | Some(LoopFault::NoLoop { .. }), Some(ind)) if ind.loops.len() > 1 => {
                         "the loops' invariants don't prove it by themselves, \
                          so it needs a stronger invariant or a proof written out"
                             .to_string()
                     }
-                    (None, Some(_)) => "the loop's invariants don't prove it by themselves, \
+                    (None | Some(LoopFault::NoLoop { .. }), Some(_)) => {
+                        "the loop's invariants don't prove it by themselves, \
                                         so it needs a stronger invariant or a proof written out"
-                        .to_string(),
-                    (None, None) => "it needs a proof written out".to_string(),
+                            .to_string()
+                    }
+                    (_, None) => "it needs a proof written out".to_string(),
                 };
                 println!(
                     "`{}`: `{}` is not decided here: {why}. In Lean:\n  {}",

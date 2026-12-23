@@ -203,3 +203,29 @@ def charge_then_rest(cells: int, limit: int) -> int:
             level = level - 1
         k = k + 1
     return level
+
+
+# Code before the loop that branches: an early `return`, then a stride
+# chosen three ways. Each way into the loop has to make the invariants true,
+# and the way that runs no loop has to keep the promise by itself.
+@ensures(lambda steps, gear, result: result >= 0)
+@ensures(lambda steps, gear, result: result <= 3 * steps)
+def geared(steps: int, gear: int) -> int:
+    requires(steps >= 0)
+    if gear <= 0:
+        return 0
+    if gear == 1:
+        stride = 1
+    elif gear == 2:
+        stride = 2
+    else:
+        stride = 3
+    moved = 0
+    i = 0
+    while i < steps:
+        invariant(0 <= i and i <= steps)
+        invariant(1 <= stride and stride <= 3)
+        invariant(0 <= moved and moved <= 3 * i)
+        moved = moved + stride
+        i = i + 1
+    return moved

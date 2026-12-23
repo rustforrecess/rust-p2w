@@ -72,21 +72,19 @@ pub struct Promise {
     pub induction: Option<Induction>,
 }
 
-/// A promise about a function that is nothing but its loops, as a theorem
-/// about each loop's helper (docs/CONTRACTS.md, "In Lean"): from any values
-/// that meet the loop's invariants, the helper's answer keeps the promise.
-/// Induction on the helper proves it, the invariants being what each step
-/// hands the next; where a loop ends by running the next one, that loop's
-/// theorem finishes the case. The function's own theorem is its first
-/// loop's, at the first values.
+/// A promise about a function with loops, as a theorem about each loop's
+/// helper (docs/CONTRACTS.md, "In Lean"): from any values that meet the
+/// loop's invariants, the helper's answer keeps the promise. Induction on
+/// the helper proves it, the invariants being what each step hands the
+/// next; where a loop ends by running the next one, that loop's theorem
+/// finishes the case. The function's own theorem follows its branches to
+/// where each starts a loop: that loop's theorem, at the first values.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Induction {
-    /// The helper the function calls, `f.loop`.
-    pub helper: String,
-    /// The values the function calls it with, as Lean.
-    pub first: Vec<String>,
     /// The function's `requires` conditions, as Lean propositions.
     pub requires: Vec<String>,
+    /// The promise, with `result` standing for the function's call.
+    pub goal: String,
     /// Every loop of the function, each after the loops it runs into: the
     /// order their theorems are written in.
     pub loops: Vec<LoopClaim>,
@@ -253,26 +251,61 @@ fn induction_proof(
             text.push('\n');
         }
     }
-    let entry = ind
-        .loops
-        .iter()
-        .position(|l| l.helper == ind.helper)
-        .unwrap_or(0);
-    let given: String = p
-        .hypotheses
-        .iter()
-        .zip(&with_requires[entry])
-        .filter(|(_, with)| **with)
-        .map(|(h, _)| format!(" {h}"))
-        .collect();
+    // The function's own theorem: down its branches (`split` at each
+    // `if`), and where one starts a loop, that loop's theorem at the first
+    // values; where one runs no loop, arithmetic.
+    let starts = |helper: &str, first: &[String]| -> Option<String> {
+        let m = ind.loops.iter().position(|l| l.helper == helper)?;
+        let given: String = p
+            .hypotheses
+            .iter()
+            .zip(&with_requires[m])
+            .filter(|(_, with)| **with)
+            .map(|(h, _)| format!(" {h}"))
+            .collect();
+        Some(format!(
+            "exact {} {}{given}{}",
+            theorem_of(helper),
+            first.join(" "),
+            " (by omega)".repeat(ind.loops[m].invariants.len())
+        ))
+    };
+    fn ways(
+        shape: &crate::prove::Shape,
+        indent: usize,
+        bullet: bool,
+        starts: &dyn Fn(&str, &[String]) -> Option<String>,
+        text: &mut String,
+    ) {
+        use crate::prove::Shape;
+        text.push_str(&" ".repeat(indent));
+        let inner = if bullet {
+            text.push_str("· ");
+            indent + 2
+        } else {
+            indent
+        };
+        match shape {
+            Shape::If(yes, no) => {
+                text.push_str("split\n");
+                ways(yes, inner, true, starts, text);
+                ways(no, inner, true, starts, text);
+            }
+            Shape::Call(f, first) => {
+                text.push_str(&starts(f, first).unwrap_or_else(|| "omega".to_string()));
+                text.push('\n');
+            }
+            Shape::Value => text.push_str("omega\n"),
+        }
+    }
     text.push_str(&format!(
-        "{} := by\n  unfold {}\n  exact {} {}{given}{}\n",
+        "{} := by\n  unfold {}\n",
         p.statement,
-        ident(&p.function),
-        theorem_of(&ind.helper),
-        ind.first.join(" "),
-        " (by omega)".repeat(ind.loops[entry].invariants.len())
+        ident(&p.function)
     ));
+    let shape =
+        crate::prove::shape(defs, &ident(&p.function)).unwrap_or(crate::prove::Shape::Value);
+    ways(&shape, 2, false, &starts, &mut text);
     text
 }
 
@@ -377,20 +410,21 @@ pub fn check_promises(source: &str) -> Result<(LeanTranslation, Vec<PromiseCheck
             let c = crate::prove::check_theorems(&t.lean, &theorem);
             const FALSE_WHEN: &str = "it is false when ";
             let errors = own(&c);
+            // Real values only: the checker also gives a value to what it
+            // can't see into (a loop's helper, `a * b`), and those are
+            // guesses about the function, not runs of it.
+            let real = |values: &String| {
+                values.split(", ").all(|pair| {
+                    pair.split_once(" = ")
+                        .is_some_and(|(name, _)| p.params.iter().any(|q| ident(q) == name))
+                })
+            };
             let verdict = if errors.is_empty() {
                 Verdict::Proved
             } else if let Some(values) = errors
                 .iter()
                 .find_map(|e| e.split_once(FALSE_WHEN).map(|(_, v)| v.trim().to_string()))
-                // Real values only: the checker also gives a value to what
-                // it can't see into (a loop's helper, `a * b`), and those
-                // are guesses about the function, not runs of it.
-                .filter(|values| {
-                    values.split(", ").all(|pair| {
-                        pair.split_once(" = ")
-                            .is_some_and(|(name, _)| p.params.iter().any(|q| ident(q) == name))
-                    })
-                })
+                .filter(real)
             {
                 Verdict::False(values)
             } else {
@@ -417,15 +451,24 @@ pub fn check_promises(source: &str) -> Result<(LeanTranslation, Vec<PromiseCheck
                     crate::prove::loop_fault(
                         &t.lean,
                         &crate::prove::LoopProof {
+                            function: &ident(&p.function),
                             params: &params,
                             requires: &ind.requires,
-                            helper: &ind.helper,
-                            first: &ind.first,
+                            goal: &ind.goal,
                             loops: &loops,
                         },
                     )
                 }
                 _ => None,
+            };
+            // False on a way through that runs no loop is false, with the
+            // values: a run of the function, as for one with no loop.
+            let (verdict, fault) = match fault {
+                Some(crate::prove::LoopFault::NoLoop { values }) if real(&values) => {
+                    (Verdict::False(values), None)
+                }
+                Some(crate::prove::LoopFault::NoLoop { .. }) => (verdict, None),
+                fault => (verdict, fault),
             };
             PromiseCheck {
                 promise: p.clone(),
@@ -437,32 +480,6 @@ pub fn check_promises(source: &str) -> Result<(LeanTranslation, Vec<PromiseCheck
         })
         .collect();
     Ok((t, checks))
-}
-
-/// The values in a helper's call, ` n 0 (total + i)`: split at the spaces
-/// outside brackets.
-fn split_values(text: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut depth = 0usize;
-    let mut word = String::new();
-    for c in text.chars() {
-        match c {
-            '(' => depth += 1,
-            ')' => depth = depth.saturating_sub(1),
-            _ => {}
-        }
-        if c == ' ' && depth == 0 {
-            if !word.is_empty() {
-                out.push(std::mem::take(&mut word));
-            }
-        } else {
-            word.push(c);
-        }
-    }
-    if !word.is_empty() {
-        out.push(word);
-    }
-    out
 }
 
 /// `requires(c)`, `invariant(c)` or `decreases(e)` on a line of its own:
@@ -545,7 +562,6 @@ pub fn to_lean(source: &str) -> Result<LeanTranslation, CompileError> {
             requires: Vec::new(),
             source,
             loops: Vec::new(),
-            first: None,
         };
         let promised = ensures.get(&name).map(Vec::as_slice).unwrap_or(&[]);
         match t.def(s) {
@@ -896,9 +912,6 @@ struct Translator<'a> {
     source: &'a str,
     /// Each loop built for the function.
     loops: Vec<LoopFacts>,
-    /// The function's whole body, when it is one call of a loop's helper:
-    /// the helper, and the values it is called with.
-    first: Option<(String, Vec<String>)>,
 }
 
 /// Binding strength of a printed Lean expression, for parentheses.
@@ -1048,17 +1061,6 @@ impl Translator<'_> {
         };
         let call = self.loop_paths(body, 2, &top, false)?;
         self.inline.clear();
-        // The function is nothing but a helper's call: the shape a proof
-        // by induction on the helpers covers.
-        if !call.contains('\n') {
-            let mut words = split_values(&call);
-            if let Some(l) = self.loops.iter().find(|l| words.first() == Some(&l.helper))
-                && words.len() == l.variables.len() + 1
-            {
-                let helper = words.remove(0);
-                self.first = Some((helper, words));
-            }
-        }
 
         let mut out = String::new();
         for d in &self.divisors {
@@ -1757,11 +1759,11 @@ impl Translator<'_> {
         }
         let goal = self.prop(condition);
         // The same promise about each loop's helper, at any values.
-        let stated = self
-            .first
+        let stated = goal
             .clone()
+            .ok()
             .filter(|_| self.loops.iter().any(|l| !l.invariants.is_empty()));
-        let induction = stated.and_then(|(helper, first)| {
+        let induction = stated.and_then(|goal| {
             let result = lambda_params.last()?.clone();
             let mut loops = Vec::new();
             for l in &self.loops {
@@ -1794,9 +1796,8 @@ impl Translator<'_> {
                 });
             }
             Some(Induction {
-                helper,
-                first,
                 requires: self.requires.iter().map(|(lean, _)| lean.clone()).collect(),
+                goal,
                 loops: claims,
             })
         });
@@ -2129,6 +2130,63 @@ mod tests {
                 .count(),
             2,
             "{proof}"
+        );
+    }
+
+    /// Code before the loop that branches: the function's theorem goes
+    /// down its branches with `split`. Where one starts the loop, it is the
+    /// loop's theorem at that branch's first values; where one runs no
+    /// loop, arithmetic. A branch that breaks the promise without a loop is
+    /// a real run, so the promise is false, with the values; a branch that
+    /// starts the loop with an invariant false is named with its values.
+    #[test]
+    fn a_promise_is_proved_past_code_that_branches_before_the_loop() {
+        let (_, checks) = check_promises(CONTRACTS).expect("parses");
+        let proof = checks
+            .iter()
+            .find(|c| c.promise.function == "geared")
+            .and_then(|c| c.proof.as_deref())
+            .expect("proved");
+        assert!(
+            proof.ends_with(
+                "theorem geared_ensures (steps gear : Int) (h : steps ≥ 0) : geared steps gear ≥ 0 := by\n  \
+                 unfold geared\n  \
+                 split\n  \
+                 · omega\n  \
+                 · split\n    \
+                 · exact geared_loop_ensures steps gear 1 0 0 (by omega) (by omega) (by omega)\n    \
+                 · split\n      \
+                 · exact geared_loop_ensures steps gear 2 0 0 (by omega) (by omega) (by omega)\n      \
+                 · exact geared_loop_ensures steps gear 3 0 0 (by omega) (by omega) (by omega)\n"
+            ),
+            "{proof}"
+        );
+
+        let program = |early: &str, top: &str| {
+            format!(
+                "from contracts import requires, ensures, invariant\n\n\n@ensures(lambda steps, gear, result: result >= 0)\ndef geared(steps: int, gear: int) -> int:\n    requires(steps >= 0)\n    if gear <= 0:\n        return {early}\n    if gear == 1:\n        stride = 1\n    else:\n        stride = {top}\n    moved = 0\n    i = 0\n    while i < steps:\n        invariant(1 <= stride and stride <= 3)\n        invariant(moved >= 0)\n        moved = moved + stride\n        i = i + 1\n    return moved\n"
+            )
+        };
+        let check = |early: &str, top: &str| {
+            let (_, mut checks) = check_promises(&program(early, top)).expect("parses");
+            let c = checks.remove(0);
+            (c.verdict, c.fault)
+        };
+        assert_eq!(check("0", "3"), (Verdict::Proved, None));
+        assert_eq!(
+            check("-1", "3"),
+            (Verdict::False("steps = 0, gear = 0".to_string()), None)
+        );
+        assert_eq!(
+            check("0", "4"),
+            (
+                Verdict::Undecided,
+                Some(crate::prove::LoopFault::NotAtStart {
+                    in_loop: 0,
+                    invariant: 0,
+                    values: "steps = 0, gear = 2".to_string()
+                })
+            )
         );
     }
 

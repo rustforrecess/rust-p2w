@@ -825,6 +825,10 @@ pub enum LoopFault {
     /// These values meet every invariant with the loop finished, and the
     /// promise is false there.
     NotEnough { in_loop: usize, values: String },
+    /// The promise is false for these values of the function's parameters,
+    /// on a way through it that runs no loop: `check_promises` gives the
+    /// promise as false, with the values.
+    NoLoop { values: String },
 }
 
 /// One loop of a proof: its helper, its invariants, and the promise about
@@ -836,14 +840,52 @@ pub struct LoopPart<'a> {
 }
 
 /// What a proof about a function's loops is made of, as Lean text: the
-/// function's parameters, its `requires` conditions, the helper it calls
-/// and the values it first gives it, and each loop.
+/// function, its parameters, its `requires` conditions, its promise, and
+/// each loop. Where the function starts each loop, and with what values,
+/// is read from its definition.
 pub struct LoopProof<'a> {
+    pub function: &'a str,
     pub params: &'a [String],
     pub requires: &'a [String],
-    pub helper: &'a str,
-    pub first: &'a [String],
+    pub goal: &'a str,
     pub loops: &'a [LoopPart<'a>],
+}
+
+/// The shape of a definition's body: its `if` tree, and what each branch
+/// ends in.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Shape {
+    /// `if c then a else b`: the two branches.
+    If(Box<Shape>, Box<Shape>),
+    /// A branch that is nothing but a call: the function, and each value
+    /// it is given, as Lean text.
+    Call(String, Vec<String>),
+    /// A branch that is anything else.
+    Value,
+}
+
+/// The shape of the definition `name`'s body.
+pub fn shape(defs: &str, name: &str) -> Option<Shape> {
+    fn of(e: &E) -> Shape {
+        match e {
+            E::Ite(_, x, y) => Shape::If(Box::new(of(x)), Box::new(of(y))),
+            E::App(f, args) => Shape::Call(
+                f.clone(),
+                args.iter()
+                    .map(|a| {
+                        let (text, strength, _) = show(a);
+                        if strength < MAX || text.starts_with('-') {
+                            format!("({text})")
+                        } else {
+                            text
+                        }
+                    })
+                    .collect(),
+            ),
+            _ => Shape::Value,
+        }
+    }
+    Some(of(&definitions(defs).defs.get(name)?.body))
 }
 
 /// The loop a branch ends by calling (its number), and each of that
@@ -904,7 +946,6 @@ pub fn loop_fault(defs: &str, proof: &LoopProof) -> Option<LoopFault> {
     };
     let all = |texts: &[String]| texts.iter().map(prop).collect::<Option<Vec<E>>>();
     let requires = all(proof.requires)?;
-    let first = all(proof.first)?;
     struct Part<'a> {
         def: &'a Def,
         helper: &'a str,
@@ -959,19 +1000,6 @@ pub fn loop_fault(defs: &str, proof: &LoopProof) -> Option<LoopFault> {
                 .collect()
         })
     };
-    // 1. True when the function starts its loop.
-    let entry = parts.iter().position(|p| p.helper == proof.helper)?;
-    let start = at(&parts[entry], &first)?;
-    let facts: Vec<&E> = requires.iter().collect();
-    for (invariant, inv) in parts[entry].invariants.iter().enumerate() {
-        if let Err(values) = fails(proof.params, &facts, subst(inv, &start)) {
-            return values.map(|values| LoopFault::NotAtStart {
-                in_loop: entry,
-                invariant,
-                values,
-            });
-        }
-    }
     // The function's `requires` are facts inside a loop too, while they
     // still hold of its variables: at the values the loop is reached with,
     // and after each time round.
@@ -982,7 +1010,48 @@ pub fn loop_fault(defs: &str, proof: &LoopProof) -> Option<LoopFault> {
             .all(|r| fails(vars, &facts, subst(r, values)).is_ok())
     };
     let mut reached = vec![true; parts.len()];
-    reached[entry] = still(proof.params, &[], &start);
+    // 1. Each way through the function before a loop: the invariants are
+    // true where it starts one, and the promise where it runs none.
+    let function = c.defs.get(proof.function)?;
+    let own_call = if function.params.is_empty() {
+        E::Var(proof.function.to_string())
+    } else {
+        E::App(
+            proof.function.to_string(),
+            function.params.iter().map(|v| E::Var(v.clone())).collect(),
+        )
+    };
+    let goal = prop(&proof.goal.to_string())?;
+    let mut ways = Vec::new();
+    branches(&function.body, &mut Vec::new(), &mut ways);
+    for (conds, leaf) in &ways {
+        let facts: Vec<&E> = requires.iter().chain(conds).collect();
+        let entry = match leaf {
+            E::App(f, args) => parts
+                .iter()
+                .position(|p| p.helper == f)
+                .and_then(|m| Some((m, at(&parts[m], args)?))),
+            _ => None,
+        };
+        let Some((entry, start)) = entry else {
+            if let Err(values) = fails(proof.params, &facts, replace(&goal, &own_call, leaf)) {
+                return values.map(|values| LoopFault::NoLoop { values });
+            }
+            continue;
+        };
+        for (invariant, inv) in parts[entry].invariants.iter().enumerate() {
+            if let Err(values) = fails(proof.params, &facts, subst(inv, &start)) {
+                return values.map(|values| LoopFault::NotAtStart {
+                    in_loop: entry,
+                    invariant,
+                    values,
+                });
+            }
+        }
+        if !still(proof.params, conds, &start) {
+            reached[entry] = false;
+        }
+    }
     // 2. Kept by each way through one time round, handed on to the loop
     // that runs next, and 3. enough at the end. The loops in the order
     // they run: each is listed after the ones it runs into.
