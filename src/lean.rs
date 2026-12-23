@@ -101,8 +101,14 @@ pub struct LoopClaim {
     pub variables: Vec<String>,
     /// Each `invariant(c)`: as a Lean proposition, and as written.
     pub invariants: Vec<(String, String)>,
-    /// The promise with `result` standing for the helper's call.
+    /// What the loop's theorem says. The promise, with `result` standing
+    /// for the helper's call; or, for a loop inside another loop, where it
+    /// ends: its invariants and its test false, at the values its helpers
+    /// give.
     pub goal: String,
+    /// For a loop inside another loop: the variables it changes, each
+    /// with a helper of its own, `f.loop2.total`. Empty for any other.
+    pub results: Vec<String>,
 }
 
 /// What the built-in checker makes of a promise by itself.
@@ -189,10 +195,15 @@ fn induction_proof(
     ind: &Induction,
     with_requires: &[Vec<bool>],
 ) -> String {
-    // `f.loop2`'s theorem is `f_loop2_ensures`.
+    // `f.loop2`'s theorem is `f_loop2_ensures`; `f_loop2_ends` when the
+    // loop is inside another, and the theorem says where it ends.
     let theorem_of = |helper: &str| {
         let part = helper.rsplit('.').next().unwrap_or("loop");
-        p.name.replacen("_ensures", &format!("_{part}_ensures"), 1)
+        let says = match ind.loops.iter().find(|l| l.helper == helper) {
+            Some(l) if !l.results.is_empty() => "ends",
+            _ => "ensures",
+        };
+        p.name.replacen("_ensures", &format!("_{part}_{says}"), 1)
     };
     // What a theorem needs after its variables: each a proof by `omega`.
     let needs = |k: usize| {
@@ -217,12 +228,81 @@ fn induction_proof(
             text.push_str(&format!(" ({inv} : {lean})"));
         }
         let variables: Vec<String> = l.variables.iter().map(|v| ident(v)).collect();
+        if !l.results.is_empty() {
+            // A loop inside another: induction on one of its helpers, the
+            // others opened one step beside it (`unfold`), and arithmetic,
+            // which goes through the `if`s that shows by cases.
+            let helpers: Vec<String> = l
+                .results
+                .iter()
+                .map(|v| format!("{}.{}", l.helper, ident(v)))
+                .filter(|h| l.goal.contains(&format!("{h} ")))
+                .collect();
+            text.push_str(&format!(" : {} := by\n", l.goal));
+            match helpers.split_first() {
+                None => text.push_str("  omega\n\n"),
+                Some((first, others)) => {
+                    text.push_str(&format!(
+                        "  fun_induction {first} {}\n",
+                        variables.join(" ")
+                    ));
+                    if !others.is_empty() {
+                        text.push_str(&format!("  all_goals unfold {}\n", others.join(" ")));
+                    }
+                    text.push_str("  all_goals omega\n\n");
+                }
+            }
+            continue;
+        }
         text.push_str(&format!(
             " : {} := by\n  fun_induction {} {}\n",
             l.goal,
             l.helper,
             variables.join(" ")
         ));
+        // Where a case uses what a loop inside this one gives, it needs
+        // where that loop ends: its theorem, as a fact (`have`), at the
+        // values it starts with there. The case's variables get their
+        // names back first (`rename_i`), to write those values with.
+        let (varying, cases) = crate::prove::induction_cases(defs, &l.helper).unwrap_or_default();
+        let mut taken: Vec<String> = l.variables.clone();
+        taken.extend(p.hypotheses.iter().cloned());
+        taken.extend((0..l.invariants.len()).map(|i| fresh("inv", i, &l.variables)));
+        let facts: Vec<Vec<String>> = cases
+            .iter()
+            .map(|case| {
+                let mut seen: Vec<(usize, &Vec<String>)> = Vec::new();
+                for (f, values) in &case.calls {
+                    let inside = ind.loops[..k].iter().position(|m| {
+                        m.results
+                            .iter()
+                            .any(|v| *f == format!("{}.{}", m.helper, ident(v)))
+                    });
+                    if let Some(m) = inside
+                        && !seen.contains(&(m, values))
+                    {
+                        seen.push((m, values));
+                    }
+                }
+                if seen.is_empty() {
+                    return Vec::new();
+                }
+                let mut names = varying.clone();
+                names.extend((0..case.conditions).map(|i| fresh("hc", i, &taken)));
+                names.extend((0..case.recursions).map(|i| fresh("ih", i, &taken)));
+                let mut lines = vec![format!("rename_i {}", names.join(" "))];
+                for (i, (m, values)) in seen.iter().enumerate() {
+                    lines.push(format!(
+                        "have {} := {} {}{}",
+                        fresh("ends", i, &taken),
+                        theorem_of(&ind.loops[*m].helper),
+                        values.join(" "),
+                        needs(*m)
+                    ));
+                }
+                lines
+            })
+            .collect();
         // A branch that ends by running a loop whose theorem is above is
         // that theorem, at the values the goal shows (`_`: the variables
         // the loop changes have no names to write in this case).
@@ -234,19 +314,21 @@ fn induction_proof(
                 ind.loops[..k].iter().position(|m| m.helper == call)
             })
             .collect();
-        if runs_into.iter().all(Option::is_none) {
+        if runs_into.iter().all(Option::is_none) && facts.iter().all(Vec::is_empty) {
             text.push_str("  all_goals omega\n\n");
         } else {
-            for m in runs_into {
-                match m {
-                    None => text.push_str("  · omega\n"),
-                    Some(m) => text.push_str(&format!(
-                        "  · exact {}{}{}\n",
+            for (case, m) in runs_into.into_iter().enumerate() {
+                let mut lines = facts.get(case).cloned().unwrap_or_default();
+                lines.push(match m {
+                    None => "omega".to_string(),
+                    Some(m) => format!(
+                        "exact {}{}{}",
                         theorem_of(&ind.loops[m].helper),
                         " _".repeat(ind.loops[m].variables.len()),
                         needs(m)
-                    )),
-                }
+                    ),
+                });
+                text.push_str(&format!("  · {}\n", lines.join("\n    ")));
             }
             text.push('\n');
         }
@@ -445,6 +527,7 @@ pub fn check_promises(source: &str) -> Result<(LeanTranslation, Vec<PromiseCheck
                             helper: &l.helper,
                             invariants,
                             goal: &l.goal,
+                            results: &l.results,
                         })
                         .collect();
                     let params: Vec<String> = p.params.iter().map(|q| ident(q)).collect();
@@ -461,6 +544,35 @@ pub fn check_promises(source: &str) -> Result<(LeanTranslation, Vec<PromiseCheck
                 }
                 _ => None,
             };
+            // A value of what a loop inside another gives, in the fault's
+            // values: `(f.loop2.c rows 0) = 4` reads `c = 4 after the loop
+            // on line 14`.
+            let fault = fault.map(|mut fault| {
+                if let Some(ind) = &p.induction {
+                    let values = fault.values_mut();
+                    *values = values
+                        .split(", ")
+                        .map(|pair| {
+                            for l in &ind.loops {
+                                for v in &l.results {
+                                    let call = format!("({}.{} ", l.helper, ident(v));
+                                    if let Some(rest) = pair.strip_prefix(&call)
+                                        && let Some((_, value)) = rest.rsplit_once(") = ")
+                                    {
+                                        return format!(
+                                            "{v} = {value} after the loop on line {}",
+                                            l.line
+                                        );
+                                    }
+                                }
+                            }
+                            pair.to_string()
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                }
+                fault
+            });
             // False on a way through that runs no loop is false, with the
             // values: a run of the function, as for one with no loop.
             let (verdict, fault) = match fault {
@@ -558,6 +670,7 @@ pub fn to_lean(source: &str) -> Result<LeanTranslation, CompileError> {
             order: Vec::new(),
             helpers: Vec::new(),
             built: BTreeMap::new(),
+            inner: BTreeMap::new(),
             divisors: Vec::new(),
             requires: Vec::new(),
             source,
@@ -692,7 +805,20 @@ struct LoopStep {
     state: Vec<String>,
     after: Vec<Stmt>,
     counter: Option<(String, i64)>,
+    /// For a loop inside another loop: the variable this helper gives the
+    /// last value of. Its end, and a `break`, are that variable.
+    result: Option<String>,
 }
+
+/// What a loop statement is made of: its body, its test (a `while`'s
+/// condition, or a `for`'s counter, end and step), the counter with its
+/// step, and the variables its body assigns.
+type LoopParts<'s> = (
+    &'s [Stmt],
+    Result<Expr, (String, Expr, i64)>,
+    Option<(String, i64)>,
+    Vec<String>,
+);
 
 /// Variables as Lean binders, `(a b : Int)`.
 fn typed(vs: &[String]) -> String {
@@ -805,6 +931,8 @@ const HEADER: &str = "\
 -- -2147483648..2147483647; Lean's Int is unbounded. Recursion: Python
 -- stops with RecursionError when calls nest too deep; Lean has no limit.
 -- A proof about these definitions holds for every run that finishes.
+-- A loop's helper takes every variable the loop has, used or not.
+set_option linter.unusedVariables false
 
 ";
 
@@ -885,6 +1013,13 @@ struct LoopFacts {
     line: usize,
     variables: Vec<String>,
     invariants: Vec<(String, String)>,
+    /// For a loop inside another loop: the variables it changes, each with
+    /// a helper of its own, `f.loop2.total`. Empty for any other loop,
+    /// whose one helper gives the function's answer.
+    results: Vec<String>,
+    /// For a loop inside another loop: where it ends, as a Lean
+    /// proposition about its helpers' calls.
+    ends: String,
 }
 
 struct Translator<'a> {
@@ -903,6 +1038,9 @@ struct Translator<'a> {
     helpers: Vec<String>,
     /// Each loop's helper, by the loop's line, with the variables it takes.
     built: BTreeMap<usize, (String, Vec<String>)>,
+    /// Each loop inside another loop, by its line: its helpers' shared
+    /// name (`f.loop2`), the variables they take, and the ones it changes.
+    inner: BTreeMap<usize, (String, Vec<String>, Vec<String>)>,
     /// Divisors, as Lean text: each must not be 0, where Python raises.
     divisors: Vec<String>,
     /// The function's `requires` conditions: as a Lean proposition, and as
@@ -968,19 +1106,7 @@ impl Translator<'_> {
         }
         let body_stmts = body;
         let mut all_loops = 0;
-        let mut nested = false;
         crate::roles::for_each_stmt(body, &mut |s| {
-            if let StmtKind::While { body: inner, .. } | StmtKind::For { body: inner, .. } = &s.kind
-            {
-                crate::roles::for_each_stmt(inner, &mut |t| {
-                    if matches!(
-                        t.kind,
-                        StmtKind::While { .. } | StmtKind::For { .. } | StmtKind::ForEach { .. }
-                    ) {
-                        nested = true;
-                    }
-                });
-            }
             if matches!(
                 s.kind,
                 StmtKind::While { .. } | StmtKind::For { .. } | StmtKind::ForEach { .. }
@@ -989,13 +1115,6 @@ impl Translator<'_> {
             }
         });
         if all_loops > 0 {
-            if nested {
-                return Err(
-                    "a loop inside another loop comes in a later step: the two would call \
-                     each other, which Lean proves ends only together"
-                        .to_string(),
-                );
-            }
             return self.loop_def(name, params, body);
         }
         let body = self.block(body, 2)?;
@@ -1052,12 +1171,14 @@ impl Translator<'_> {
         self.order.clear();
         self.helpers.clear();
         self.built.clear();
+        self.inner.clear();
         let top = LoopStep {
             fname: name.to_string(),
             helper: String::new(),
             state: params.to_vec(),
             after: Vec::new(),
             counter: None,
+            result: None,
         };
         let call = self.loop_paths(body, 2, &top, false)?;
         self.inline.clear();
@@ -1131,6 +1252,99 @@ impl Translator<'_> {
         after: &[Stmt],
         state: &[String],
     ) -> Result<String, String> {
+        let (lbody, test, counter, assigned) = Self::loop_parts(stmt, after, state)?;
+        let helper = format!("{}.{}", ident(fname), self.next_loop_name());
+        self.built
+            .insert(stmt.line, (helper.clone(), state.to_vec()));
+        let step = LoopStep {
+            fname: fname.to_string(),
+            helper: helper.clone(),
+            state: state.to_vec(),
+            after: after.to_vec(),
+            counter: counter.clone(),
+            result: None,
+        };
+        self.inline.clear();
+        let test = self.loop_test(&test)?.0;
+        let paths = self.loop_paths(lbody, 4, &step, true)?;
+        self.inline.clear();
+        let done = self.loop_paths(after, 4, &step, false)?;
+        self.inline.clear();
+        let text = format!(
+            "def {helper} {} : Int :=\n  if {test} then\n{paths}\n  else\n{done}\n",
+            typed(state)
+        );
+        let measure = self.pick_measure(stmt, lbody, state, &assigned, &counter, &text)?;
+        self.helpers.push(format!(
+            "{text}termination_by {measure}\ndecreasing_by all_goals omega\n"
+        ));
+        let invariants = self.invariants_of(lbody)?;
+        self.loops.push(LoopFacts {
+            helper: helper.clone(),
+            line: stmt.line,
+            variables: state.to_vec(),
+            invariants,
+            results: Vec::new(),
+            ends: String::new(),
+        });
+        Ok(helper)
+    }
+
+    /// `loop`, then `loop2`, ...: the loops of a function in the order
+    /// they are reached.
+    fn next_loop_name(&self) -> String {
+        match self.built.len() + self.inner.len() {
+            0 => "loop".to_string(),
+            n => format!("loop{}", n + 1),
+        }
+    }
+
+    /// A loop's test as a Lean proposition: the `while` condition, or a
+    /// `for` loop's counter short of its end.
+    fn loop_test(
+        &mut self,
+        test: &Result<Expr, (String, Expr, i64)>,
+    ) -> Result<(String, u8), String> {
+        match test {
+            Ok(cond) => self.prop_p(cond),
+            Err((var, end, k)) => {
+                let (v, vp) = self
+                    .inline
+                    .get(var)
+                    .cloned()
+                    .unwrap_or((ident(var), P_ATOM));
+                let (e, ep) = self.term(end)?;
+                let op = if *k > 0 { "<" } else { ">" };
+                Ok((
+                    format!("{} {op} {}", wrap(v, vp, P_CMP + 1), wrap(e, ep, P_CMP + 1)),
+                    P_CMP,
+                ))
+            }
+        }
+    }
+
+    /// The loop's `invariant(c)` lines, the first lines of its body: each
+    /// as a condition on the helper's variables, and as written.
+    fn invariants_of(&mut self, lbody: &[Stmt]) -> Result<Vec<(String, String)>, String> {
+        let mut invariants = Vec::new();
+        for s in lbody {
+            match contract_call(s) {
+                Some(("invariant", c)) => invariants.push((self.prop(c)?, self.text(c))),
+                Some(("decreases", _)) => {}
+                _ => break,
+            }
+        }
+        Ok(invariants)
+    }
+
+    /// A loop statement taken apart, with the checks every loop gets.
+    /// `after` is the code that runs once the loop is over, and `state`
+    /// the variables that have a value when it starts.
+    fn loop_parts<'s>(
+        stmt: &'s Stmt,
+        after: &[Stmt],
+        state: &[String],
+    ) -> Result<LoopParts<'s>, String> {
         let mut assigned: Vec<String> = Vec::new();
         let (lbody, test, counter) = match &stmt.kind {
             StmtKind::While { cond, body: lbody } => (lbody, Ok(cond.clone()), None),
@@ -1205,49 +1419,33 @@ impl Translator<'_> {
                 ));
             }
         }
-        let helper = if self.built.is_empty() {
-            format!("{}.loop", ident(fname))
-        } else {
-            format!("{}.loop{}", ident(fname), self.built.len() + 1)
-        };
-        self.built
-            .insert(stmt.line, (helper.clone(), state.to_vec()));
-        let step = LoopStep {
-            fname: fname.to_string(),
-            helper: helper.clone(),
-            state: state.to_vec(),
-            after: after.to_vec(),
-            counter: counter.clone(),
-        };
-        self.inline.clear();
-        let test = match test {
-            Ok(cond) => self.prop(&cond)?,
-            Err((var, end, k)) => {
-                let (e, ep) = self.term(&end)?;
-                let op = if k > 0 { "<" } else { ">" };
-                format!("{} {op} {}", ident(&var), wrap(e, ep, P_CMP + 1))
-            }
-        };
-        let paths = self.loop_paths(lbody, 4, &step, true)?;
-        self.inline.clear();
-        let done = self.loop_paths(after, 4, &step, false)?;
-        self.inline.clear();
-        let text = format!(
-            "def {helper} {} : Int :=\n  if {test} then\n{paths}\n  else\n{done}\n",
-            typed(state)
-        );
+        Ok((lbody, test, counter, assigned))
+    }
+
+    /// The measure for a loop's helper (`text`, without one): the loop's
+    /// `decreases(e)` if it has one, else the first candidate the checker
+    /// proves goes down.
+    fn pick_measure(
+        &mut self,
+        stmt: &Stmt,
+        lbody: &[Stmt],
+        state: &[String],
+        assigned: &[String],
+        counter: &Option<(String, i64)>,
+        text: &str,
+    ) -> Result<String, String> {
         let mut changed: Vec<String> = Vec::new();
-        if let Some((v, _)) = &counter {
+        if let Some((v, _)) = counter {
             changed.push(v.clone());
         }
-        for n in &assigned {
+        for n in assigned {
             if !changed.contains(n) {
                 changed.push(n.clone());
             }
         }
         let mut candidates = Vec::new();
         // A `for` loop counts towards its end: that gap first.
-        if let (Some((v, k)), StmtKind::For { end, .. }) = (&counter, &stmt.kind) {
+        if let (Some((v, k)), StmtKind::For { end, .. }) = (counter, &stmt.kind) {
             let (e, ep) = self.term(end)?;
             candidates.push(if *k > 0 {
                 format!("({} - {}).toNat", wrap(e, ep, P_ADD), ident(v))
@@ -1297,7 +1495,11 @@ impl Translator<'_> {
             .or(candidates.first())
             .cloned()
             .ok_or("the loop changes nothing, so it could never finish")?;
-        let with = |m: &str| format!("{text}termination_by {m}\ndecreasing_by all_goals omega\n");
+        // With the helpers built so far: a loop with a loop inside calls
+        // those.
+        let before: String = self.helpers.iter().map(|h| format!("{h}\n")).collect();
+        let with =
+            |m: &str| format!("{before}{text}termination_by {m}\ndecreasing_by all_goals omega\n");
         // `decreases(e)` among the loop's first lines is the measure, with
         // no search: `(e + 1).toNat` goes down exactly when e is 0 or more
         // and the next e is smaller, which is what the running check asks.
@@ -1312,31 +1514,222 @@ impl Translator<'_> {
                 _ => break,
             }
         }
-        let chosen = match &stated {
-            Some(m) => m,
-            None => candidates
-                .iter()
-                .find(|m| crate::prove::check(&with(m)).ok())
-                .unwrap_or(&first_candidate),
+        if let Some(m) = stated {
+            return Ok(m);
+        }
+        if let Some(m) = candidates
+            .iter()
+            .find(|m| crate::prove::check(&with(m)).ok())
+        {
+            return Ok(m.clone());
+        }
+        // No measure proves. When a loop inside this one changes what this
+        // loop's test reads, that is why: how far the loop inside moves it
+        // is in that loop's invariants, which a measure doesn't use yet.
+        if let StmtKind::While { cond, .. } = &stmt.kind {
+            let reads = names_in(cond);
+            let mut inside = None;
+            crate::roles::for_each_stmt(lbody, &mut |st| {
+                if let Some((_, _, results)) = self.inner.get(&st.line)
+                    && let Some(v) = results.iter().find(|v| reads.contains(v))
+                    && inside.is_none()
+                {
+                    inside = Some((st.line, v.clone()));
+                }
+            });
+            if let Some((line, v)) = inside {
+                return Err(format!(
+                    "line {}: the loop inside it (line {line}) changes `{v}`, which this \
+                     loop's test reads; showing this loop ends then needs the inside loop's \
+                     invariants, which comes in a later step. Count this loop with a variable \
+                     the loop inside leaves alone",
+                    stmt.line
+                ));
+            }
+        }
+        Ok(first_candidate)
+    }
+
+    /// A loop inside another loop (docs/VERIFY.md, "Totality"): it can't
+    /// have a helper that gives the function's answer, since the loop
+    /// around it carries on afterwards (the two helpers would call each
+    /// other). So it gets a helper for each variable it changes,
+    /// `f.loop2.total`, that gives that variable's value when the loop is
+    /// over, and from here on the variable means that helper's call. A
+    /// `break` ends such a helper with the variable as it is there.
+    fn enter_inner(&mut self, step: &LoopStep, stmt: &Stmt, rest: &[Stmt]) -> Result<(), String> {
+        let mut state = step.state.clone();
+        for n in &self.order {
+            if self.inline.contains_key(n) && !state.contains(n) {
+                state.push(n.clone());
+            }
+        }
+        let mut own_counter = None;
+        if let StmtKind::For { var, start, .. } = &stmt.kind {
+            if state.contains(var) {
+                return Err(format!(
+                    "line {}: `{var}` already has a value before this loop, and a loop inside \
+                     another loop needs a counter of its own; use another name",
+                    stmt.line
+                ));
+            }
+            let v = self.term(start)?;
+            self.inline.insert(var.clone(), v);
+            state.push(var.clone());
+            own_counter = Some(var.clone());
+        }
+        let args = self.state_args(&state);
+        let (base, results) = match self.inner.get(&stmt.line).cloned() {
+            Some((base, st, results)) if st == state => (base, results),
+            Some(_) => {
+                return Err(format!(
+                    "line {}: the loop is reached on different paths with different variables set; \
+                     give every variable a value on every path before it",
+                    stmt.line
+                ));
+            }
+            None => {
+                let saved = std::mem::take(&mut self.inline);
+                let saved_order = std::mem::take(&mut self.order);
+                let built = self.build_inner(&step.fname, stmt, rest, &state);
+                self.inline = saved;
+                self.order = saved_order;
+                built?
+            }
         };
-        self.helpers.push(with(chosen));
-        // The loop's `invariant(c)` lines, the first lines of its body:
-        // each as a condition on the helper's variables.
-        let mut invariants = Vec::new();
+        for v in &results {
+            if own_counter.as_ref() != Some(v) {
+                self.inline
+                    .insert(v.clone(), (format!("{base}.{}{args}", ident(v)), P_APP));
+            }
+        }
+        // A `for` loop's counter is the loop's own: nothing reads it later
+        // (`loop_parts` checked), so it has no value to carry on.
+        if let Some(var) = own_counter {
+            self.inline.remove(&var);
+        }
+        Ok(())
+    }
+
+    /// The helpers of a loop inside another loop: one for each variable it
+    /// changes, all with the same test, paths and measure. Returns their
+    /// shared name and those variables.
+    fn build_inner(
+        &mut self,
+        fname: &str,
+        stmt: &Stmt,
+        rest: &[Stmt],
+        state: &[String],
+    ) -> Result<(String, Vec<String>), String> {
+        let (lbody, test, counter, assigned) = Self::loop_parts(stmt, rest, state)?;
+        let base = format!("{}.{}", ident(fname), self.next_loop_name());
+        let mut results: Vec<String> = Vec::new();
+        for v in counter.iter().map(|(v, _)| v).chain(&assigned) {
+            if !results.contains(v) {
+                results.push(v.clone());
+            }
+        }
+        if results.is_empty() {
+            return Err(format!(
+                "line {}: the loop changes nothing, so it could never finish",
+                stmt.line
+            ));
+        }
+        self.inner
+            .insert(stmt.line, (base.clone(), state.to_vec(), results.clone()));
+        self.inline.clear();
+        let test_parts = test;
+        let test = self.loop_test(&test_parts)?.0;
+        let mut texts = Vec::new();
+        for v in &results {
+            let helper = format!("{base}.{}", ident(v));
+            let step = LoopStep {
+                fname: fname.to_string(),
+                helper: helper.clone(),
+                state: state.to_vec(),
+                after: Vec::new(),
+                counter: counter.clone(),
+                result: Some(v.clone()),
+            };
+            self.inline.clear();
+            self.order.clear();
+            let paths = self.loop_paths(lbody, 4, &step, true)?;
+            self.inline.clear();
+            texts.push(format!(
+                "def {helper} {} : Int :=\n  if {test} then\n{paths}\n  else\n    {}\n",
+                typed(state),
+                ident(v)
+            ));
+        }
+        let measure = self.pick_measure(stmt, lbody, state, &assigned, &counter, &texts[0])?;
+        for text in texts {
+            self.helpers.push(format!(
+                "{text}termination_by {measure}\ndecreasing_by all_goals omega\n"
+            ));
+        }
+        let invariants = self.invariants_of(lbody)?;
+        // Where the loop ends: each invariant, and the test false, with
+        // every variable the loop changes standing for its helper's call.
+        let variables: String = state.iter().map(|v| format!(" {}", ident(v))).collect();
+        self.inline.clear();
+        for v in &results {
+            self.inline.insert(
+                v.clone(),
+                (format!("{base}.{}{variables}", ident(v)), P_APP),
+            );
+        }
+        let mut ends = Vec::new();
         for s in lbody {
             match contract_call(s) {
-                Some(("invariant", c)) => invariants.push((self.prop(c)?, self.text(c))),
+                Some(("invariant", c)) => {
+                    let (text, strength) = self.prop_p(c)?;
+                    ends.push(wrap(text, strength, P_AND + 1));
+                }
                 Some(("decreases", _)) => {}
                 _ => break,
             }
         }
+        // The test is false there too, unless a `break` can leave it.
+        fn breaks(stmts: &[Stmt]) -> bool {
+            stmts.iter().any(|s| match &s.kind {
+                StmtKind::Break => true,
+                StmtKind::If {
+                    body,
+                    elifs,
+                    else_body,
+                    ..
+                } => {
+                    breaks(body)
+                        || elifs.iter().any(|(_, b)| breaks(b))
+                        || else_body.as_deref().is_some_and(breaks)
+                }
+                _ => false,
+            })
+        }
+        if !breaks(lbody) {
+            let (text, strength) = self.loop_test(&test_parts)?;
+            ends.push(format!("¬{}", wrap(text, strength, P_CMP)));
+        }
+        self.inline.clear();
+        // One part alone needs no brackets round it.
+        let ends = match ends.as_slice() {
+            [only] => only
+                .strip_prefix('(')
+                .and_then(|inner| inner.strip_suffix(')'))
+                .filter(|inner| !inner.contains(['(', ')']))
+                .unwrap_or(only)
+                .to_string(),
+            parts => parts.join(" ∧ "),
+        };
         self.loops.push(LoopFacts {
-            helper: helper.clone(),
+            helper: base.clone(),
             line: stmt.line,
             variables: state.to_vec(),
             invariants,
+            results: results.clone(),
+            ends,
         });
-        Ok(helper)
+        Ok((base, results))
     }
 
     /// The loop's variables as call arguments, each the expression it stands
@@ -1379,7 +1772,21 @@ impl Translator<'_> {
                     }
                     self.inline.insert(n, v);
                 }
+                StmtKind::Return(Some(_)) if step.result.is_some() => {
+                    return Err(format!(
+                        "line {}: `return` inside a loop that is inside another loop comes in \
+                         a later step; `break`, and return after the loops",
+                        s.line
+                    ));
+                }
                 StmtKind::Return(Some(e)) => return Ok(format!("{pad}{}", self.term(e)?.0)),
+                // In a loop inside another loop, `break` ends the helper
+                // with its variable as it is here.
+                StmtKind::Break if in_loop && step.result.is_some() => {
+                    let v = step.result.clone().unwrap_or_default();
+                    let (text, _) = self.inline.get(&v).cloned().unwrap_or((ident(&v), P_ATOM));
+                    return Ok(format!("{pad}{text}"));
+                }
                 // `break` goes on with the code after the loop, with the
                 // values as they are at the break.
                 StmtKind::Break if in_loop => {
@@ -1444,6 +1851,11 @@ impl Translator<'_> {
                     }
                     let call = self.enter_loop(&step.fname, s, &stmts[i + 1..], &known)?;
                     return Ok(format!("{pad}{call}"));
+                }
+                // A loop inside this one: from here its variables are what
+                // its helpers give.
+                StmtKind::While { .. } | StmtKind::For { .. } => {
+                    self.enter_inner(step, s, &stmts[i + 1..])?;
                 }
                 other => {
                     let place = if in_loop { "inside" } else { "after" };
@@ -1782,17 +2194,24 @@ impl Translator<'_> {
                     l.variables.clone(),
                     l.invariants.clone(),
                     at_any,
+                    l.results.clone(),
+                    l.ends.clone(),
                 ));
             }
             let mut claims = Vec::new();
-            for (helper, line, variables, invariants, at_any) in loops {
+            for (helper, line, variables, invariants, at_any, results, ends) in loops {
                 self.inline.insert(result.clone(), (at_any, P_APP));
                 claims.push(LoopClaim {
                     helper,
                     line,
                     variables,
                     invariants,
-                    goal: self.prop(condition).ok()?,
+                    goal: if results.is_empty() {
+                        self.prop(condition).ok()?
+                    } else {
+                        ends
+                    },
+                    results,
                 });
             }
             Some(Induction {
@@ -2190,6 +2609,119 @@ mod tests {
         );
     }
 
+    /// A loop inside a loop: its theorem says where it ends (its
+    /// invariants, and its test false, at what its helpers give), proved
+    /// by induction on one helper with the other opened beside it. The
+    /// loop around it brings that in as a fact for the case that runs it.
+    #[test]
+    fn a_promise_is_proved_through_a_loop_inside_a_loop() {
+        let (_, checks) = check_promises(CONTRACTS).expect("parses");
+        let of = |f: &str| {
+            checks
+                .iter()
+                .find(|c| c.promise.function == f)
+                .and_then(|c| c.proof.as_deref())
+                .unwrap_or_else(|| panic!("{f} isn't proved"))
+        };
+        assert_eq!(
+            of("plant"),
+            "theorem plant_loop2_ends (rows seeds r c : Int) (inv : 0 ≤ c ∧ c ≤ 4) (inv2 : seeds = 4 * r + c) : \
+             (0 ≤ plant.loop2.c rows seeds r c ∧ plant.loop2.c rows seeds r c ≤ 4) ∧ \
+             plant.loop2.seeds rows seeds r c = 4 * r + plant.loop2.c rows seeds r c ∧ \
+             ¬plant.loop2.c rows seeds r c < 4 := by\n  \
+             fun_induction plant.loop2.c rows seeds r c\n  \
+             all_goals unfold plant.loop2.seeds\n  \
+             all_goals omega\n\n\
+             theorem plant_loop_ensures (rows seeds r : Int) (inv : 0 ≤ r ∧ r ≤ rows) (inv2 : seeds = 4 * r) : \
+             plant.loop rows seeds r = 4 * rows := by\n  \
+             fun_induction plant.loop rows seeds r\n  \
+             · rename_i seeds r hc ih\n    \
+             have ends := plant_loop2_ends rows seeds r 0 (by omega) (by omega)\n    \
+             omega\n  \
+             · omega\n\n\
+             theorem plant_ensures (rows : Int) (h : rows ≥ 0) : plant rows = 4 * rows := by\n  \
+             unfold plant\n  \
+             exact plant_loop_ensures rows 0 0 (by omega) (by omega)\n"
+        );
+        // With a `break`, where the loop ends is its invariants alone.
+        assert!(
+            of("pack").starts_with(
+                "theorem pack_loop2_ends (bins cap load b item : Int) (inv : 0 ≤ load ∧ load ≤ cap) : \
+                 0 ≤ pack.loop2.load bins cap load b item ∧ pack.loop2.load bins cap load b item ≤ cap := by\n  \
+                 fun_induction pack.loop2.load bins cap load b item\n  \
+                 all_goals omega\n"
+            ),
+            "{}",
+            of("pack")
+        );
+    }
+
+    /// What can be wrong with a loop inside a loop, each said of the right
+    /// loop: an invariant false where it starts, one it doesn't keep, one
+    /// a `break` leaves false; and the loop around it, which counts on
+    /// where the inside one ends (its values named by variable and line).
+    #[test]
+    fn a_loop_inside_a_loop_that_fails_says_which_part_fails() {
+        use crate::prove::LoopFault;
+        let program = |first: &str, step: &str, bound: &str, extra: &str| {
+            format!(
+                "from contracts import requires, ensures, invariant\n\n\n@ensures(lambda rows, result: result == 4 * rows)\ndef plant(rows: int) -> int:\n    requires(rows >= 0)\n    seeds = 0\n    r = 0\n    c = 0\n    while r < rows:\n        invariant(0 <= r and r <= rows)\n        invariant(seeds == 4 * r)\n        c = {first}\n        while c < 4:\n            invariant({bound})\n            invariant(seeds == 4 * r + c)\n            seeds = seeds + {step}\n{extra}            c = c + 1\n        r = r + 1\n    return seeds\n"
+            )
+        };
+        let fault = |first: &str, step: &str, bound: &str, extra: &str| {
+            let (_, mut checks) =
+                check_promises(&program(first, step, bound, extra)).expect("parses");
+            let c = checks.remove(0);
+            (c.verdict, c.fault)
+        };
+        const BOUND: &str = "0 <= c and c <= 4";
+        assert_eq!(fault("0", "1", BOUND, ""), (Verdict::Proved, None));
+        // Loops are listed the inside one first: 0 is the loop on line
+        // 14, 1 the loop on line 10.
+        assert_eq!(
+            fault("1", "1", BOUND, "").1,
+            Some(LoopFault::NotAtInner {
+                outer: 1,
+                in_loop: 0,
+                invariant: 1,
+                values: "rows = 1, r = 0, seeds = 0".to_string()
+            })
+        );
+        assert_eq!(
+            fault("0", "2", BOUND, "").1,
+            Some(LoopFault::NotKept {
+                in_loop: 0,
+                invariant: 1,
+                values: "rows = 0, c = 0, seeds = 0, r = 0".to_string()
+            })
+        );
+        assert_eq!(
+            fault(
+                "0",
+                "1",
+                BOUND,
+                "            if seeds > 100:\n                break\n"
+            )
+            .1,
+            Some(LoopFault::NotAtBreak {
+                in_loop: 0,
+                invariant: 1,
+                values: "rows = 0, c = 0, seeds = 100, r = 25".to_string()
+            })
+        );
+        // The inside loop keeps `0 <= c`, which doesn't say where it ends.
+        assert_eq!(
+            fault("0", "1", "0 <= c", "").1,
+            Some(LoopFault::NotKept {
+                in_loop: 1,
+                invariant: 1,
+                values: "rows = 1, r = 0, seeds = 0, c = 5 after the loop on line 14, \
+                         seeds = 5 after the loop on line 14"
+                    .to_string()
+            })
+        );
+    }
+
     /// The proofs file states each theorem exactly as the translator does:
     /// tools/lean_prove_diff.py checks that file in real Lean.
     #[test]
@@ -2510,11 +3042,69 @@ mod tests {
             t.lean
         );
         assert!(t.lean.contains("      f.loop2 n i 0\n"), "{}", t.lean);
+    }
+
+    /// A loop inside another gets a helper for each variable it changes,
+    /// which gives that variable's value when the loop is over; the loop
+    /// around it carries on with those. A `break` ends such a helper with
+    /// its variable as it is there.
+    #[test]
+    fn a_loop_inside_a_loop_gives_each_variable_it_changes() {
+        let t = lean(
+            "def fill(bins: int, cap: int) -> int:\n    load = 0\n    for b in range(bins):\n        for item in range(4):\n            if load + 3 > cap:\n                break\n            load = load + 3\n    return load\n",
+        );
+        assert_eq!(t.translated, ["fill"], "{:?}", t.refused);
+        assert!(
+            t.lean.contains(
+                "def fill.loop2.load (bins cap load b item : Int) : Int :=\n  \
+                 if item < 4 then\n    \
+                 if load + 3 > cap then\n      \
+                 load\n    \
+                 else\n      \
+                 fill.loop2.load bins cap (load + 3) b (item + 1)\n  \
+                 else\n    \
+                 load\n\
+                 termination_by (4 - item).toNat\n"
+            ),
+            "{}",
+            t.lean
+        );
+        assert!(
+            t.lean
+                .contains("def fill.loop2.item (bins cap load b item : Int) : Int :="),
+            "{}",
+            t.lean
+        );
+        // The loop around it takes what the helper gives; the loop
+        // inside's own counter isn't one of its variables.
+        assert!(
+            t.lean.contains(
+                "def fill.loop (bins cap load b : Int) : Int :=\n  \
+                 if b < bins then\n    \
+                 fill.loop bins cap (fill.loop2.load bins cap load b 0) (b + 1)\n"
+            ),
+            "{}",
+            t.lean
+        );
+        // `return` there would leave both loops at once.
+        let t = lean(
+            "def f(n: int) -> int:\n    t = 0\n    for i in range(n):\n        for j in range(3):\n            if t > 9:\n                return t\n            t = t + 1\n    return t\n",
+        );
+        assert!(
+            t.refused[0]
+                .2
+                .contains("`return` inside a loop that is inside another loop"),
+            "{:?}",
+            t.refused
+        );
+        // The loop inside moves what the loop around it counts with.
         let t = lean(
             "def g(n: int) -> int:\n    i = 0\n    while i < n:\n        while i < 3:\n            i = i + 1\n        i = i + 1\n    return i\n",
         );
         assert!(
-            t.refused[0].2.contains("a loop inside another"),
+            t.refused[0]
+                .2
+                .contains("the loop inside it (line 4) changes `i`, which this loop's test reads"),
             "{:?}",
             t.refused
         );

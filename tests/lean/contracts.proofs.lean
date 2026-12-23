@@ -137,3 +137,34 @@ theorem geared_ensures2 (steps gear : Int) (h : steps ≥ 0) : geared steps gear
       · exact geared_loop_ensures2 steps gear 2 0 0 (by omega) (by omega) (by omega)
       · exact geared_loop_ensures2 steps gear 3 0 0 (by omega) (by omega) (by omega)
 
+theorem plant_loop2_ends (rows seeds r c : Int) (inv : 0 ≤ c ∧ c ≤ 4) (inv2 : seeds = 4 * r + c) : (0 ≤ plant.loop2.c rows seeds r c ∧ plant.loop2.c rows seeds r c ≤ 4) ∧ plant.loop2.seeds rows seeds r c = 4 * r + plant.loop2.c rows seeds r c ∧ ¬plant.loop2.c rows seeds r c < 4 := by
+  fun_induction plant.loop2.c rows seeds r c
+  all_goals unfold plant.loop2.seeds
+  all_goals omega
+
+theorem plant_loop_ensures (rows seeds r : Int) (inv : 0 ≤ r ∧ r ≤ rows) (inv2 : seeds = 4 * r) : plant.loop rows seeds r = 4 * rows := by
+  fun_induction plant.loop rows seeds r
+  · rename_i seeds r hc ih
+    have ends := plant_loop2_ends rows seeds r 0 (by omega) (by omega)
+    omega
+  · omega
+
+theorem plant_ensures (rows : Int) (h : rows ≥ 0) : plant rows = 4 * rows := by
+  unfold plant
+  exact plant_loop_ensures rows 0 0 (by omega) (by omega)
+
+theorem pack_loop2_ends (bins cap load b item : Int) (inv : 0 ≤ load ∧ load ≤ cap) : 0 ≤ pack.loop2.load bins cap load b item ∧ pack.loop2.load bins cap load b item ≤ cap := by
+  fun_induction pack.loop2.load bins cap load b item
+  all_goals omega
+
+theorem pack_loop_ensures (bins cap load b : Int) (inv : 0 ≤ load ∧ load ≤ cap) : 0 ≤ pack.loop bins cap load b ∧ pack.loop bins cap load b ≤ cap := by
+  fun_induction pack.loop bins cap load b
+  · rename_i load b hc ih
+    have ends := pack_loop2_ends bins cap load b 0 (by omega)
+    omega
+  · omega
+
+theorem pack_ensures (bins cap : Int) (h : cap ≥ 0) : 0 ≤ pack bins cap ∧ pack bins cap ≤ cap := by
+  unfold pack
+  exact pack_loop_ensures bins cap 0 0 (by omega)
+

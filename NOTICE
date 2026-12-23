@@ -221,6 +221,20 @@ nothing here depends on those licenses since no code is used.
      mutation testing: small wrong versions of a program, here used to test
      the contract rather than the tests.
 
+15. Lean 4 (Lean FRO and contributors) — https://lean-lang.org,
+    https://github.com/leanprover/lean4 — Apache-2.0
+   - The proof side follows Lean's design: `p2w lean` writes Lean 4
+     definitions and theorem statements (src/lean.rs), and the built-in
+     checker (src/prove.rs) accepts a small set of Lean's tactics, by
+     their names and with their behaviour: `intro`, `unfold`, `split`,
+     `constructor`, `exact`, `have`, `rename_i`, `rfl`, `omega`,
+     `fun_induction`, `all_goals`.
+   - That behaviour was measured: proofs are run in a pinned Lean
+     (tools/lean_diff.py, tools/lean_prove_diff.py) and the checker is
+     written to give the same verdicts and print the same goals. Lean's
+     documentation was read; its source was not, and no code was used.
+     Lean is not a dependency: it runs only in those two tools.
+
 ================================================================================
 CORE-MATH — MIT License
 ================================================================================

@@ -721,6 +721,12 @@ enum Tac {
     AllGoals(Box<Tac>),
     /// `fun_induction f x y`: induction following `f`'s own branches.
     FunInduction(String, Vec<String>),
+    /// `rename_i a b h`: names for the last unnamed things in the goal
+    /// (the `x✝` ones), in their order.
+    RenameI(Vec<String>),
+    /// `have name := theorem a b (by omega)`: what a theorem proved above
+    /// says at these values, as a new hypothesis.
+    Have(String, String, Vec<String>),
 }
 
 /// A definition `p2w lean` wrote: parameters and body.
@@ -829,14 +835,51 @@ pub enum LoopFault {
     /// on a way through it that runs no loop: `check_promises` gives the
     /// promise as false, with the values.
     NoLoop { values: String },
+    /// One time round loop `outer` can reach the loop inside it,
+    /// `in_loop`, with these values, which meet all of `outer`'s
+    /// invariants, and they make invariant number `invariant` of `in_loop`
+    /// false before its first time round.
+    NotAtInner {
+        outer: usize,
+        in_loop: usize,
+        invariant: usize,
+        values: String,
+    },
+    /// From these values, which meet every invariant of `in_loop`, a loop
+    /// inside another, a `break` leaves it with invariant number
+    /// `invariant` false: the loop around it counts on the invariants
+    /// where this one ends.
+    NotAtBreak {
+        in_loop: usize,
+        invariant: usize,
+        values: String,
+    },
 }
 
-/// One loop of a proof: its helper, its invariants, and the promise about
-/// the helper's call, as Lean text.
+impl LoopFault {
+    /// The values that show the fault, as text: `x = 1, y = 0`.
+    pub fn values_mut(&mut self) -> &mut String {
+        match self {
+            LoopFault::NotAtStart { values, .. }
+            | LoopFault::NotKept { values, .. }
+            | LoopFault::NotHandedOn { values, .. }
+            | LoopFault::NotEnough { values, .. }
+            | LoopFault::NoLoop { values }
+            | LoopFault::NotAtInner { values, .. }
+            | LoopFault::NotAtBreak { values, .. } => values,
+        }
+    }
+}
+
+/// One loop of a proof, as Lean text: its helper, its invariants, and
+/// what its theorem says (the promise about the helper's call; for a loop
+/// inside another, where it ends). `results`: for a loop inside another,
+/// the variables it changes, each with the helper `helper.variable`.
 pub struct LoopPart<'a> {
     pub helper: &'a str,
     pub invariants: &'a [String],
     pub goal: &'a str,
+    pub results: &'a [String],
 }
 
 /// What a proof about a function's loops is made of, as Lean text: the
@@ -864,33 +907,113 @@ pub enum Shape {
     Value,
 }
 
+/// A value as it is written after a function's name: in brackets unless
+/// it is one word.
+fn as_argument(e: &E) -> String {
+    let (text, strength, _) = show(e);
+    if strength < MAX || text.starts_with('-') {
+        format!("({text})")
+    } else {
+        text
+    }
+}
+
 /// The shape of the definition `name`'s body.
 pub fn shape(defs: &str, name: &str) -> Option<Shape> {
     fn of(e: &E) -> Shape {
         match e {
             E::Ite(_, x, y) => Shape::If(Box::new(of(x)), Box::new(of(y))),
-            E::App(f, args) => Shape::Call(
-                f.clone(),
-                args.iter()
-                    .map(|a| {
-                        let (text, strength, _) = show(a);
-                        if strength < MAX || text.starts_with('-') {
-                            format!("({text})")
-                        } else {
-                            text
-                        }
-                    })
-                    .collect(),
-            ),
+            E::App(f, args) => Shape::Call(f.clone(), args.iter().map(as_argument).collect()),
             _ => Shape::Value,
         }
     }
     Some(of(&definitions(defs).defs.get(name)?.body))
 }
 
-/// The loop a branch ends by calling (its number), and each of that
-/// loop's variables with the value given.
-type Handover = (usize, BTreeMap<String, E>);
+/// One case `fun_induction` makes of a definition: a branch of its body.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Case {
+    /// How many `if` conditions lead to the branch: one unnamed hypothesis
+    /// each.
+    pub conditions: usize,
+    /// How many times the branch calls the definition itself: one
+    /// induction hypothesis each.
+    pub recursions: usize,
+    /// Every other function the branch calls, in its conditions or its
+    /// value, each once, a call's own arguments before it: the function,
+    /// and each value it is given, as Lean text.
+    pub calls: Vec<(String, Vec<String>)>,
+}
+
+/// What `fun_induction name ...` makes: the parameters it gives new,
+/// unnamed variables for (the ones a recursive call changes), and its
+/// cases in order.
+pub fn induction_cases(defs: &str, name: &str) -> Option<(Vec<String>, Vec<Case>)> {
+    fn calls_in(e: &E, own: &str, out: &mut Vec<(String, Vec<String>)>) {
+        match e {
+            E::App(f, args) => {
+                for a in args {
+                    calls_in(a, own, out);
+                }
+                let call = (f.clone(), args.iter().map(as_argument).collect());
+                if f != own && !out.contains(&call) {
+                    out.push(call);
+                }
+            }
+            E::Num(_) | E::Var(_) | E::True | E::False => {}
+            E::Neg(x) | E::Not(x) | E::Forall(_, x) => calls_in(x, own, out),
+            E::Arith(_, x, y)
+            | E::Cmp(_, x, y)
+            | E::And(x, y)
+            | E::Or(x, y)
+            | E::Imp(x, y)
+            | E::Iff(x, y) => {
+                calls_in(x, own, out);
+                calls_in(y, own, out);
+            }
+            E::Ite(c, x, y) => {
+                calls_in(c, own, out);
+                calls_in(x, own, out);
+                calls_in(y, own, out);
+            }
+        }
+    }
+    let c = definitions(defs);
+    let def = c.defs.get(name)?;
+    let mut recursive = Vec::new();
+    recursive_calls(&def.body, name, &mut Vec::new(), &mut recursive);
+    let varying: Vec<String> = def
+        .params
+        .iter()
+        .enumerate()
+        .filter(|(i, p)| {
+            !recursive
+                .iter()
+                .all(|(args, _)| args.get(*i) == Some(&E::Var((*p).clone())))
+        })
+        .map(|(_, p)| p.clone())
+        .collect();
+    let mut leaves = Vec::new();
+    branches(&def.body, &mut Vec::new(), &mut leaves);
+    let cases = leaves
+        .iter()
+        .map(|(conds, leaf)| {
+            let mut own = Vec::new();
+            recursive_calls(leaf, name, &mut Vec::new(), &mut own);
+            let mut calls = Vec::new();
+            for cond in conds {
+                calls_in(cond, name, &mut calls);
+            }
+            calls_in(leaf, name, &mut calls);
+            Case {
+                conditions: conds.len(),
+                recursions: own.len(),
+                calls,
+            }
+        })
+        .collect();
+    Some((varying, cases))
+}
 
 fn definitions(defs: &str) -> Checker {
     let mut c = Checker {
@@ -946,9 +1069,14 @@ pub fn loop_fault(defs: &str, proof: &LoopProof) -> Option<LoopFault> {
     };
     let all = |texts: &[String]| texts.iter().map(prop).collect::<Option<Vec<E>>>();
     let requires = all(proof.requires)?;
+    // A loop: its variables, and each of its helpers with the variable it
+    // gives (one helper, giving the function's answer, unless the loop is
+    // inside another).
     struct Part<'a> {
-        def: &'a Def,
         helper: &'a str,
+        vars: &'a [String],
+        answer: Option<&'a Def>,
+        results: Vec<(&'a String, String, &'a Def)>,
         invariants: Vec<E>,
         goal: E,
     }
@@ -956,9 +1084,25 @@ pub fn loop_fault(defs: &str, proof: &LoopProof) -> Option<LoopFault> {
         .loops
         .iter()
         .map(|l| {
+            let results = l
+                .results
+                .iter()
+                .map(|v| {
+                    let name = format!("{}.{v}", l.helper);
+                    let def = c.defs.get(&name)?;
+                    Some((v, name, def))
+                })
+                .collect::<Option<Vec<_>>>()?;
+            let answer = if results.is_empty() {
+                Some(c.defs.get(l.helper)?)
+            } else {
+                None
+            };
             Some(Part {
-                def: c.defs.get(l.helper)?,
                 helper: l.helper,
+                vars: &answer.or(results.first().map(|r| r.2))?.params,
+                answer,
+                results,
                 invariants: all(l.invariants)?,
                 goal: prop(&l.goal.to_string())?,
             })
@@ -991,9 +1135,8 @@ pub fn loop_fault(defs: &str, proof: &LoopProof) -> Option<LoopFault> {
         }
     };
     let at = |part: &Part, values: &[E]| -> Option<BTreeMap<String, E>> {
-        (values.len() == part.def.params.len()).then(|| {
-            part.def
-                .params
+        (values.len() == part.vars.len()).then(|| {
+            part.vars
                 .iter()
                 .cloned()
                 .zip(values.iter().cloned())
@@ -1003,8 +1146,8 @@ pub fn loop_fault(defs: &str, proof: &LoopProof) -> Option<LoopFault> {
     // The function's `requires` are facts inside a loop too, while they
     // still hold of its variables: at the values the loop is reached with,
     // and after each time round.
-    let still = |vars: &[String], conds: &[E], values: &BTreeMap<String, E>| {
-        let facts: Vec<&E> = requires.iter().chain(conds).collect();
+    let still = |vars: &[String], known: &[&E], values: &BTreeMap<String, E>| {
+        let facts: Vec<&E> = requires.iter().chain(known.iter().copied()).collect();
         requires
             .iter()
             .all(|r| fails(vars, &facts, subst(r, values)).is_ok())
@@ -1029,7 +1172,7 @@ pub fn loop_fault(defs: &str, proof: &LoopProof) -> Option<LoopFault> {
         let entry = match leaf {
             E::App(f, args) => parts
                 .iter()
-                .position(|p| p.helper == f)
+                .position(|p| p.answer.is_some() && p.helper == f)
                 .and_then(|m| Some((m, at(&parts[m], args)?))),
             _ => None,
         };
@@ -1048,58 +1191,186 @@ pub fn loop_fault(defs: &str, proof: &LoopProof) -> Option<LoopFault> {
                 });
             }
         }
-        if !still(proof.params, conds, &start) {
+        let conds: Vec<&E> = conds.iter().collect();
+        if !still(proof.params, &conds, &start) {
             reached[entry] = false;
         }
     }
-    // 2. Kept by each way through one time round, handed on to the loop
-    // that runs next, and 3. enough at the end. The loops in the order
-    // they run: each is listed after the ones it runs into.
-    for (k, part) in parts.iter().enumerate().rev() {
-        let vars = &part.def.params;
-        let mut leaves = Vec::new();
-        branches(&part.def.body, &mut Vec::new(), &mut leaves);
-        // Each branch with the loop it ends by calling, and the values.
-        let leaves: Vec<(Vec<E>, E, Option<Handover>)> = leaves
-            .into_iter()
-            .map(|(conds, leaf)| {
+    // Where a way through a loop ends.
+    enum End {
+        /// Round again, with these values.
+        Again(BTreeMap<String, E>),
+        /// On to another loop, with these values.
+        To(usize, BTreeMap<String, E>),
+        /// The function's answer.
+        Answer(E),
+        /// Out of a loop inside another, each variable it changes with
+        /// its value there.
+        Out(BTreeMap<String, E>),
+    }
+    // Every start of a loop inside loop `own` that `e` shows: the loop,
+    // and the values it starts with; one it starts from before it. (A
+    // call of `own`'s helper is its next time round, not a start.)
+    fn starts(e: &E, own: usize, parts: &[Part], out: &mut Vec<(usize, Vec<E>)>) {
+        match e {
+            E::App(f, args) => {
+                for a in args {
+                    starts(a, own, parts, out);
+                }
+                let inside = parts
+                    .iter()
+                    .position(|p| p.results.iter().any(|(_, name, _)| name == f));
+                if let Some(m) = inside
+                    && m != own
+                    && !out.contains(&(m, args.clone()))
+                {
+                    out.push((m, args.clone()));
+                }
+            }
+            E::Num(_) | E::Var(_) | E::True | E::False => {}
+            E::Neg(x) | E::Not(x) | E::Forall(_, x) => starts(x, own, parts, out),
+            E::Arith(_, x, y)
+            | E::Cmp(_, x, y)
+            | E::And(x, y)
+            | E::Or(x, y)
+            | E::Imp(x, y)
+            | E::Iff(x, y) => {
+                starts(x, own, parts, out);
+                starts(y, own, parts, out);
+            }
+            E::Ite(c, x, y) => {
+                starts(c, own, parts, out);
+                starts(x, own, parts, out);
+                starts(y, own, parts, out);
+            }
+        }
+    }
+    // 2. Kept by each way through one time round, true where a loop
+    // inside starts, handed on to the loop that runs next, and 3. enough
+    // at the end. The loops in the order they run: each is listed after
+    // the ones it runs into, and after the ones inside it. Three times
+    // over, so the first fault found is the first one to fix: where the
+    // loops inside start; then those loops by themselves; then the rest,
+    // which count on where the loops inside end.
+    for (phase, k) in (0..3).flat_map(|phase| (0..parts.len()).rev().map(move |k| (phase, k))) {
+        let part = &parts[k];
+        let vars = part.vars;
+        // Each way through one time round: its conditions, what it shows
+        // (for the loops inside), and where it ends.
+        let mut ways: Vec<(Vec<E>, Vec<E>, End)> = Vec::new();
+        if let Some(def) = part.answer {
+            let mut leaves = Vec::new();
+            branches(&def.body, &mut Vec::new(), &mut leaves);
+            for (conds, leaf) in leaves {
                 let next = match &leaf {
                     E::App(f, args) => parts
                         .iter()
-                        .position(|p| p.helper == f)
+                        .position(|p| p.answer.is_some() && p.helper == f)
                         .and_then(|m| Some((m, at(&parts[m], args)?))),
                     _ => None,
                 };
-                (conds, leaf, next)
-            })
-            .collect();
-        let carried = reached[k]
-            && leaves.iter().all(|(conds, _, next)| match next {
-                Some((m, next)) if *m == k => still(vars, conds, next),
-                _ => true,
-            });
-        for (conds, _, next) in &leaves {
-            if let Some((m, next)) = next
-                && *m != k
-                && !(carried && still(vars, conds, next))
-            {
-                reached[*m] = false;
+                let end = match next {
+                    Some((m, next)) if m == k => End::Again(next),
+                    Some((m, next)) => End::To(m, next),
+                    None => End::Answer(leaf.clone()),
+                };
+                ways.push((conds, vec![leaf], end));
+            }
+        } else {
+            // The helpers of a loop inside another share their branches:
+            // each gives its own variable at the end of each.
+            let mut each: Vec<Vec<(Vec<E>, E)>> = Vec::new();
+            for (_, _, def) in &part.results {
+                let mut leaves = Vec::new();
+                branches(&def.body, &mut Vec::new(), &mut leaves);
+                each.push(leaves);
+            }
+            let count = each.first()?.len();
+            if each.iter().any(|leaves| leaves.len() != count) {
+                return None;
+            }
+            for way in 0..count {
+                let conds = each[0][way].0.clone();
+                let shown: Vec<E> = each.iter().map(|leaves| leaves[way].1.clone()).collect();
+                let end = match &shown[0] {
+                    E::App(f, args) if *f == part.results[0].1 => End::Again(at(part, args)?),
+                    _ => End::Out(
+                        part.results
+                            .iter()
+                            .zip(&shown)
+                            .map(|((v, _, _), leaf)| ((*v).clone(), leaf.clone()))
+                            .collect(),
+                    ),
+                };
+                ways.push((conds, shown, end));
             }
         }
+        let carried = reached[k]
+            && ways.iter().all(|(conds, _, end)| match end {
+                End::Again(next) => {
+                    let conds: Vec<&E> = conds.iter().collect();
+                    still(vars, &conds, next)
+                }
+                _ => true,
+            });
         let call = E::App(
             part.helper.to_string(),
             vars.iter().map(|v| E::Var(v.clone())).collect(),
         );
         let mut later = None;
-        for (conds, leaf, next) in &leaves {
+        for (conds, shown, end) in &ways {
+            // The loops inside that this way runs: each must start with
+            // its invariants true, and then gives where it ends as a fact.
+            let mut inside = Vec::new();
+            for e in conds.iter().chain(shown) {
+                starts(e, k, &parts, &mut inside);
+            }
+            let mut ended: Vec<E> = Vec::new();
+            for (m, values) in &inside {
+                let start = at(&parts[*m], values)?;
+                let facts: Vec<&E> = requires
+                    .iter()
+                    .filter(|_| carried)
+                    .chain(&part.invariants)
+                    .chain(conds)
+                    .chain(&ended)
+                    .collect();
+                for (invariant, inv) in parts[*m].invariants.iter().enumerate() {
+                    if phase == 0
+                        && let Err(values) = fails(vars, &facts, subst(inv, &start))
+                    {
+                        return values.map(|values| LoopFault::NotAtInner {
+                            outer: k,
+                            in_loop: *m,
+                            invariant,
+                            values,
+                        });
+                    }
+                }
+                let known: Vec<&E> = part.invariants.iter().chain(conds).chain(&ended).collect();
+                if phase == 0 && !(carried && still(vars, &known, &start)) {
+                    reached[*m] = false;
+                }
+                ended.push(subst(&parts[*m].goal, &start));
+            }
+            if let (0, End::To(m, next)) = (phase, end) {
+                let known: Vec<&E> = conds.iter().chain(&ended).collect();
+                if !(carried && still(vars, &known, next)) {
+                    reached[*m] = false;
+                }
+            }
+            if phase != if part.answer.is_some() { 2 } else { 1 } {
+                continue;
+            }
             let facts: Vec<&E> = requires
                 .iter()
                 .filter(|_| carried)
                 .chain(&part.invariants)
                 .chain(conds)
+                .chain(&ended)
                 .collect();
-            match next {
-                Some((m, next)) if *m == k => {
+            match end {
+                End::Again(next) => {
                     for (invariant, inv) in part.invariants.iter().enumerate() {
                         if let Err(values) = fails(vars, &facts, subst(inv, next)) {
                             return values.map(|values| LoopFault::NotKept {
@@ -1110,7 +1381,7 @@ pub fn loop_fault(defs: &str, proof: &LoopProof) -> Option<LoopFault> {
                         }
                     }
                 }
-                Some((m, next)) => {
+                End::To(m, next) => {
                     for (invariant, inv) in parts[*m].invariants.iter().enumerate() {
                         if later.is_none()
                             && let Err(values) = fails(vars, &facts, subst(inv, next))
@@ -1124,12 +1395,23 @@ pub fn loop_fault(defs: &str, proof: &LoopProof) -> Option<LoopFault> {
                         }
                     }
                 }
-                None => {
+                End::Answer(leaf) => {
                     if later.is_none()
                         && let Err(values) = fails(vars, &facts, replace(&part.goal, &call, leaf))
                     {
                         later =
                             Some(values.map(|values| LoopFault::NotEnough { in_loop: k, values }));
+                    }
+                }
+                End::Out(last) => {
+                    for (invariant, inv) in part.invariants.iter().enumerate() {
+                        if let Err(values) = fails(vars, &facts, subst(inv, last)) {
+                            return values.map(|values| LoopFault::NotAtBreak {
+                                in_loop: k,
+                                invariant,
+                                values,
+                            });
+                        }
                     }
                 }
             }
@@ -1225,6 +1507,9 @@ impl Checker {
                 let _ = writeln!(self.out, "{v}");
                 Ok(())
             }
+            // The one option the translation sets: a warning Lean gives and
+            // this checker never does, so there is nothing to turn off.
+            "set_option" if first.trim() == "set_option linter.unusedVariables false" => Ok(()),
             _ => Err(format!(
                 "line {first_line}: `{word}` isn't in the reduced Lean"
             )),
@@ -1699,132 +1984,7 @@ impl Checker {
                 None => Err(format!("line {line}: there's no hypothesis named `{h}`")),
             },
             Tac::ExactTheorem(name, args) => {
-                let Some((takes, says)) = self.theorems.get(name).cloned() else {
-                    return Err(format!(
-                        "line {line}: there's no theorem named `{name}` proved above this line"
-                    ));
-                };
-                let order = || {
-                    takes
-                        .iter()
-                        .filter_map(|e| e.name.as_deref())
-                        .collect::<Vec<_>>()
-                        .join(" ")
-                };
-                if args.len() != takes.len() {
-                    return Err(format!(
-                        "line {line}: `{name}` takes {} things after it, in this order: {}",
-                        takes.len(),
-                        order()
-                    ));
-                }
-                // Each variable's value goes into what follows it.
-                let mut values: BTreeMap<String, E> = BTreeMap::new();
-                // `_` for a variable: its value is read off the goal, which
-                // is what the theorem says at the values wanted.
-                let blanks: Vec<&str> = takes
-                    .iter()
-                    .zip(args)
-                    .filter(|(entry, arg)| entry.ty == Ty::Int && arg.as_str() == "_")
-                    .filter_map(|(entry, _)| entry.name.as_deref())
-                    .collect();
-                if !blanks.is_empty() {
-                    // Every variable is matched, so one written out doesn't
-                    // get in the way; only the `_` ones are taken from here.
-                    let all: Vec<&str> = takes
-                        .iter()
-                        .filter(|entry| entry.ty == Ty::Int)
-                        .filter_map(|entry| entry.name.as_deref())
-                        .collect();
-                    let mut found = BTreeMap::new();
-                    if !match_blanks(&says, &g.target, &all, &mut found) {
-                        return Err(format!(
-                            "line {line}: `{name}` says {}, and no values for its `_` make \
-                             that the goal, {}",
-                            text(&says),
-                            text(&g.target)
-                        ));
-                    }
-                    if let Some(missing) = blanks.iter().find(|v| !found.contains_key(**v)) {
-                        return Err(format!(
-                            "line {line}: the goal doesn't show what `{missing}` is in \
-                             `{name}`; write its value instead of `_`"
-                        ));
-                    }
-                    found.retain(|v, _| blanks.contains(&v.as_str()));
-                    values = found;
-                }
-                for (entry, arg) in takes.iter().zip(args) {
-                    let binder = entry.name.as_deref().unwrap_or("_");
-                    match &entry.ty {
-                        Ty::Int if arg == "_" => {}
-                        Ty::Int => {
-                            let toks = lex(arg, line)?;
-                            let mut p = Parser {
-                                toks: &toks,
-                                i: 0,
-                                line,
-                            };
-                            let value = p.atom().map_err(|_| {
-                                format!(
-                                    "line {line}: `{name}` takes a whole number for `{binder}`, \
-                                     and `{arg}` isn't one (its order: {})",
-                                    order()
-                                )
-                            })?;
-                            if p.peek().is_some() {
-                                return Err(format!(
-                                    "line {line}: put brackets round `{arg}` to give it to `{name}`"
-                                ));
-                            }
-                            values.insert(binder.to_string(), value);
-                        }
-                        Ty::Prop(needs) => {
-                            let needs = subst(needs, &values);
-                            if arg == "(by omega)" {
-                                let report = omega(&Goal {
-                                    tag: String::new(),
-                                    ctx: g.ctx.clone(),
-                                    target: needs.clone(),
-                                });
-                                let _ = writeln!(
-                                    self.steps,
-                                    "    `{name}` needs {}:\n{}",
-                                    text(&needs),
-                                    indent(&report.explanation)
-                                );
-                                if !report.proved {
-                                    return Err(format!(
-                                        "line {line}: `{name}` needs {}, and omega could not \
-                                         prove it here: {}",
-                                        text(&needs),
-                                        report.short
-                                    ));
-                                }
-                            } else {
-                                match g.hyp(arg) {
-                                    Some(h) if *h == needs => {}
-                                    Some(h) => {
-                                        return Err(format!(
-                                            "line {line}: `{name}` needs {} for `{binder}`, \
-                                             but `{arg}` says {}",
-                                            text(&needs),
-                                            text(h)
-                                        ));
-                                    }
-                                    None => {
-                                        return Err(format!(
-                                            "line {line}: `{name}` needs {} for `{binder}`: give \
-                                             a hypothesis that says so, or `(by omega)`",
-                                            text(&needs)
-                                        ));
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                let says = subst(&says, &values);
+                let says = self.theorem_at(line, name, args, &g, true)?;
                 if says == g.target {
                     Ok(Vec::new())
                 } else {
@@ -1870,6 +2030,55 @@ impl Checker {
                         report.short
                     ))
                 }
+            }
+            Tac::RenameI(names) => {
+                // The unnamed things, in the goal's order: the last ones
+                // get the names.
+                let unnamed: Vec<usize> = (0..g.ctx.len())
+                    .filter(|&i| g.ctx[i].name.as_deref().is_none_or(|n| n.ends_with('✝')))
+                    .collect();
+                if names.len() > unnamed.len() {
+                    return Err(format!(
+                        "line {line}: `rename_i` has {} names, and the goal has {} unnamed \
+                         things (the ones shown with ✝)",
+                        names.len(),
+                        unnamed.len()
+                    ));
+                }
+                let at = &unnamed[unnamed.len() - names.len()..];
+                let mut renamed: BTreeMap<String, E> = BTreeMap::new();
+                for (&i, new) in at.iter().zip(names) {
+                    if g.ctx[i].ty == Ty::Int {
+                        let taken = g.ctx.iter().enumerate().any(|(j, e)| {
+                            j != i && e.ty == Ty::Int && e.name.as_deref() == Some(new.as_str())
+                        });
+                        if taken {
+                            return Err(format!(
+                                "line {line}: there is already a number named `{new}` here; \
+                                 give `rename_i` another name"
+                            ));
+                        }
+                        if let Some(old) = &g.ctx[i].name {
+                            renamed.insert(old.clone(), E::Var(new.clone()));
+                        }
+                    }
+                    g.ctx[i].name = Some(new.clone());
+                }
+                for e in &mut g.ctx {
+                    if let Ty::Prop(p) = &e.ty {
+                        e.ty = Ty::Prop(subst(p, &renamed));
+                    }
+                }
+                g.target = subst(&g.target, &renamed);
+                Ok(vec![g])
+            }
+            Tac::Have(name, theorem, args) => {
+                let says = self.theorem_at(line, theorem, args, &g, false)?;
+                g.ctx.push(Entry {
+                    name: Some(name.clone()),
+                    ty: Ty::Prop(says),
+                });
+                Ok(vec![g])
             }
             Tac::Trace | Tac::Bullet(_) | Tac::All(..) | Tac::AllGoals(_) => {
                 unreachable!("handled by the caller")
@@ -2237,6 +2446,153 @@ impl Checker {
     }
 }
 
+impl Checker {
+    /// What the theorem `name`, proved above, says at `args`: a value for
+    /// each of its variables and a proof of each of its hypotheses, in its
+    /// own order. `for_goal`: a `_` for a variable is read off the goal.
+    fn theorem_at(
+        &mut self,
+        line: usize,
+        name: &str,
+        args: &[String],
+        g: &Goal,
+        for_goal: bool,
+    ) -> Result<E, String> {
+        let Some((takes, says)) = self.theorems.get(name).cloned() else {
+            return Err(format!(
+                "line {line}: there's no theorem named `{name}` proved above this line"
+            ));
+        };
+        let order = || {
+            takes
+                .iter()
+                .filter_map(|e| e.name.as_deref())
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        if args.len() != takes.len() {
+            return Err(format!(
+                "line {line}: `{name}` takes {} things after it, in this order: {}",
+                takes.len(),
+                order()
+            ));
+        }
+        // Each variable's value goes into what follows it.
+        let mut values: BTreeMap<String, E> = BTreeMap::new();
+        // `_` for a variable: its value is read off the goal, which
+        // is what the theorem says at the values wanted.
+        let blanks: Vec<&str> = takes
+            .iter()
+            .zip(args)
+            .filter(|(entry, arg)| entry.ty == Ty::Int && arg.as_str() == "_")
+            .filter_map(|(entry, _)| entry.name.as_deref())
+            .collect();
+        if !blanks.is_empty() && !for_goal {
+            return Err(format!(
+                "line {line}: write each value out for `{name}` here: `_` is read \
+                     off a goal, and `have` has none to read"
+            ));
+        }
+        if !blanks.is_empty() {
+            // Every variable is matched, so one written out doesn't
+            // get in the way; only the `_` ones are taken from here.
+            let all: Vec<&str> = takes
+                .iter()
+                .filter(|entry| entry.ty == Ty::Int)
+                .filter_map(|entry| entry.name.as_deref())
+                .collect();
+            let mut found = BTreeMap::new();
+            if !match_blanks(&says, &g.target, &all, &mut found) {
+                return Err(format!(
+                    "line {line}: `{name}` says {}, and no values for its `_` make \
+                         that the goal, {}",
+                    text(&says),
+                    text(&g.target)
+                ));
+            }
+            if let Some(missing) = blanks.iter().find(|v| !found.contains_key(**v)) {
+                return Err(format!(
+                    "line {line}: the goal doesn't show what `{missing}` is in \
+                         `{name}`; write its value instead of `_`"
+                ));
+            }
+            found.retain(|v, _| blanks.contains(&v.as_str()));
+            values = found;
+        }
+        for (entry, arg) in takes.iter().zip(args) {
+            let binder = entry.name.as_deref().unwrap_or("_");
+            match &entry.ty {
+                Ty::Int if arg == "_" => {}
+                Ty::Int => {
+                    let toks = lex(arg, line)?;
+                    let mut p = Parser {
+                        toks: &toks,
+                        i: 0,
+                        line,
+                    };
+                    let value = p.atom().map_err(|_| {
+                        format!(
+                            "line {line}: `{name}` takes a whole number for `{binder}`, \
+                                 and `{arg}` isn't one (its order: {})",
+                            order()
+                        )
+                    })?;
+                    if p.peek().is_some() {
+                        return Err(format!(
+                            "line {line}: put brackets round `{arg}` to give it to `{name}`"
+                        ));
+                    }
+                    values.insert(binder.to_string(), value);
+                }
+                Ty::Prop(needs) => {
+                    let needs = subst(needs, &values);
+                    if arg == "(by omega)" {
+                        let report = omega(&Goal {
+                            tag: String::new(),
+                            ctx: g.ctx.clone(),
+                            target: needs.clone(),
+                        });
+                        let _ = writeln!(
+                            self.steps,
+                            "    `{name}` needs {}:\n{}",
+                            text(&needs),
+                            indent(&report.explanation)
+                        );
+                        if !report.proved {
+                            return Err(format!(
+                                "line {line}: `{name}` needs {}, and omega could not \
+                                     prove it here: {}",
+                                text(&needs),
+                                report.short
+                            ));
+                        }
+                    } else {
+                        match g.hyp(arg) {
+                            Some(h) if *h == needs => {}
+                            Some(h) => {
+                                return Err(format!(
+                                    "line {line}: `{name}` needs {} for `{binder}`, \
+                                         but `{arg}` says {}",
+                                    text(&needs),
+                                    text(h)
+                                ));
+                            }
+                            None => {
+                                return Err(format!(
+                                    "line {line}: `{name}` needs {} for `{binder}`: give \
+                                         a hypothesis that says so, or `(by omega)`",
+                                    text(&needs)
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(subst(&says, &values))
+    }
+}
+
 /// The body of a definition just registered.
 fn body_of(defs: &BTreeMap<String, Def>, name: &str) -> E {
     defs.get(name).map(|d| d.body.clone()).unwrap_or(E::True)
@@ -2346,6 +2702,10 @@ fn tac_name(t: &Tac) -> String {
         Tac::All(a, c) => format!("{} <;> {}", tac_name(a), tac_name(c)),
         Tac::AllGoals(t) => format!("all_goals {}", tac_name(t)),
         Tac::FunInduction(f, args) => format!("fun_induction {f} {}", args.join(" ")),
+        Tac::RenameI(names) => format!("rename_i {}", names.join(" ")),
+        Tac::Have(name, theorem, args) => {
+            format!("have {name} := {theorem} {}", args.join(" "))
+        }
     }
 }
 
@@ -2393,6 +2753,19 @@ fn parse_tactic(t: &str, line: usize) -> Result<Tac, String> {
     if let Some(rest) = t.strip_prefix("all_goals ") {
         return Ok(Tac::AllGoals(b_tac(parse_tactic(rest.trim(), line)?)));
     }
+    if let Some(rest) = t.strip_prefix("have ") {
+        let wanted = || {
+            format!("line {line}: write `have name := theorem values`, with a theorem proved above")
+        };
+        let (name, from) = rest.split_once(":=").ok_or_else(wanted)?;
+        let name = name.trim();
+        let mut parts = spaced_parts(from);
+        if parts.is_empty() || name.is_empty() || name.contains(char::is_whitespace) {
+            return Err(wanted());
+        }
+        let theorem = parts.remove(0);
+        return Ok(Tac::Have(name.to_string(), theorem, parts));
+    }
     let mut words = t.split_whitespace();
     let head = words.next().unwrap_or("");
     let args: Vec<String> = words.map(str::to_string).collect();
@@ -2434,45 +2807,56 @@ fn parse_tactic(t: &str, line: usize) -> Result<Tac, String> {
             "line {line}: `exact` takes the name of a hypothesis, or a theorem and what it needs"
         )),
         "exact" => {
-            // `exact name a (b + 1) h (by omega)`: split at the spaces
-            // outside brackets.
+            // `exact name a (b + 1) h (by omega)`.
             let rest = t.trim_start().trim_start_matches("exact").trim();
-            let mut parts: Vec<String> = Vec::new();
-            let mut depth = 0usize;
-            let mut word = String::new();
-            for c in rest.chars() {
-                match c {
-                    '(' => depth += 1,
-                    ')' => depth = depth.saturating_sub(1),
-                    _ => {}
-                }
-                if c.is_whitespace() && depth == 0 {
-                    if !word.is_empty() {
-                        parts.push(std::mem::take(&mut word));
-                    }
-                } else {
-                    word.push(c);
-                }
-            }
-            if !word.is_empty() {
-                parts.push(word);
-            }
+            let mut parts = spaced_parts(rest);
             let name = parts.remove(0);
             Ok(Tac::ExactTheorem(name, parts))
         }
+        "rename_i" if !args.is_empty() => Ok(Tac::RenameI(args)),
+        "rename_i" => Err(format!(
+            "line {line}: give `rename_i` the names, like `rename_i n h`"
+        )),
         "split" => none(Tac::Split),
         "constructor" => none(Tac::Constructor),
         "rfl" => none(Tac::Rfl),
         "omega" => none(Tac::Omega),
         "trace_state" => none(Tac::Trace),
         other => Err(format!(
-            "line {line}: `{other}` isn't in the reduced tactic set (intro, unfold, split, constructor, exact, rfl, omega)"
+            "line {line}: `{other}` isn't in the reduced tactic set (intro, unfold, split, \
+             constructor, exact, have, rename_i, rfl, omega, fun_induction, all_goals)"
         )),
     }
 }
 
 fn b_tac(t: Tac) -> Box<Tac> {
     Box::new(t)
+}
+
+/// `name a (b + 1) h (by omega)` as its parts: split at the spaces outside
+/// brackets.
+fn spaced_parts(text: &str) -> Vec<String> {
+    let mut parts: Vec<String> = Vec::new();
+    let mut depth = 0usize;
+    let mut word = String::new();
+    for c in text.chars() {
+        match c {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        if c.is_whitespace() && depth == 0 {
+            if !word.is_empty() {
+                parts.push(std::mem::take(&mut word));
+            }
+        } else {
+            word.push(c);
+        }
+    }
+    if !word.is_empty() {
+        parts.push(word);
+    }
+    parts
 }
 
 // ---------------------------------------------------------------------------
@@ -3588,6 +3972,54 @@ theorem o12 (a b : Int) (h : a ≤ b ↔ b ≤ 0) (h2 : a = 5) (h3 : b = 7) : Fa
             r.errors
         );
         assert!(check(&def("(charge + 2 * boost + 1).toNat")).ok());
+    }
+
+    /// `rename_i` and `have`, on the page checked against Lean
+    /// (tests/lean/proofs/rename_have.lean): the goals print as Lean
+    /// prints them, and each misuse is said.
+    #[test]
+    fn rename_and_have_do_what_lean_does() {
+        let page = include_str!("../tests/lean/proofs/rename_have.lean");
+        let c = check(page);
+        assert!(c.ok(), "{:?}", c.errors);
+        assert!(
+            c.output.contains(
+                "case case1\n\
+                 n s r : Int\n\
+                 h : r < n\n\
+                 ih : lap.in.s s 0 ≥ 0 → lap n (lap.in.s s 0) (r + 1) ≥ 0\n\
+                 hs : s ≥ 0\n\
+                 ends : lap.in.s s 0 + 0 = s + lap.in.c s 0 ∧ lap.in.c s 0 = 2\n\
+                 ⊢ lap n (lap.in.s s 0) (r + 1) ≥ 0\n"
+            ),
+            "{}",
+            c.output
+        );
+        let with = |from: &str, to: &str| {
+            assert_eq!(page.matches(from).count(), 1, "{from}");
+            check(&page.replace(from, to)).errors.join("\n")
+        };
+        // More names than there are unnamed things.
+        let e = with("rename_i s r h ih", "rename_i a s r h ih");
+        assert!(
+            e.contains("`rename_i` has 5 names, and the goal has 4 unnamed things"),
+            "{e}"
+        );
+        // A name a number in the goal already has.
+        let e = with("rename_i s r h ih", "rename_i n r h ih");
+        assert!(
+            e.contains("there is already a number named `n` here"),
+            "{e}"
+        );
+        // `have` has no goal to read a `_` off.
+        let e = with("in_ends s 0 (by omega)", "in_ends _ 0 (by omega)");
+        assert!(e.contains("write each value out for `in_ends` here"), "{e}");
+        // What the theorem needs has to hold where it is brought in.
+        let e = with("in_ends s 0 (by omega)", "in_ends s 3 (by omega)");
+        assert!(
+            e.contains("`in_ends` needs 3 ≤ 2, and omega could not prove it here"),
+            "{e}"
+        );
     }
 
     #[test]

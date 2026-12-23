@@ -229,3 +229,36 @@ def geared(steps: int, gear: int) -> int:
         moved = moved + stride
         i = i + 1
     return moved
+
+
+# A loop inside a loop. The inside loop has its own invariants, and they
+# have to say where it ends (`c <= 4`, so c is 4 there): that is what keeps
+# the outside loop's invariant true after each row.
+@ensures(lambda rows, result: result == 4 * rows)
+def plant(rows: int) -> int:
+    requires(rows >= 0)
+    seeds = 0
+    for r in range(rows):
+        invariant(0 <= r and r <= rows)
+        invariant(seeds == 4 * r)
+        for c in range(4):
+            invariant(0 <= c and c <= 4)
+            invariant(seeds == 4 * r + c)
+            seeds = seeds + 1
+    return seeds
+
+
+# The inside loop can stop early: after a `break` only its invariants are
+# known, not that its test is false, so they have to hold at the `break`.
+@ensures(lambda bins, cap, result: 0 <= result and result <= cap)
+def pack(bins: int, cap: int) -> int:
+    requires(cap >= 0)
+    load = 0
+    for b in range(bins):
+        invariant(0 <= load and load <= cap)
+        for item in range(4):
+            invariant(0 <= load and load <= cap)
+            if load + 3 > cap:
+                break
+            load = load + 3
+    return load

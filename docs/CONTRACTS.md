@@ -555,7 +555,35 @@ Each step's gate is a run, not a review.
    promise is false there it is false, with the values, since that is a
    run of the function. The same covers a loop inside an `if`, and a
    different loop on each side. Gate: `geared` in tests/lean/contracts.py.
-   Not yet: a loop inside a loop.
+   **A loop inside a loop** (built 2026-12-23). The inside loop can't
+   have a helper that gives the function's answer, since the loop around
+   it carries on afterwards. So it gets a helper for each variable it
+   changes (`plant.loop2.seeds`, `plant.loop2.c`), which gives that
+   variable's value when the loop is over, and the loop around it uses
+   those values. Its theorem says where it ends: its invariants, and its
+   test false, at what the helpers give (`plant_loop2_ends`). It is proved
+   by induction on one helper, with the others opened one step beside it
+   (`all_goals unfold plant.loop2.seeds`; omega goes through the `if`
+   that shows by cases). The loop
+   around it brings that theorem in as a fact for the case that runs the
+   inside loop: `rename_i seeds r hc ih` gives the case's variables their
+   names back, and `have ends := plant_loop2_ends rows seeds r 0 (by
+   omega) (by omega)` states where the inside loop ends, each `(by omega)`
+   showing one of its invariants is true where it starts. So the inside
+   loop's invariants have to say where it ends (`c <= 4`, so c is 4
+   there); with `0 <= c` alone the outside loop's invariant can't be
+   kept, and the message says so with the values the inside loop leaves:
+   `c = 5 after the loop on line 14`. A `break` in the inside loop: the
+   theorem is its invariants alone, and they have to hold at the `break`.
+   Three more things are said when they fail, each of the right loop: an
+   invariant false where the inside loop starts, one it doesn't keep, one
+   a `break` leaves false. Gate: `plant` and `pack` in
+   tests/lean/contracts.py; tests/lean/proofs/rename_have.lean for the
+   two tactics, whose printed goals match Lean's.
+   Not yet: `return` inside the inside loop; an inside loop that changes
+   what the outside loop's test reads (showing the outside loop ends
+   needs the inside loop's invariants); proofs three loops deep (they
+   translate and run; the promise is left undecided).
 5. **The bidirectional Math view** (acornstem-ide): the rule pairs, Lean's
    abbreviations, the glosses. Gate: the round-trip census at zero misses
    and the held-out control, then the browser suite typing in one view and

@@ -152,6 +152,37 @@ fn prove_promises(source: &str, steps: bool, as_lean: bool) -> i32 {
                         the_loop(in_loop),
                         the_loop(from)
                     ),
+                    (
+                        Some(LoopFault::NotAtInner {
+                            outer,
+                            in_loop,
+                            invariant,
+                            values,
+                        }),
+                        _,
+                    ) => format!(
+                        "`invariant({})` can be false when {} starts: one time round {} \
+                         can get there with {values}, which meets all of that loop's own \
+                         invariants. If it never gets there with those values, an invariant \
+                         of that loop has to say so",
+                        written(in_loop, invariant),
+                        the_loop(in_loop),
+                        the_loop(outer)
+                    ),
+                    (
+                        Some(LoopFault::NotAtBreak {
+                            in_loop,
+                            invariant,
+                            values,
+                        }),
+                        _,
+                    ) => format!(
+                        "`break` can leave {} with `invariant({})` false: with {values} \
+                         every invariant holds, and at the `break` this one doesn't. The loop \
+                         around it counts on the invariants where this loop ends",
+                        the_loop(in_loop),
+                        written(in_loop, invariant)
+                    ),
                     (Some(LoopFault::NotEnough { in_loop, values }), _) => format!(
                         "the invariants hold every time round, but they don't give the \
                          promise when {} ends: {values} meets them all with the loop \

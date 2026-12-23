@@ -72,7 +72,7 @@ state; the sequence of goal states is the proof, step by step.
 | `and`, `or`, `not` | `∧`, `∨`, `¬` | the theorem symbols, in code too: Lean also accepts `&&`, `\|\|`, `!` in an `if`, but one set is enough |
 | a call to another translated function | the same call | functions are translated in dependency order |
 | a function that calls itself | the same, then `termination_by M` and `decreasing_by all_goals omega` | `M` is the first candidate measure the checker proves; see "Totality" |
-| loops, not one inside another: `while`, or `for` over `range` with a number as its step | a helper per loop (`f.loop`, `f.loop2`, ...) that calls itself with the next values | see "Totality" |
+| loops: `while`, or `for` over `range` with a number as its step | a helper per loop (`f.loop`, `f.loop2`, ...) that calls itself with the next values; a loop inside another gets one per variable it changes (`f.loop2.total`) | see "Totality" |
 
 Refused, each with a message saying why: floats (Lean's `Float` is not the
 real numbers, and proofs about it are hard), strings, lists, `print`,
@@ -174,7 +174,9 @@ multiply-and-add per line.
   versions. Core Lean only; no Mathlib (`omega` is in core, and Mathlib is
   gigabytes). Lean's exit status is reliable for the gate: 1 when a file has
   errors, 0 when it is clean.
-- **The in-browser checker** handles only the reduced tactic set, so it runs
+- **The in-browser checker** handles only the reduced tactic set (`intro`,
+  `unfold`, `split`, `constructor`, `exact`, `have`, `rename_i`, `rfl`,
+  `omega`, `fun_induction`, `all_goals`, `·`, `<;>`), so it runs
   offline on a Chromebook, where Lean cannot be installed. It must accept
   exactly what Lean accepts on every example and lesson; a difference is a
   bug in the checker.
@@ -296,11 +298,29 @@ a helper (`f.loop`, `f.loop2`, ...): the first's exit runs the code up to
 the second and calls its helper, with every variable in hand; a `break`
 path reaches the same helper. The whole function runs as paths, so a
 loop inside an `if` gets its helper there. A helper's variables are the
-parameters, then the locals in the order they first got a value. Still
-left out: a loop inside another loop (the two helpers would call each
-other, mutual recursion that Lean proves ends only together), `for` over
-anything but `range`, and a variable first given a value inside the loop
-(Python can't use it if the loop never runs).
+parameters, then the locals in the order they first got a value.
+
+A loop inside another loop (BUILT 2026-12-23) can't be done the same way:
+its helper would have to call the outside loop's when it ends, and that
+one calls it, mutual recursion that Lean proves ends only together and
+that `fun_induction` doesn't follow. So the inside loop gets a helper for
+each variable it changes, `f.loop2.total`, `f.loop2.j`, all with the same
+test, paths and measure, each giving its own variable when the loop is
+over (at a `break`, as it is there). After the loop the variable means
+that helper's call, so the outside loop's next values are written with
+them: `f.loop n (f.loop2.total n total i 0) (i + 1)`. A `for` loop's
+counter there is the loop's own: it needs a name no variable has yet, and
+nothing reads it afterwards. Measured against CPython and p2w like every
+translation, three loops deep. The translation turns Lean's unused-variable
+warning off (`set_option linter.unusedVariables false`): a helper takes
+every variable its loop has, whether that helper uses it or not.
+Refused, with the reason: `return` inside an inside loop (it would leave
+both at once), and an inside loop that changes what the outside loop's
+test reads (no measure proves without the inside loop's invariants).
+
+Still left out: `for` over anything but `range`, and a variable first
+given a value inside the loop (Python can't use it if the loop never
+runs).
 
 **Induction (BUILT 2026-12-13).** `fun_induction f n` (measured in Lean
 4.36.0): one case per branch of `f`'s `if` tree, `case1`, `case2`, ...,
